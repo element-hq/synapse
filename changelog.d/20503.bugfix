@@ -1,0 +1,1 @@
+Fix a long-standing bug where banning a remote user with a pending invite did not end the invite on their server, even when the inviter did it.
