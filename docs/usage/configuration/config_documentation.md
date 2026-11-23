@@ -704,6 +704,42 @@ matrix_authentication_service:
   endpoint: http://localhost:8080
 ```
 ---
+### `rendezvous`
+
+*(object)* Configures the rendezvous API from [MSC4388](https://github.com/matrix-org/matrix-spec-proposals/pull/4388), which provides the secure channel used by clients to sign in with a QR code. It is served on `/_matrix/client/v1/rendezvous`, and also on the unstable `/_matrix/client/unstable/io.element.msc4388/rendezvous` for clients which don't yet support the stable endpoint.
+
+The rendezvous API requires the [MAS integration](#matrix_authentication_service) to be enabled.
+
+Rendezvous sessions are held in memory by the main process, so requests to the rendezvous API must be routed to the main process, and sessions in progress are lost when it restarts.
+
+The rate limits for the rendezvous API are configured with [`rc_rendezvous_create`](#rc_rendezvous_create) and [`rc_rendezvous_requests`](#rc_rendezvous_requests).
+
+_Added in Synapse 1.x.y. Previously configured with the `experimental_features.msc4388_*` options, which are deprecated._
+
+This setting has the following sub-options:
+
+* `mode` (string): Whether the rendezvous API is enabled, and who can create a rendezvous session:
+
+  * `off`: the rendezvous API is disabled.
+
+  * `authenticated`: only users of this homeserver can create a rendezvous session. This allows a signed in device to display a QR code which a new device scans to sign in.
+
+  * `open`: anyone can create a rendezvous session, without authenticating. This also allows a new device that is not yet signed in to display a QR code which a signed in device scans, but allows anyone to temporarily store small amounts of data on the homeserver.
+
+  Defaults to `open` if the [MAS integration](#matrix_authentication_service) is enabled, and `off` otherwise.
+
+* `session_ttl` (duration): How long a rendezvous session lasts before it expires. Must be between 2 and 5 minutes, as recommended by MSC4388. Defaults to `"2m"`.
+
+* `max_unauthenticated_sessions` (integer): The maximum number of rendezvous sessions created without authentication which can be live at once. New sessions are refused while at this limit. Each session uses up to around 32KiB of memory. This only applies when `mode` is `open`. Defaults to `1000`.
+
+Example configuration:
+```yaml
+rendezvous:
+  mode: authenticated
+  session_ttl: 5m
+  max_unauthenticated_sessions: 10000
+```
+---
 ### `dummy_events_threshold`
 
 *(integer)* Forward extremities can build up in a room due to networking delays between homeservers. Once this happens in a large room, calculation of the state of that room can become quite expensive. To mitigate this, once the number of forward extremities reaches a given threshold, Synapse will send an `org.matrix.dummy_event` event, which will reduce the forward extremities in the room.
@@ -2134,6 +2170,48 @@ Default configuration:
 rc_profile:
   per_second: 1.0
   burst_count: 500.0
+```
+---
+### `rc_rendezvous_create`
+
+*(object)* Sets rate limits for creating a session with the [rendezvous API](#rendezvous).
+
+Requests are limited per user when the request is authenticated, otherwise per client IP address. This also limits the number of sessions that a single user or client can hold at once.
+
+_Added in Synapse 1.x.y. Previously configured with `experimental_features.msc4388_rc_create`, which is deprecated._
+
+This setting has the following sub-options:
+
+* `per_second` (number): Maximum number of requests a client can send per second.
+
+* `burst_count` (number): Maximum number of requests a client can send before being throttled.
+
+Default configuration:
+```yaml
+rc_rendezvous_create:
+  per_second: 0.1
+  burst_count: 10.0
+```
+---
+### `rc_rendezvous_requests`
+
+*(object)* Sets rate limits for all other requests to the [rendezvous API](#rendezvous): discovery, and receiving, sending or cancelling on a session.
+
+Requests are limited per client IP address. The limit needs to allow for both devices polling for new payloads, possibly from behind the same IP address.
+
+_Added in Synapse 1.x.y. Previously configured with `experimental_features.msc4388_rc_requests`, which is deprecated._
+
+This setting has the following sub-options:
+
+* `per_second` (number): Maximum number of requests a client can send per second.
+
+* `burst_count` (number): Maximum number of requests a client can send before being throttled.
+
+Default configuration:
+```yaml
+rc_rendezvous_requests:
+  per_second: 5.0
+  burst_count: 20.0
 ```
 ---
 ### `federation_rr_transactions_per_room_per_second`
