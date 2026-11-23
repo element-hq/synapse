@@ -32,6 +32,12 @@ class MSC4388RendezvousHandler:
     ) -> tuple[int, Any]: ...
     def handle_get(self, session_id: str, request: IRequest) -> tuple[int, Any]: ...
     def handle_put(
-        self, session_id: str, txn_id: str, request: IRequest
+        self,
+        session_id: str,
+        txn_id: str,
+        request: IRequest,
+        # Whether the request was made to the unstable endpoint, which selects
+        # the unstable error code for a concurrent write
+        unstable: bool = False,
     ) -> tuple[int, Any]: ...
     def handle_delete(self, session_id: str) -> tuple[int, Any]: ...

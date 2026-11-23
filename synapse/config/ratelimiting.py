@@ -264,3 +264,45 @@ class RatelimitConfig(Config):
             "rc_profile",
             defaults={"per_second": 1, "burst_count": 500},
         )
+
+        # The rendezvous API from MSC4388 used to sign in with a QR code. Most
+        # requests are ratelimited by client IP address, as they are
+        # unauthenticated. Creating a session is ratelimited by requester if
+        # authenticated, and by client IP address if not.
+        #
+        # Before MSC4388 was accepted, these were configured with options in
+        # `experimental_features`, which are still honoured if the stable option
+        # is not set. `RendezvousConfig` logs a deprecation warning for them.
+        #
+        # TODO: Remove support for the experimental options.
+        # See https://github.com/element-hq/synapse/issues/19433
+        experimental = config.get("experimental_features") or {}
+
+        def parse_rendezvous_ratelimit(
+            key: str, experimental_key: str, defaults: dict[str, float]
+        ) -> RatelimitSettings:
+            if key not in config and experimental_key in experimental:
+                return RatelimitSettings.parse(
+                    {key: experimental[experimental_key]}, key, defaults
+                )
+            return RatelimitSettings.parse(config, key, defaults)
+
+        # Creating a session is limited more strictly than other requests, so
+        # that a single unauthenticated client cannot use up the capacity for
+        # live unauthenticated sessions. This is the only limit on how many
+        # sessions an authenticated user can hold. With these defaults, a client
+        # or user can hold at most around 20 live sessions at once with the
+        # default session TTL of 2 minutes, or 40 with the maximum of 5 minutes.
+        self.rc_rendezvous_create = parse_rendezvous_ratelimit(
+            "rc_rendezvous_create",
+            "msc4388_rc_create",
+            defaults={"per_second": 0.1, "burst_count": 10},
+        )
+        # Every other rendezvous request: discovery, and receiving, sending or
+        # cancelling on a session. This needs to allow for both devices polling
+        # for new payloads, possibly from behind the same IP address.
+        self.rc_rendezvous_requests = parse_rendezvous_ratelimit(
+            "rc_rendezvous_requests",
+            "msc4388_rc_requests",
+            defaults={"per_second": 5, "burst_count": 20},
+        )

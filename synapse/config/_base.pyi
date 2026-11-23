@@ -42,6 +42,7 @@ from synapse.config import (  # noqa: F401
     ratelimiting,
     redis,
     registration,
+    rendezvous,
     repository,
     retention,
     room,
@@ -128,6 +129,7 @@ class RootConfig:
     task_scheduler: task_scheduler.TaskSchedulerConfig
     mas: mas.MasConfig
     matrix_rtc: matrixrtc.MatrixRtcConfig
+    rendezvous: rendezvous.RendezvousConfig
 
     config_classes: list[type["Config"]] = ...
     config_files: list[str]

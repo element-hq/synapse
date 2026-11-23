@@ -50,6 +50,7 @@ from .push import PushConfig
 from .ratelimiting import RatelimitConfig
 from .redis import RedisConfig
 from .registration import RegistrationConfig
+from .rendezvous import RendezvousConfig
 from .repository import ContentRepositoryConfig
 from .retention import RetentionConfig
 from .room import RoomConfig
@@ -91,6 +92,7 @@ class HomeServerConfig(RootConfig):
         CaptchaConfig,
         VoipConfig,
         MatrixRtcConfig,
+        RendezvousConfig,
         RegistrationConfig,
         AccountValidityConfig,
         MetricsConfig,

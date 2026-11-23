@@ -133,6 +133,45 @@ and it self-heals after the upgrade completes.
 Where it's easy to do so, we may make a best-effort attempt at keeping replication compatible
 between adjacent Synapse versions, but administrators should not rely on this.
 
+# Upgrading to v1.x.y
+
+## Sign in with QR code (MSC4388) is now stable and enabled by default with MAS
+
+Synapse now supports the stable rendezvous API from
+[MSC4388](https://github.com/matrix-org/matrix-spec-proposals/pull/4388), which
+clients use to sign in with a QR code, on `/_matrix/client/v1/rendezvous`.
+
+If the [MAS integration](usage/configuration/config_documentation.md#matrix_authentication_service)
+is enabled, the rendezvous API is now enabled by default in `open` mode,
+meaning that anyone, including devices which are not yet signed in, can create
+a rendezvous session. To only allow users of the homeserver to create a
+session, set [`rendezvous.mode`](usage/configuration/config_documentation.md#rendezvous)
+to `authenticated`. To disable the rendezvous API, set it to `off`.
+
+Rendezvous sessions are held in memory by the main process. If you use workers,
+make sure that requests matching the following pattern are routed to the main
+process, which is the case if they are not routed to any worker:
+
+```
+^/_matrix/client/(v1|unstable/io.element.msc4388)/rendezvous
+```
+
+The unstable `/_matrix/client/unstable/io.element.msc4388/rendezvous` endpoint
+is still served alongside the stable endpoint, for clients which don't yet
+support it, but will be removed in a future version of Synapse.
+
+The following experimental options are deprecated, and will be removed in a
+future version of Synapse. They are still honoured if the corresponding stable
+option is not set:
+
+| Deprecated option                                           | Replacement                                                                                                             |
+|-------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------|
+| `experimental_features.msc4388_mode`                        | [`rendezvous.mode`](usage/configuration/config_documentation.md#rendezvous)                                             |
+| `experimental_features.msc4388_session_ttl`                 | [`rendezvous.session_ttl`](usage/configuration/config_documentation.md#rendezvous)                                      |
+| `experimental_features.msc4388_max_unauthenticated_sessions` | [`rendezvous.max_unauthenticated_sessions`](usage/configuration/config_documentation.md#rendezvous)                    |
+| `experimental_features.msc4388_rc_create`                   | [`rc_rendezvous_create`](usage/configuration/config_documentation.md#rc_rendezvous_create)                              |
+| `experimental_features.msc4388_rc_requests`                 | [`rc_rendezvous_requests`](usage/configuration/config_documentation.md#rc_rendezvous_requests)                          |
+
 # Upgrading to v1.167.0
 
 ## Default MatrixRTC LiveKit endpoints and `org.matrix.msc4195.stable`
