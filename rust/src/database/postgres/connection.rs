@@ -20,6 +20,12 @@
 //! function on it, then commits or rolls back on the connection. Every call
 //! blocks on the shared tokio runtime (see [`super::helpers`]).
 //!
+//! ## Statements
+//!
+//! `execute` waits for the statement's first row, or the end of its result
+//! set. So a statement that fails before its first row, such as an `INSERT`
+//! that violates a constraint, raises from `execute`.
+//!
 //! ## Transactions
 //!
 //! Like psycopg2, a connection is transactional by default: the first statement
@@ -58,7 +64,7 @@ use tokio::runtime::Handle;
 use tokio_postgres::{error::Severity, Client, Row};
 
 use crate::database::postgres::{
-    cursor_state::CursorQueryState,
+    cursor_state::{CursorQueryState, PgRowStream},
     helpers::BlockingPostgres,
     pg_err_to_py,
     value::{pg_row_to_py, PgValue},
@@ -246,8 +252,14 @@ impl ConnInner {
             .collect::<Vec<_>>();
         let returns_rows = !description.is_empty();
 
-        self.state
-            .on_query_start(Box::pin(stream.fuse()), description)?;
+        // Wait for the first row, or the end of the result set, so that an
+        // error before it raises from `execute`.
+        let mut stream: PgRowStream = Box::pin(stream.peekable());
+        if let Some(Err(err)) = stream.as_mut().next_if(Result::is_err).await {
+            return Err(self.statement_err(err));
+        }
+
+        self.state.on_query_start(stream, description)?;
 
         // A statement with no result columns has no rows to fetch (e.g. an
         // INSERT). We close the state immediately so that any errors from the

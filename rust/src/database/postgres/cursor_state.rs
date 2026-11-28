@@ -35,7 +35,7 @@
 use std::pin::Pin;
 
 use futures::{
-    stream::{Fuse, FusedStream},
+    stream::{FusedStream, Peekable},
     FutureExt, StreamExt, TryStreamExt,
 };
 use pyo3::{exceptions::PyRuntimeError, marker::Ungil, PyErr, PyResult};
@@ -71,15 +71,16 @@ pub trait CursorRowStream:
 }
 
 /// The row stream production code stores. A [`RowStream`] is neither [`Unpin`]
-/// nor fused, so it is boxed and fused once when the query starts.
-pub type PgRowStream = Pin<Box<Fuse<RowStream>>>;
+/// nor fused, so it is boxed and fused once when the query starts. It is
+/// peekable so that `execute` can wait for the first row without taking it.
+pub type PgRowStream = Pin<Box<Peekable<RowStream>>>;
 
 impl CursorRowStream for PgRowStream {
     type Row = tokio_postgres::Row;
     type Error = tokio_postgres::Error;
 
     fn rows_affected(&self) -> Option<u64> {
-        // The first `get_ref` unwraps the `Pin`, the second the `Fuse`.
+        // The `get_ref` calls unwrap the `Pin` and the `Peekable`.
         self.as_ref().get_ref().get_ref().rows_affected()
     }
 

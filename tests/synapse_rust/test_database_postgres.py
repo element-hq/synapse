@@ -191,6 +191,14 @@ class PostgresConnectionTestCase(HomeserverTestCase):
         # `True == 1` and `1.0 == 1`, so compare the types as well.
         self.assertEqual([type(v) for v in rows[0]], [type(v) for v in values])
 
+    def test_error_before_first_row(self) -> None:
+        """A statement that fails before its first row raises from `execute`."""
+        cur = self.conn.cursor()
+        with self.assertRaisesRegex(RuntimeError, SERVER_ERROR):
+            cur.execute("SELECT 1 / 0")
+        with self.assertRaisesRegex(RuntimeError, ABORTED):
+            cur.execute("SELECT 1")
+
     def test_commit(self) -> None:
         """Writes are in a transaction, and visible to others once committed."""
         # With nothing to commit, this does nothing.
