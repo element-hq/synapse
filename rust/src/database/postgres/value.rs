@@ -5,34 +5,50 @@
 //! `ANY($1)`-style queries) and richer types such as json, decimal and
 //! timestamps are not yet supported.
 //!
-//! The mapping is column-type-driven on the way *out* (a single Python `int`
-//! becomes `INT2`/`INT4`/`INT8` depending on the column it is bound to) and
-//! type-driven on the way *in*. The supported correspondence is:
+//! ## Parameters
 //!
-//! | [`PgValue`] variant | Python type | Postgres column type(s)             |
-//! |---------------------|-------------|-------------------------------------|
-//! | `Null`              | `None`      | any (encoded as SQL `NULL`)         |
-//! | `Bool`              | `bool`      | `BOOL`                              |
-//! | `Int`               | `int`       | `INT2`, `INT4`, `INT8`              |
-//! | `Float`             | `float`     | `FLOAT4`, `FLOAT8`                  |
-//! | `Text`              | `str`       | `TEXT`, `VARCHAR`, `NAME`, `BPCHAR` |
-//! | `Bytea`             | `bytes`     | `BYTEA`                             |
+//! Statements are sent with [`tokio_postgres::Client::query_typed_raw`], which
+//! parses, binds and executes in one round trip. The server doesn't describe
+//! the parameters first, so each value picks its own type
+//! ([`PgValue::pg_type`]). The choice follows how psycopg2 interpolates a
+//! value into the query as a literal:
 //!
-//! Both directions share these type lists via the two `accepts` methods, which
-//! must stay in sync with the `match` arms below.
+//! | [`PgValue`] variant | Python type | Sent as                                 |
+//! |---------------------|-------------|-----------------------------------------|
+//! | `Null`              | `None`      | `NULL`, type left to the server         |
+//! | `Bool`              | `bool`      | `BOOL`                                  |
+//! | `Int`               | `int`       | `INT4` if it fits, otherwise `INT8`     |
+//! | `Float`             | `float`     | `FLOAT8`                                |
+//! | `Text`              | `str`       | text format, type left to the server    |
+//! | `Bytea`             | `bytes`     | `BYTEA`                                 |
+//!
+//! A parameter whose type is left to the server takes the type the query
+//! needs, like a quoted literal. So a `str` can fill a `TEXT`, `JSONB` or
+//! `TIMESTAMP` parameter, and the server parses it.
+//! Such a parameter is sent as type `unknown`. Postgres treats that the same
+//! as an unspecified type (OID 0).
+//!
+//! `INT4` is the type Postgres gives an integer literal that fits, and it
+//! matters for functions. `pg_terminate_backend($1)` takes an `INT4`, and
+//! Postgres won't cast an `INT8` down to it implicitly.
+//!
+//! ## Rows
+//!
+//! Rows are decoded by the column type the server reports. The supported types
+//! are `BOOL`, `INT2`, `INT4`, `INT8`, `FLOAT4`, `FLOAT8`, `TEXT`, `VARCHAR`,
+//! `NAME`, `BPCHAR` and `BYTEA`.
 
 use std::error::Error;
 
 use bytes::BytesMut;
 use postgres_protocol::types::{
-    bool_to_sql, bytea_to_sql, float4_to_sql, float8_to_sql, int2_to_sql, int4_to_sql, int8_to_sql,
-    text_to_sql,
+    bool_to_sql, bytea_to_sql, float8_to_sql, int4_to_sql, int8_to_sql, text_to_sql,
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
 use pyo3::types::{PyBool, PyByteArray, PyBytes, PyFloat, PyInt, PyString, PyTuple};
 use pyo3::{prelude::*, BoundObject};
-use tokio_postgres::types::{to_sql_checked, IsNull, ToSql, Type, WrongType};
+use tokio_postgres::types::{to_sql_checked, Format, IsNull, ToSql, Type, WrongType};
 
 /// Owned representation of a Python value that we can hand to [`tokio_postgres`]
 /// as a [`ToSql`] parameter.
@@ -97,6 +113,18 @@ impl PgValue {
             obj.get_type().name()?,
         )))
     }
+
+    /// The type to send this value as. See the module docs.
+    pub fn pg_type(&self) -> Type {
+        match self {
+            PgValue::Null | PgValue::Text(_) => Type::UNKNOWN,
+            PgValue::Bool(_) => Type::BOOL,
+            PgValue::Int(i) if i32::try_from(*i).is_ok() => Type::INT4,
+            PgValue::Int(_) => Type::INT8,
+            PgValue::Float(_) => Type::FLOAT8,
+            PgValue::Bytea(_) => Type::BYTEA,
+        }
+    }
 }
 
 // Lets PyO3 extract a `PgValue` directly from a Python argument, e.g. from a
@@ -109,12 +137,10 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PgValue {
     }
 }
 
-/// Serialises a [`PgValue`] into Postgres' binary wire format.
+/// Serialises a [`PgValue`] for the type [`PgValue::pg_type`] chose.
 ///
-/// The target column type (`ty`) is supplied by [`tokio_postgres`] from the
-/// prepared statement, so the same `PgValue` (e.g. an `Int`) is encoded
-/// differently depending on whether the column is `INT2`/`INT4`/`INT8`. A
-/// value that doesn't match the column type yields a [`WrongType`] error.
+/// A `Text` value is sent in text format, which the server parses as whatever
+/// type it inferred. Every other value is sent in binary format.
 impl ToSql for PgValue {
     fn to_sql(
         &self,
@@ -125,13 +151,6 @@ impl ToSql for PgValue {
             (PgValue::Null, _) => Ok(IsNull::Yes),
             (&PgValue::Bool(v), &Type::BOOL) => {
                 bool_to_sql(v, buf);
-                Ok(IsNull::No)
-            }
-            (&PgValue::Int(i), &Type::INT2) => {
-                let v = i
-                    .try_into()
-                    .map_err(|_| format!("integer {i} out of range for INT2"))?;
-                int2_to_sql(v, buf);
                 Ok(IsNull::No)
             }
             (&PgValue::Int(i), &Type::INT4) => {
@@ -145,19 +164,13 @@ impl ToSql for PgValue {
                 int8_to_sql(i, buf);
                 Ok(IsNull::No)
             }
-            (&PgValue::Float(v), &Type::FLOAT4) => {
-                // The `as` cast narrows to the nearest f32, losing precision.
-                // Unlike the integer arms there is no fallible conversion to
-                // use, since floats have no notion of "out of range", just
-                // varying precision.
-                float4_to_sql(v as f32, buf);
-                Ok(IsNull::No)
-            }
             (&PgValue::Float(v), &Type::FLOAT8) => {
                 float8_to_sql(v, buf);
                 Ok(IsNull::No)
             }
-            (PgValue::Text(v), &Type::TEXT | &Type::VARCHAR | &Type::NAME | &Type::BPCHAR) => {
+            (PgValue::Text(v), &Type::UNKNOWN) => {
+                // The text format of every type is its text representation,
+                // which for a string is its UTF-8 bytes.
                 text_to_sql(v, buf);
                 Ok(IsNull::No)
             }
@@ -165,8 +178,7 @@ impl ToSql for PgValue {
                 bytea_to_sql(v, buf);
                 Ok(IsNull::No)
             }
-            // If we get here then the caller has passed a value that doesn't
-            // match the type of the column.
+            // `pg_type` never picks any other type for these values.
             (&PgValue::Bool(_), _) => Err(Box::new(WrongType::new::<bool>(ty.clone()))),
             (&PgValue::Int(_), _) => Err(Box::new(WrongType::new::<i64>(ty.clone()))),
             (&PgValue::Float(_), _) => Err(Box::new(WrongType::new::<f64>(ty.clone()))),
@@ -178,18 +190,15 @@ impl ToSql for PgValue {
     fn accepts(ty: &Type) -> bool {
         matches!(
             *ty,
-            Type::BOOL
-                | Type::INT2
-                | Type::INT4
-                | Type::INT8
-                | Type::FLOAT4
-                | Type::FLOAT8
-                | Type::TEXT
-                | Type::VARCHAR
-                | Type::NAME
-                | Type::BPCHAR
-                | Type::BYTEA
+            Type::UNKNOWN | Type::BOOL | Type::INT4 | Type::INT8 | Type::FLOAT8 | Type::BYTEA
         )
+    }
+
+    fn encode_format(&self, _ty: &Type) -> Format {
+        match self {
+            PgValue::Text(_) => Format::Text,
+            _ => Format::Binary,
+        }
     }
 
     to_sql_checked!();
@@ -419,15 +428,32 @@ mod tests {
     }
 
     #[test]
+    fn each_value_picks_its_type() {
+        Python::initialize();
+        Python::attach(|py| {
+            assert_eq!(PgValue::Null.pg_type(), Type::UNKNOWN);
+            assert_eq!(text(py, "x").pg_type(), Type::UNKNOWN);
+            assert_eq!(PgValue::Bool(true).pg_type(), Type::BOOL);
+            assert_eq!(PgValue::Float(1.5).pg_type(), Type::FLOAT8);
+            assert_eq!(bytea(py, b"x").pg_type(), Type::BYTEA);
+
+            // An integer is an `INT4` while it fits, like a Postgres literal.
+            assert_eq!(PgValue::Int(i32::MAX as i64).pg_type(), Type::INT4);
+            assert_eq!(PgValue::Int(i32::MIN as i64).pg_type(), Type::INT4);
+            assert_eq!(PgValue::Int(i32::MAX as i64 + 1).pg_type(), Type::INT8);
+            assert_eq!(PgValue::Int(i32::MIN as i64 - 1).pg_type(), Type::INT8);
+        });
+    }
+
+    #[test]
     fn to_sql_encodes_each_type_for_its_column() {
         // NULL is encoded as "no bytes, IsNull::Yes" regardless of column type.
         let (bytes, is_null) = encode(&PgValue::Null, &Type::INT4);
         assert!(is_null);
         assert!(bytes.is_empty());
 
-        // Integers are width-specific: the same `Int` encodes to 2/4/8 bytes
+        // Integers are width-specific: the same `Int` encodes to 4 or 8 bytes
         // depending on the column type.
-        assert_eq!(encode(&PgValue::Int(1), &Type::INT2).0, 1i16.to_be_bytes());
         assert_eq!(encode(&PgValue::Int(1), &Type::INT4).0, 1i32.to_be_bytes());
         assert_eq!(encode(&PgValue::Int(1), &Type::INT8).0, 1i64.to_be_bytes());
 
@@ -439,26 +465,13 @@ mod tests {
         );
         Python::initialize();
         Python::attach(|py| {
-            assert_eq!(encode(&text(py, "hi"), &Type::TEXT).0, b"hi".to_vec());
+            // A string goes in text format, so the server can parse it as
+            // whatever type it inferred.
+            let hi = text(py, "hi");
+            assert_eq!(encode(&hi, &Type::UNKNOWN).0, b"hi".to_vec());
+            assert!(matches!(hi.encode_format(&Type::UNKNOWN), Format::Text));
             assert_eq!(encode(&bytea(py, b"\x01\x02"), &Type::BYTEA).0, vec![1, 2]);
         });
-    }
-
-    #[test]
-    fn to_sql_float4_narrows_with_precision_loss() {
-        // `0.1` is not representable in binary floating point, so the f64 and
-        // f32 encodings genuinely differ. Encoding to a FLOAT4 column must use
-        // the (lossy) f32 narrowing, not reinterpret the f64 bytes.
-        let value = 0.1f64;
-        assert_eq!(
-            encode(&PgValue::Float(value), &Type::FLOAT4).0,
-            (value as f32).to_be_bytes()
-        );
-        // And the bytes are not just a truncation of the f64 encoding.
-        assert_ne!(
-            encode(&PgValue::Float(value), &Type::FLOAT4).0,
-            value.to_be_bytes()[..4].to_vec()
-        );
     }
 
     #[test]
@@ -489,11 +502,6 @@ mod tests {
         // Boundary values for each width encode; one step past the boundary is
         // rejected by the `try_into` guards (INT8 spans all of i64, so there is
         // nothing out of range for it).
-        assert!(encode_result(&PgValue::Int(i16::MAX as i64), &Type::INT2).is_ok());
-        assert!(encode_result(&PgValue::Int(i16::MIN as i64), &Type::INT2).is_ok());
-        assert!(encode_result(&PgValue::Int(i16::MAX as i64 + 1), &Type::INT2).is_err());
-        assert!(encode_result(&PgValue::Int(i16::MIN as i64 - 1), &Type::INT2).is_err());
-
         assert!(encode_result(&PgValue::Int(i32::MAX as i64), &Type::INT4).is_ok());
         assert!(encode_result(&PgValue::Int(i32::MIN as i64), &Type::INT4).is_ok());
         assert!(encode_result(&PgValue::Int(i32::MAX as i64 + 1), &Type::INT4).is_err());
@@ -510,10 +518,10 @@ mod tests {
     }
 
     #[test]
-    fn accepts_lists_match_supported_types() {
-        // The encode and decode sides must accept exactly the supported column
-        // types and reject everything else; a drift between the two `accepts`
-        // lists and the `match` arms would surface here.
+    fn decode_accepts_the_supported_column_types() {
+        // The decode side must accept exactly the supported column types and
+        // reject everything else. A drift between `accepts` and the `match`
+        // arms would surface here.
         for ty in [
             Type::BOOL,
             Type::INT2,
@@ -527,7 +535,6 @@ mod tests {
             Type::BPCHAR,
             Type::BYTEA,
         ] {
-            assert!(<PgValue as ToSql>::accepts(&ty), "ToSql should accept {ty}");
             assert!(
                 <PythonPgFromSql as tokio_postgres::types::FromSql>::accepts(&ty),
                 "FromSql should accept {ty}"
@@ -535,10 +542,6 @@ mod tests {
         }
 
         for ty in [Type::JSON, Type::TIMESTAMPTZ, Type::UUID] {
-            assert!(
-                !<PgValue as ToSql>::accepts(&ty),
-                "ToSql should reject {ty}"
-            );
             assert!(
                 !<PythonPgFromSql as tokio_postgres::types::FromSql>::accepts(&ty),
                 "FromSql should reject {ty}"

@@ -101,8 +101,7 @@ pub enum CursorQueryState<S = PgRowStream> {
     Active {
         /// Live row stream for the current query.
         stream: S,
-        /// Column names of the result set, empty for a statement that returns
-        /// no rows.
+        /// Column names of the result set, empty if it has no rows.
         ///
         /// TODO: not read yet. Kept for a PEP-249 `Cursor.description`
         /// accessor.
@@ -134,7 +133,7 @@ impl<S: CursorRowStream> CursorQueryState<S> {
     /// [`CursorQueryState::close`] before starting a new one.
     ///
     /// `description` holds the column names as plain strings, empty for a
-    /// statement that returns no rows. Plain strings keep this module free of
+    /// result set with no rows. Plain strings keep this module free of
     /// the driver's column type, so the tests need no driver.
     pub fn on_query_start(&mut self, stream: S, description: Vec<String>) -> PyResult<()> {
         if let Self::Active { .. } = self {

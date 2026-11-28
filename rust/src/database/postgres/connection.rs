@@ -22,6 +22,11 @@
 //!
 //! ## Statements
 //!
+//! A statement goes to the server with
+//! [`tokio_postgres::Client::query_typed_raw`], which parses, binds and
+//! executes it in one round trip. Each parameter picks its own type (see
+//! [`super::value`]).
+//!
 //! `execute` waits for the statement's first row, or the end of its result
 //! set. So a statement that fails before its first row, such as an `INSERT`
 //! that violates a constraint, raises from `execute`.
@@ -230,27 +235,15 @@ impl ConnInner {
             self.txn_state = TransactionState::Open;
         }
 
-        // Prepare the statement for execution.
-        let statement = self
-            .client()?
-            .prepare(query)
-            .await
-            .map_err(|err| self.statement_err(err))?;
-
-        // Execute the statement with the provided parameters.
+        let params = params.into_iter().map(|param| {
+            let ty = param.pg_type();
+            (param, ty)
+        });
         let stream = self
             .client()?
-            .query_raw(&statement, params)
+            .query_typed_raw(query, params)
             .await
             .map_err(|err| self.statement_err(err))?;
-
-        // The column names are kept for PEP-249's `Cursor.description`.
-        let description = statement
-            .columns()
-            .iter()
-            .map(|c| c.name().to_string())
-            .collect::<Vec<_>>();
-        let returns_rows = !description.is_empty();
 
         // Wait for the first row, or the end of the result set, so that an
         // error before it raises from `execute`.
@@ -259,14 +252,15 @@ impl ConnInner {
             return Err(self.statement_err(err));
         }
 
-        self.state.on_query_start(stream, description)?;
+        // `query_typed_raw` doesn't return the result set's columns, so take
+        // their names from the first row. A result set with no rows has no
+        // names.
+        let description = match stream.as_mut().peek().await {
+            Some(Ok(row)) => row.columns().iter().map(|c| c.name().to_string()).collect(),
+            _ => Vec::new(),
+        };
 
-        // A statement with no result columns has no rows to fetch (e.g. an
-        // INSERT). We close the state immediately so that any errors from the
-        // statement are raised now.
-        if !returns_rows {
-            self.on_state(|state| state.close()).await?;
-        }
+        self.state.on_query_start(stream, description)?;
 
         // The result set is ready to be read by this cursor.
         self.owner = Some(id);
