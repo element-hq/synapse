@@ -22,7 +22,7 @@
 from typing import NotRequired, TypedDict
 
 from synapse.api.constants import EventTypes
-from synapse.api.types import JsonDict
+from synapse.types import JsonDict
 
 # Sliding Sync: The event types that clients should consider as new activity and affect
 # the `bump_stamp`
