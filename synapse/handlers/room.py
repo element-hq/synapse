@@ -2429,6 +2429,16 @@ class RoomShutdownHandler:
             else self.DEFAULT_ROOM_NAME
         )
         message = params["message"] if params["message"] else self.DEFAULT_MESSAGE
+        # The v2 admin API may provide the full content of the message to send in
+        # the new room. This takes precedence over `message` and allows callers
+        # to send formatted (HTML) messages. Use `.get` because older scheduled
+        # tasks (and the v1 API) do not have this key.
+        new_room_message_content = params.get("new_room_message_content")
+        message_content: JsonDict = (
+            dict(new_room_message_content)
+            if new_room_message_content is not None
+            else {"body": message, "msgtype": "m.text"}
+        )
 
         if not RoomID.is_valid(room_id):
             raise SynapseError(400, "%s is not a legal room ID" % (room_id,))
@@ -2600,7 +2610,7 @@ class RoomShutdownHandler:
                 room_creator_requester,
                 {
                     "type": "m.room.message",
-                    "content": {"body": message, "msgtype": "m.text"},
+                    "content": message_content,
                     "room_id": new_room_id,
                     "sender": new_room_user_id,
                 },

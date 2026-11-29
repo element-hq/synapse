@@ -176,6 +176,16 @@ class RoomRestV2Servlet(RestServlet):
                 Codes.BAD_JSON,
             )
 
+        new_room_message_content = content.get("new_room_message_content")
+        if new_room_message_content is not None and not isinstance(
+            new_room_message_content, dict
+        ):
+            raise SynapseError(
+                HTTPStatus.BAD_REQUEST,
+                "Param 'new_room_message_content' must be an object, if given",
+                Codes.BAD_JSON,
+            )
+
         if not RoomID.is_valid(room_id):
             raise SynapseError(
                 HTTPStatus.BAD_REQUEST, "%s is not a legal room ID" % (room_id,)
@@ -195,6 +205,7 @@ class RoomRestV2Servlet(RestServlet):
                 "new_room_user_id": content.get("new_room_user_id"),
                 "new_room_name": content.get("room_name"),
                 "message": content.get("message"),
+                "new_room_message_content": new_room_message_content,
                 "requester_user_id": requester.user.to_string(),
                 "block": block,
                 "purge": purge,

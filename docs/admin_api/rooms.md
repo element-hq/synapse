@@ -727,6 +727,12 @@ with a body of:
     "new_room_user_id": "@someuser:example.com",
     "room_name": "Content Violation Notification",
     "message": "Bad Room has been shutdown due to content violations on this server. Please review our Terms of Service.",
+    "new_room_message_content": {
+        "body": "Bad Room has been shutdown due to content violations on this server.",
+        "formatted_body": "<p>Bad Room has been shutdown due to <b>content violations</b> on this server.</p>",
+        "msgtype": "m.text",
+        "format": "org.matrix.custom.html"
+    },
     "block": true,
     "purge": true
 }
@@ -760,6 +766,18 @@ The following JSON body parameters are available:
               `new_room_user_id` in the new room. Ideally this will clearly convey why the
                original room was shut down. Defaults to `Sharing illegal content on this server
                is not permitted and rooms in violation will be blocked.`
+* `new_room_message_content` - Optional. An object containing the full content of the first
+              message sent into the new room, for example a formatted (HTML) `m.text` message.
+              When set, it overrides `message`. This parameter is only available with
+              [Version 2](#version-2-new-version) of the API. Example:
+              ```json
+              {
+                  "body": "Hello, world!",
+                  "formatted_body": "<h1>Hello, world!</h1>",
+                  "msgtype": "m.text",
+                  "format": "org.matrix.custom.html"
+              }
+              ```
 * `block` - Optional. If set to `true`, this room will be added to a blocking list,
             preventing future attempts to join the room. Rooms can be blocked
             even if they're not yet known to the homeserver (only with

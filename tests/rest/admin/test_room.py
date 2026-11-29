@@ -32,6 +32,7 @@ import synapse.rest.admin
 from synapse.api.constants import EventContentFields, EventTypes, Membership, RoomTypes
 from synapse.api.errors import Codes
 from synapse.api.room_versions import RoomVersions
+from synapse.api.types import JsonDict
 from synapse.handlers.pagination import (
     PURGE_ROOM_ACTION_NAME,
     SHUTDOWN_AND_PURGE_ROOM_ACTION_NAME,
@@ -1153,6 +1154,93 @@ class DeleteRoomV2TestCase(unittest.HomeserverTestCase):
 
         self.assertEqual(404, channel.code, msg=channel.json_body)
         self.assertEqual(Codes.NOT_FOUND, channel.json_body["errcode"])
+
+    def _get_new_room_message_content(self, new_room_id: str) -> JsonDict:
+        """Fetch the content of the single m.room.message event in a new room."""
+        channel = self.make_request(
+            "GET",
+            f"/_synapse/admin/v1/rooms/{new_room_id}/messages?dir=b",
+            access_token=self.admin_user_tok,
+        )
+        self.assertEqual(200, channel.code, msg=channel.json_body)
+        messages = [
+            event["content"]
+            for event in channel.json_body["chunk"]
+            if event["type"] == "m.room.message"
+        ]
+        self.assertEqual(1, len(messages))
+        return messages[0]
+
+    def test_delete_room_with_new_room_message_content(self) -> None:
+        """A full m.room.message content in the v2 API is used verbatim, and overrides `message`."""
+        content = {
+            "body": "Hello, world!",
+            "formatted_body": "<h1>Hello, world!</h1>",
+            "msgtype": "m.text",
+            "format": "org.matrix.custom.html",
+        }
+
+        channel = self.make_request(
+            "DELETE",
+            self.url.encode("ascii"),
+            content={
+                "new_room_user_id": self.admin_user,
+                "message": "This should be overridden",
+                "new_room_message_content": content,
+            },
+            access_token=self.admin_user_tok,
+        )
+        self.assertEqual(200, channel.code, msg=channel.json_body)
+        delete_id = channel.json_body["delete_id"]
+        self._test_result(delete_id, self.other_user, expect_new_room=True)
+
+        status = self.make_request(
+            "GET",
+            self.url_status_by_delete_id + delete_id,
+            access_token=self.admin_user_tok,
+        )
+        new_room_id = status.json_body["shutdown_room"]["new_room_id"]
+        self.assertEqual(content, self._get_new_room_message_content(new_room_id))
+
+    def test_delete_room_without_new_room_message_content(self) -> None:
+        """Without `new_room_message_content`, the `message` string is sent as plain text."""
+        channel = self.make_request(
+            "DELETE",
+            self.url.encode("ascii"),
+            content={
+                "new_room_user_id": self.admin_user,
+                "message": "A plain text message",
+            },
+            access_token=self.admin_user_tok,
+        )
+        self.assertEqual(200, channel.code, msg=channel.json_body)
+        delete_id = channel.json_body["delete_id"]
+        self._test_result(delete_id, self.other_user, expect_new_room=True)
+
+        status = self.make_request(
+            "GET",
+            self.url_status_by_delete_id + delete_id,
+            access_token=self.admin_user_tok,
+        )
+        new_room_id = status.json_body["shutdown_room"]["new_room_id"]
+        self.assertEqual(
+            {"body": "A plain text message", "msgtype": "m.text"},
+            self._get_new_room_message_content(new_room_id),
+        )
+
+    def test_delete_room_invalid_new_room_message_content(self) -> None:
+        """A non-object `new_room_message_content` is rejected."""
+        channel = self.make_request(
+            "DELETE",
+            self.url.encode("ascii"),
+            content={
+                "new_room_user_id": self.admin_user,
+                "new_room_message_content": "not an object",
+            },
+            access_token=self.admin_user_tok,
+        )
+        self.assertEqual(400, channel.code, msg=channel.json_body)
+        self.assertEqual(Codes.BAD_JSON, channel.json_body["errcode"])
 
     def test_delete_same_room_twice(self) -> None:
         """Test that the call for delete a room at second time gives an exception."""
