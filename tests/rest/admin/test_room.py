@@ -32,7 +32,6 @@ import synapse.rest.admin
 from synapse.api.constants import EventContentFields, EventTypes, Membership, RoomTypes
 from synapse.api.errors import Codes
 from synapse.api.room_versions import RoomVersions
-from synapse.api.types import JsonDict
 from synapse.handlers.pagination import (
     PURGE_ROOM_ACTION_NAME,
     SHUTDOWN_AND_PURGE_ROOM_ACTION_NAME,
@@ -43,7 +42,7 @@ from synapse.storage.databases.main.purge_events import (
     purge_room_tables_with_event_id_index,
     purge_room_tables_with_room_id_column,
 )
-from synapse.types import UserID
+from synapse.types import JsonDict, UserID
 from synapse.util.clock import Clock
 from synapse.util.duration import Duration
 from synapse.util.task_scheduler import TaskScheduler
