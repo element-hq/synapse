@@ -1,0 +1,1 @@
+Fix a bug where a new MSC3814 dehydrated device was announced to other users before its keys were stored, so they could miss it.
