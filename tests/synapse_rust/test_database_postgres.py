@@ -12,7 +12,7 @@
 
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from twisted.internet.testing import MemoryReactor
 
@@ -330,14 +330,41 @@ class PostgresConnectionTestCase(HomeserverTestCase):
         self.assertEqual(cur.fetch_all(), [(1,)])
         self.conn.rollback()
 
-        # A column type the driver can't decode fails on the client. The
-        # server's transaction is unharmed, but the rows went unread, so the
-        # connection treats it as aborted all the same.
+    def test_undecodable_row_in_each_fetch(self) -> None:
+        """A row that fails to convert to Python leaves the transaction
+        usable, in every fetch method."""
+        cur = self.conn.cursor()
+        fetches: list[Callable[[], Any]] = [
+            cur.fetch_one,
+            cur.fetch_all,
+            cur.fetch_next_batch,
+        ]
+        for i, fetch in enumerate(fetches):
+            cur.execute(f"INSERT INTO t VALUES ({i})")
+            # The driver can't decode a `timestamptz` column.
+            cur.execute("SELECT now()")
+            with self.assertRaises(ValueError):
+                fetch()
+
+            # The connection still runs statements.
+            cur.execute("SELECT 1")
+            self.assertEqual(cur.fetch_all(), [(1,)])
+            self.conn.commit()
+
+        self.assertEqual(self.committed_ids(), [0, 1, 2])
+
+    def test_error_after_undecodable_row(self) -> None:
+        """After a row fails to convert to Python, the next `execute` drains
+        the rest of the result set and raises any error in it."""
+        cur = self.conn.cursor()
         cur.execute("INSERT INTO t VALUES (1)")
-        cur.execute("SELECT now()")
+        # The rows decode badly, and the third fails on the server.
+        cur.execute("SELECT now(), 1 / (x - 3) FROM generate_series(1, 5) x")
         with self.assertRaises(ValueError):
             cur.fetch_one()
 
+        with self.assertRaisesRegex(RuntimeError, SERVER_ERROR):
+            cur.execute("SELECT 1")
         with self.assertRaisesRegex(RuntimeError, ABORTED):
             self.conn.commit()
         self.assertEqual(self.committed_ids(), [])

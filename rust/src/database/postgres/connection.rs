@@ -50,19 +50,15 @@
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use futures::StreamExt;
-use pyo3::{
-    exceptions::PyRuntimeError,
-    prelude::*,
-    types::{PyInt, PyTuple},
-};
+use pyo3::{exceptions::PyRuntimeError, prelude::*, types::PyTuple};
 use tokio::runtime::Handle;
-use tokio_postgres::{error::Severity, Client};
+use tokio_postgres::{error::Severity, Client, Row};
 
 use crate::database::postgres::{
     cursor_state::CursorQueryState,
     helpers::{BlockingPostgres, BlockingPostgresResult},
     pg_err_to_py,
-    value::PgValue,
+    value::{pg_row_to_py, PgValue},
 };
 
 /// The state of a Postgres transaction for a connection.
@@ -365,6 +361,11 @@ impl Cursor {
     }
 }
 
+/// Convert a list of rows to Python tuples.
+fn rows_to_py<'py>(py: Python<'py>, rows: Vec<Row>) -> PyResult<Vec<Bound<'py, PyTuple>>> {
+    rows.iter().map(|row| pg_row_to_py(py, row)).collect()
+}
+
 #[pymethods]
 impl Cursor {
     /// Execute `query`, with optional positional `params` bound to `$1`, `$2`,
@@ -438,12 +439,14 @@ impl Cursor {
 
     /// Return the next row of the current result set, or `None` if exhausted.
     fn fetch_one<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
-        self.with_state(|state| state.fetch_one(py))
+        let row = self.with_state(|state| state.fetch_one(py))?;
+        row.map(|row| pg_row_to_py(py, &row)).transpose()
     }
 
     /// Return all remaining rows of the current result set.
     fn fetch_all<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyTuple>>> {
-        self.with_state(|state| state.fetch_all(py))
+        let rows = self.with_state(|state| state.fetch_all(py))?;
+        rows_to_py(py, rows)
     }
 
     /// Fetch the next batch of rows.
@@ -461,7 +464,8 @@ impl Cursor {
         py: Python<'py>,
         capacity: usize,
     ) -> PyResult<Vec<Bound<'py, PyTuple>>> {
-        self.with_state(|state| state.fetch_next_batch(py, capacity))
+        let rows = self.with_state(|state| state.fetch_next_batch(py, capacity))?;
+        rows_to_py(py, rows)
     }
 
     /// Return the affected-row count.
@@ -470,7 +474,7 @@ impl Cursor {
     /// that the caller cannot call the `fetch_*` methods afterwards, and must
     /// only call `rowcount` after fetching any needed rows.
     #[getter]
-    fn rowcount<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyInt>> {
+    fn rowcount(&self, py: Python<'_>) -> PyResult<i64> {
         self.with_state(|state| state.rowcount(py))
     }
 
