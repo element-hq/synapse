@@ -193,7 +193,7 @@ impl Connection {
         inner.owner = None;
 
         // Always close the cursor, regardless of transaction state.
-        let drained = inner.state.close(py);
+        let drained = inner.state.close().block_on(py, &self.handle);
 
         // If there is no active transaction, we can return early.
         if inner.txn_state == TransactionState::Idle {
@@ -381,7 +381,7 @@ impl Cursor {
         // Drain the previous result set. This may raise an exception if the
         // previous query failed and the caller dropped the result set without
         // reading it.
-        inner.on_state(|state| state.close(py))?;
+        inner.on_state(|state| state.close().block_on(py, handle))?;
 
         // If the transaction is aborted, no further statements will
         // successfully execute until the transaction is rolled back.
@@ -422,13 +422,13 @@ impl Cursor {
 
         inner
             .state
-            .on_query_start(Box::pin(stream.fuse()), description, handle.clone())?;
+            .on_query_start(Box::pin(stream.fuse()), description)?;
 
         // A statement with no result columns has no rows to fetch (e.g. an
         // INSERT). We close the state immediately so that any errors from the
         // statement are raised now.
         if !returns_rows {
-            inner.on_state(|state| state.close(py))?;
+            inner.on_state(|state| state.close().block_on(py, handle))?;
         }
 
         // The result set is ready to be read by this cursor.
@@ -439,13 +439,15 @@ impl Cursor {
 
     /// Return the next row of the current result set, or `None` if exhausted.
     fn fetch_one<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
-        let row = self.with_state(|state| state.fetch_one(py))?;
+        let handle = &self.connection.handle;
+        let row = self.with_state(|state| state.fetch_one().block_on(py, handle))?;
         row.map(|row| pg_row_to_py(py, &row)).transpose()
     }
 
     /// Return all remaining rows of the current result set.
     fn fetch_all<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyTuple>>> {
-        let rows = self.with_state(|state| state.fetch_all(py))?;
+        let handle = &self.connection.handle;
+        let rows = self.with_state(|state| state.fetch_all().block_on(py, handle))?;
         rows_to_py(py, rows)
     }
 
@@ -464,7 +466,9 @@ impl Cursor {
         py: Python<'py>,
         capacity: usize,
     ) -> PyResult<Vec<Bound<'py, PyTuple>>> {
-        let rows = self.with_state(|state| state.fetch_next_batch(py, capacity))?;
+        let handle = &self.connection.handle;
+        let rows =
+            self.with_state(|state| state.fetch_next_batch(capacity).block_on(py, handle))?;
         rows_to_py(py, rows)
     }
 
@@ -475,15 +479,17 @@ impl Cursor {
     /// only call `rowcount` after fetching any needed rows.
     #[getter]
     fn rowcount(&self, py: Python<'_>) -> PyResult<i64> {
-        self.with_state(|state| state.rowcount(py))
+        let handle = &self.connection.handle;
+        self.with_state(|state| state.rowcount().block_on(py, handle))
     }
 
     /// Close the cursor, draining its result set and raising any error the
     /// statement hit. A cursor with no result set closes as a no-op.
     fn close(&self, py: Python<'_>) -> PyResult<()> {
+        let handle = &self.connection.handle;
         let mut inner = self.connection.lock()?;
         if inner.owner == Some(self.id) {
-            inner.on_state(|state| state.close(py))?;
+            inner.on_state(|state| state.close().block_on(py, handle))?;
         }
         Ok(())
     }
