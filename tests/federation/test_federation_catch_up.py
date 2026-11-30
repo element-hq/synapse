@@ -3,6 +3,8 @@ from typing import Callable, Collection
 from unittest import mock
 from unittest.mock import Mock
 
+from parameterized import parameterized
+
 from twisted.internet.testing import MemoryReactor
 
 from synapse.api.constants import EventTypes
@@ -603,6 +605,79 @@ class FederationCatchUpTestCases(_FederationCatchUpTestCaseBase):
             per_dest_queue._last_successful_stream_ordering,
             event_2.internal_metadata.stream_ordering,
         )
+
+    @parameterized.expand([("joined",), ("shared",)])
+    def test_catch_up_does_not_send_events_after_remote_left(
+        self, history_visibility: str
+    ) -> None:
+        """
+        Tests that catch-up does not send a server events in a room from after it
+        left.
+
+        host2 leaves a room whilst we can't reach it, then a message is sent in that
+        room after the leave, and finally host2 comes back online and is caught up.
+        """
+        self.register_user("u1", "you the one")
+        u1_token = self.login("u1", "you the one")
+        room_1 = self.helper.create_room_as("u1", tok=u1_token)
+        room_2 = self.helper.create_room_as("u1", tok=u1_token)
+        self.helper.send_state(
+            room_1,
+            event_type=EventTypes.RoomHistoryVisibility,
+            body={"history_visibility": history_visibility},
+            tok=u1_token,
+        )
+        self.get_success(
+            event_injection.inject_member_event(self.hs, room_1, "@user:host2", "join")
+        )
+        self.get_success(
+            event_injection.inject_member_event(self.hs, room_2, "@user:host2", "join")
+        )
+
+        # host2 successfully receives a message, so we know where to catch it
+        # up from later.
+        self.helper.send(room_1, "hello host2", tok=u1_token)
+        self.assertEqual(
+            [pdu["content"].get("body") for pdu in self.pdus], ["hello host2"]
+        )
+
+        # host2 becomes unreachable, so this message fails to send and
+        # host2 enters catch-up mode.
+        self.is_online = False
+        self.helper.send(room_1, "anyone there?", tok=u1_token)
+        self.assertEqual(
+            [pdu["content"].get("body") for pdu in self.failed_pdus],
+            ["anyone there?"],
+        )
+
+        # host2's user leaves room_1 (we receive their leave; host2 can still
+        # reach us even though we can't reach it).
+        self.get_success(
+            event_injection.inject_member_event(self.hs, room_1, "@user:host2", "leave")
+        )
+
+        # Now that host2 has left, a message is sent in room_1.
+        # host2 is not in the room, so it should never see this.
+        self.helper.send(room_1, "host2 has gone, let's talk about them", tok=u1_token)
+
+        # host2 comes back online.
+        self.is_online = True
+        self.pdus = []
+        self.get_success(
+            self.hs.get_datastores().main.set_destination_retry_timings(
+                "host2", None, 0, 0
+            )
+        )
+
+        # Sending something to a room host2 is still in wakes up the queue,
+        # which catches host2 up on room_1 first.
+        self.helper.send(room_2, "welcome back", tok=u1_token)
+        received_bodies = [pdu["content"].get("body") for pdu in self.pdus]
+        self.assertIn(
+            "welcome back", received_bodies, "test fault: host2 was not woken up"
+        )
+
+        self.assertNotIn("host2 has gone, let's talk about them", received_bodies)
 
 
 class FederationStickyEventCatchUpTestCase(_FederationCatchUpTestCaseBase):
