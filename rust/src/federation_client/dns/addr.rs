@@ -13,6 +13,7 @@
  */
 
 use std::{
+    collections::HashMap,
     io,
     net::{SocketAddr, ToSocketAddrs},
     panic::{self, AssertUnwindSafe},
@@ -28,9 +29,9 @@ use super::AddrLookup;
 /// Twisted's default `ThreadPool` size, which bounds today's `gai_resolver` pool.
 const MAX_LOOKUPS: usize = 20;
 
-/// Shared by every homeserver in the process and never stopped, as
-/// `getaddrinfo` can't be cancelled.
-static POOL: LazyLock<Pool> = LazyLock::new(|| Pool::new(MAX_LOOKUPS));
+/// One pool per homeserver name, never stopped, as `getaddrinfo` can't be
+/// cancelled.
+static POOLS: LazyLock<Mutex<HashMap<String, Arc<Pool>>>> = LazyLock::new(Default::default);
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -78,14 +79,29 @@ impl Pool {
 }
 
 /// `getaddrinfo` with `SOCK_STREAM`, `AF_UNSPEC` and no flags, at most
-/// [`MAX_LOOKUPS`] at once.
-pub struct GaiLookup;
+/// [`MAX_LOOKUPS`] at once per homeserver name.
+pub struct GaiLookup {
+    pool: Arc<Pool>,
+}
+
+impl GaiLookup {
+    pub fn new(server_name: &str) -> Self {
+        let mut pools = POOLS.lock().expect("gai_resolver pools poisoned");
+        let pool = pools
+            .entry(server_name.to_owned())
+            .or_insert_with(|| Arc::new(Pool::new(MAX_LOOKUPS)));
+        GaiLookup {
+            pool: Arc::clone(pool),
+        }
+    }
+}
 
 #[async_trait]
 impl AddrLookup for GaiLookup {
     async fn lookup(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         let host = host.to_owned();
-        POOL.run(move || (host.as_str(), port).to_socket_addrs().map(Vec::from_iter))
+        self.pool
+            .run(move || (host.as_str(), port).to_socket_addrs().map(Vec::from_iter))
             .await?
     }
 }
@@ -100,8 +116,15 @@ mod tests {
 
     #[test]
     fn looks_up_a_literal() {
-        let addrs = block_on(GaiLookup.lookup("127.0.0.1", 8448));
+        let addrs = block_on(GaiLookup::new("example.com").lookup("127.0.0.1", 8448));
         assert_eq!(addrs.unwrap(), [SocketAddr::from(([127, 0, 0, 1], 8448))]);
+    }
+
+    #[test]
+    fn one_pool_per_server_name() {
+        let a = GaiLookup::new("a.example.com");
+        assert!(Arc::ptr_eq(&a.pool, &GaiLookup::new("a.example.com").pool));
+        assert!(!Arc::ptr_eq(&a.pool, &GaiLookup::new("b.example.com").pool));
     }
 
     #[test]
