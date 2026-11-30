@@ -102,7 +102,7 @@ class MatrixRtcConfig(Config):
             ) from e
 
         self.transports = parsed.transports
-        self.advertise_msc4195_stable = parsed.advertise_msc4195_stable
+        self._advertise_msc4195_stable = parsed.advertise_msc4195_stable
 
     @cached_property
     def livekit_proxied_to_appservice(self) -> bool:
@@ -129,5 +129,5 @@ class MatrixRtcConfig(Config):
         supported depends on the service, which the admin has to tell us.
         """
         if self.livekit_proxied_to_appservice:
-            return self.advertise_msc4195_stable
+            return self._advertise_msc4195_stable
         return True
