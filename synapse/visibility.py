@@ -702,6 +702,8 @@ async def filter_events_for_server(
     """Filter a list of events based on whether the target server is allowed to
     see them.
 
+    Events in rooms that the target server is not currently in are filtered out.
+
     Args:
         storage
         clock
@@ -744,9 +746,22 @@ async def filter_events_for_server(
             ):
                 partial_state_invisible_event_ids.add(e.event_id)
 
+    # Filter out events in rooms that the target server is no longer in.
+    # `shared` and `world_readable` history visibility, as well as sticky events,
+    # don't depend on the target server's membership at the event.
+    # Outliers are exempt from this check (as we don't have state), see below.
+    rooms_target_server_not_in: set[str] = set()
+    for room_id in {e.room_id for e in events}:
+        hosts = await storage.state.get_current_hosts_in_room_or_partial_state_approximation(
+            room_id
+        )
+        if target_server_name not in hosts:
+            rooms_target_server_not_in.add(room_id)
+
     # Let's check to see if all the events have a history visibility
     # of "shared" or "world_readable". If that's the case then we don't
-    # need to check membership (as we know the server is in the room).
+    # need to check membership (as we have checked the server is in the room
+    # above).
     event_to_history_vis = await _event_to_history_vis(storage, events)
 
     # for any with restricted vis, we also need the memberships
@@ -782,7 +797,12 @@ async def filter_events_for_server(
             and sticky_until_ts is not None
             and now_ms < sticky_until_ts
         )
-        if event_visible_to_server(
+        # Outliers are exempt, as we don't have the state at them.
+        # This matches `_event_to_history_vis` which also treats them as visible to everyone.
+        if (
+            e.internal_metadata.is_outlier()
+            or e.room_id not in rooms_target_server_not_in
+        ) and event_visible_to_server(
             sender=e.sender,
             target_server_name=target_server_name,
             history_visibility=event_to_history_vis[e.event_id],

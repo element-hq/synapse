@@ -191,6 +191,11 @@ class FilterEventsForServerTestCase(unittest.HomeserverTestCase):
         self.assertNotIn("body", filtered[1].content)
 
     def test_erased_user(self) -> None:
+        # test_server is in the room
+        self.get_success(
+            inject_member_event(self.hs, TEST_ROOM_ID, "@resident:test_server", "join")
+        )
+
         # 4 message events, from erased and unerased users, with a membership
         # change in the middle of them.
         events_to_filter = []
