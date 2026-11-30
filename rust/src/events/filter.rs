@@ -78,6 +78,8 @@ pub fn event_visible_to_server(
     }
 
     if sticky {
+        // The intuition is that a sticky event always acts like 'shared'
+        // history visibility
         return Ok(true);
     }
 
