@@ -166,6 +166,11 @@ class JsonResourceTests(unittest.TestCase):
         self.assertEqual(channel.json_body["errcode"], "M_FORBIDDEN")
 
     def test_callback_limit_exceeded_exposes_retry_after(self) -> None:
+        """
+        A 429 response lists `Retry-After` in `Access-Control-Expose-Headers`.
+        Without it, cross-origin browser clients cannot read the header.
+        """
+
         def _callback(request: SynapseRequest, **kwargs: object) -> NoReturn:
             raise LimitExceededError(limiter_name="test", retry_after_ms=3000)
 
