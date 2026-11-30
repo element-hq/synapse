@@ -218,10 +218,9 @@ class FileStorageProviderBackend(StorageProvider):
     @trace_with_opname("FileStorageProviderBackend.delete")
     async def delete(self, path: str, file_info: FileInfo) -> None:
         # Convert to an absolute path.
-        fn = os.path.join(self.base_directory, path)
-        if os.path.isfile(fn):
-            await defer_to_thread(
-                self.reactor,
-                os.remove,
-                fn,
-            )
+        absolute_file_path = os.path.join(self.base_directory, path)
+        await defer_to_thread(
+            self.reactor,
+            os.remove,
+            absolute_file_path,
+        )

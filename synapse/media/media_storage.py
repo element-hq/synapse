@@ -473,9 +473,20 @@ class MediaStorage:
         Args:
             file_info: Metadata about the media file
         """
-        path = self._file_info_to_path(file_info)
+        paths = [self._file_info_to_path(file_info)]
+        if file_info.thumbnail and file_info.server_name:
+            paths.append(
+                self.filepaths.remote_media_thumbnail_rel_legacy(
+                    server_name=file_info.server_name,
+                    file_id=file_info.file_id,
+                    width=file_info.thumbnail.width,
+                    height=file_info.thumbnail.height,
+                    content_type=file_info.thumbnail.type,
+                )
+            )
         for provider in filter(None, [self.local_provider, *self.storage_providers]):
-            await provider.delete(path, file_info)
+            for path in paths:
+                await provider.delete(path, file_info)
 
 
 @trace
