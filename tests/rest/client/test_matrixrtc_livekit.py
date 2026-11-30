@@ -119,6 +119,7 @@ class MatrixRtcLiveKitTestCase(unittest.FederatingHomeserverTestCase):
                 self.OTHER_SERVER_NAME,
                 FEDERATION_STABLE_PATH,
                 json_body=self._federation_body(),
+                timeout=30_000,
             )
 
     def test_only_jwt_is_relayed(self) -> None:
@@ -220,6 +221,7 @@ class MatrixRtcLiveKitTestCase(unittest.FederatingHomeserverTestCase):
             self.OTHER_SERVER_NAME,
             FEDERATION_UNSTABLE_PATH,
             json_body=self._federation_body(slot_id="m.call#ROOM"),
+            timeout=30_000,
         )
 
     def test_remote_errors_are_mapped(self) -> None:

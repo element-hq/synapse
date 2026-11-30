@@ -194,6 +194,7 @@ class MatrixRtcLiveKitHandler:
                 destination,
                 FEDERATION_V1_PREFIX + GET_TOKEN_PATH,
                 json_body=content,
+                timeout=30_000,
             )
         except HttpResponseException as e:
             if not is_unknown_endpoint(e):
@@ -220,4 +221,5 @@ class MatrixRtcLiveKitHandler:
             destination,
             FEDERATION_MSC4195_UNSTABLE_PREFIX + GET_TOKEN_PATH,
             json_body=content,
+            timeout=30_000,
         )
