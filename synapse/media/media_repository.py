@@ -1650,7 +1650,9 @@ class MediaRepository:
                 try:
                     await self.media_storage.remove_file(file_info)
                 except OSError as e:
-                    logger.warning("Failed to remove file '%r', due to: %s", file_info, e)
+                    logger.warning(
+                        "Failed to remove file '%r', due to: %s", file_info, e
+                    )
                     if e.errno == errno.ENOENT:
                         pass
                     else:

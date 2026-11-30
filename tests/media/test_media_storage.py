@@ -152,9 +152,7 @@ class MediaStorageTests(unittest.HomeserverTestCase):
 
         async def store_and_remove() -> None:
             await self.media_storage.store_file(BytesIO(b"file"), file_info)
-            await self.media_storage.store_file(
-                BytesIO(b"thumb"), thumbnail_file_info
-            )
+            await self.media_storage.store_file(BytesIO(b"thumb"), thumbnail_file_info)
 
             paths = [
                 self.filepaths.local_media_filepath_rel(media_id),
