@@ -5505,6 +5505,31 @@ properties:
             m.room.encryption: 100
         trusted_private_chat: null
         public_chat: null
+  prevent_room_encryption_setup:
+    type: boolean
+    default: false
+    # This option is temporary and will be removed without notice.
+    # See https://github.com/element-hq/customer-success/issues/290 (internal).
+    io.element.undocumented: true
+    description: >-
+      Set to true to prevent local users from setting up encryption in rooms.
+
+      When enabled, clients will receive an error if they attempt to turn on
+      end-to-end encryption in new or existing rooms.
+
+      Existing encrypted rooms will remain encrypted.
+      These must be recreated to disable encryption.
+
+      This option is best paired with a method for disabling the UI for enabling
+      end-to-end encryption in users' Matrix clients as well.
+
+      This option does not prevent users on other homeservers from enabling
+      end-to-end encryption in rooms where they have permission to do so.
+
+      Known issues:
+      - If an encrypted room is _upgraded_ when this option is enabled,
+        the room upgrade will fail in a way that leaves a half-created successor room.
+
   forget_rooms_on_leave:
     type: boolean
     description: >-
@@ -6134,6 +6159,31 @@ properties:
         only_for_direct_messages: true
         only_from_local_users: true
         worker_to_run_on: worker_1
+  experimental_features:
+    type: ["object", "null"]
+    description: >-
+      Experimental features are undocumented features that are often subject to change or removal without notice.
+      See <https://element-hq.github.io/synapse/latest/development/experimental_features.html>.
+    io.element.undocumented: true
+    properties:
+      # NOTE: Not all experimental features are included here in the schema yet.
+      msc4388_mode:
+        type: string
+        enum: ["off", "open", "authenticated"]
+        default: "off"
+        description: |-
+          MSC4388: Secure out-of-band channel for sign in with QR.
+
+          Determines whether creating a rendezvous session is allowed and whether it requires authentication.
+
+          - `off` (default): The feature is disabled.
+          - `open`: The feature is enabled and does NOT require authentication.
+          - `authenticated`: The feature is enabled and requires authentication.
+
+          Enabling rendezvous sessions (with the `open` or `authenticated` options) requires
+          Matrix Authentication Service integration to be enabled (`matrix_authentication_service.enabled: true`).
+
+
 $defs:
   bytes:
     type: ["string", "integer"]
