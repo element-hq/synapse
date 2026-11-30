@@ -63,6 +63,14 @@ TransactionOneTimeKeysCount = dict[str, dict[str, dict[str, int]]]
 TransactionUnusedFallbackKeys = dict[str, dict[str, list[str]]]
 
 
+class Scopes(str, Enum):
+    """
+    All known scopes assignable to application services for extended privileges.
+    """
+
+    QUERY_ROOM_MEMBERSHIP = "urn:matrix:client:io.element.msc4502:rooms:is_joined"
+
+
 class ApplicationServiceState(Enum):
     DOWN = "down"
     UP = "up"
@@ -72,6 +80,27 @@ class ApplicationServiceState(Enum):
 class Namespace:
     exclusive: bool
     regex: Pattern[str]
+
+
+@attr.s(slots=True, frozen=True, auto_attribs=True)
+class ProxyPrefix:
+    """A path prefix under which requests are proxied to an application service
+    (MSC4512).
+    """
+
+    path_prefix: str
+    """
+    The path prefix, applied after the version segment(s) (either /vX/ or
+    /unstable/foo/):
+    - /_matrix/client/(unstable/[^/]+|v[^/]+)/{path_prefix}/.*
+    - /_matrix/federation/(unstable/[^/]+|v[^/]+)/{path_prefix}/.*
+    Must not end with a slash.
+    """
+
+    allow_guests: bool
+    """
+    Whether guest users may make proxied Client-Server requests under this prefix.
+    """
 
 
 class ApplicationService:
@@ -89,6 +118,14 @@ class ApplicationService:
     # values.
     NS_LIST = [NS_USERS, NS_ALIASES, NS_ROOMS]
 
+    # API prefixes that an application service may claim for proxying. Prefixes
+    # are applied after the version segment(s) (either /vX/ or /unstable/foo/):
+    # - /_matrix/client/(unstable/[^/]+|v[^/]+)/{prefix}/.*
+    # - /_matrix/federation/(unstable/[^/]+|v[^/]+)/{prefix}/.*
+    ALLOWED_PROXY_PREFIXES = (
+        ProxyPrefix(path_prefix="rtc/livekit", allow_guests=True),
+    )
+
     def __init__(
         self,
         token: str,
@@ -101,13 +138,20 @@ class ApplicationService:
         rate_limited: bool = True,
         ip_range_whitelist: IPSet | None = None,
         supports_ephemeral: bool = False,
+        supports_unstable_ephemeral: bool = False,
         msc3202_transaction_extensions: bool = False,
         msc4190_device_management: bool = False,
+        scopes: Iterable[str] = frozenset(),
+        proxy_prefix: str | None = None,
+        proxy_url: str | None = None,
     ):
         self.token = token
         self.url = (
             url.rstrip("/") if isinstance(url, str) else None
         )  # url must not end with a slash
+        self.proxy_prefix, self.proxy_url = self._parse_proxy_config(
+            proxy_prefix, proxy_url
+        )
         self.hs_token = hs_token
         # The full Matrix ID for this application service's sender.
         self.sender = sender
@@ -125,6 +169,7 @@ class ApplicationService:
         self.namespaces = self._check_namespaces(namespaces)
         self.id = id
         self.ip_range_whitelist = ip_range_whitelist
+        self.supports_unstable_ephemeral = supports_unstable_ephemeral
         self.supports_ephemeral = supports_ephemeral
         self.msc3202_transaction_extensions = msc3202_transaction_extensions
         self.msc4190_device_management = msc4190_device_management
@@ -137,6 +182,11 @@ class ApplicationService:
             self.protocols = set(protocols)
         else:
             self.protocols = set()
+
+        self.scopes = set(scopes)
+        unknown_scopes = self.scopes - frozenset(Scopes)
+        if unknown_scopes:
+            raise ValueError(f"Unknown application service scope(s): {unknown_scopes}")
 
         self.rate_limited = rate_limited
 
@@ -189,6 +239,39 @@ class ApplicationService:
         if namespace:
             return namespace.exclusive
         return False
+
+    @staticmethod
+    def _parse_proxy_config(
+        proxy_prefix: str | None, proxy_url: str | None
+    ) -> tuple[ProxyPrefix | None, str | None]:
+        """Validates the supplied proxy configuration.
+
+        Args:
+            proxy_prefix: The proxy_prefix value read from the registration file.
+            proxy_url: The proxy_url value read from the registration file.
+        Returns:
+            The matching entry from `ALLOWED_PROXY_PREFIXES` and the proxy URL
+            without a trailing slash, or `(None, None)` if proxying is not
+            configured.
+        Raises:
+            KeyError: if only one of `proxy_prefix` and `proxy_url` is set.
+            ValueError: if `proxy_prefix` or `proxy_url` is empty, or if
+                `proxy_prefix` is not an allowed prefix.
+        """
+        if (proxy_prefix is None) != (proxy_url is None):
+            raise KeyError("proxy_url and proxy_prefix must always be set together")
+        if proxy_prefix is None or proxy_url is None:
+            return None, None
+        if not proxy_prefix or not proxy_url:
+            raise ValueError("proxy_prefix and proxy_url must be non-empty strings")
+
+        # Strip the trailing slash per TODO (because it makes regex building later easier)
+        path = proxy_prefix.rstrip("/")
+        url = proxy_url.rstrip("/")  # must not end with a slash
+        for allowed_proxy_prefix in ApplicationService.ALLOWED_PROXY_PREFIXES:
+            if allowed_proxy_prefix.path_prefix == path:
+                return allowed_proxy_prefix, url
+        raise ValueError(f"cannot claim reserved proxy prefix {proxy_prefix!r}")
 
     @cached(num_args=1, cache_context=True)
     async def _matches_user_in_member_list(
@@ -376,6 +459,9 @@ class ApplicationService:
 
     def is_interested_in_protocol(self, protocol: str) -> bool:
         return protocol in self.protocols
+
+    def has_scope(self, scope: Scopes) -> bool:
+        return scope in self.scopes
 
     def is_exclusive_alias(self, alias: str) -> bool:
         return self._is_exclusive(ApplicationService.NS_ALIASES, alias)

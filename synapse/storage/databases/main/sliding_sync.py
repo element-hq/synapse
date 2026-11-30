@@ -96,6 +96,22 @@ class SlidingSyncStore(SQLBaseStore):
             replaces_index="sliding_sync_membership_snapshots_user_id",
         )
 
+        self.db_pool.updates.register_background_index_update(
+            update_name="sliding_sync_connections_last_used_ts_idx",
+            index_name="sliding_sync_connections_last_used_ts_idx",
+            table="sliding_sync_connections",
+            columns=("last_used_ts",),
+            where_clause="last_used_ts IS NOT NULL",
+        )
+
+        self.db_pool.updates.register_background_index_update(
+            update_name="sliding_sync_connection_lazy_members_conn_pos_idx",
+            index_name="sliding_sync_connection_lazy_members_conn_pos_idx",
+            table="sliding_sync_connection_lazy_members",
+            columns=("connection_position",),
+            where_clause="connection_position IS NOT NULL",
+        )
+
         if self.hs.config.worker.run_background_tasks:
             self.clock.looping_call(
                 self.delete_old_sliding_sync_connections,
@@ -186,15 +202,35 @@ class SlidingSyncStore(SQLBaseStore):
         # First we fetch (or create) the connection key associated with the
         # previous connection position.
         if previous_connection_position is not None:
+            lock_clause = ""
+            if isinstance(self.database_engine, PostgresEngine):
+                # Lock the sliding sync connection row for update upfront,
+                # to prevent deadlocks between concurrent transactions
+                # (which can retry again and again without making progress).
+                #
+                # (We don't need to explicitly lock in the other branch,
+                # where we re-create the connection, as that implies a lock
+                # anyway)
+                #
+                # Specifically, the statements seen to deadlock against
+                # each other were
+                # `INSERT INTO sliding_sync_connection_lazy_members`
+                # with conflicting tuples on
+                #     "sliding_sync_connection_lazy_members_idx" UNIQUE, btree
+                #     (connection_key, room_id, user_id)
+                # https://www.postgresql.org/docs/current/explicit-locking.html#LOCKING-ROWS
+                lock_clause = "FOR NO KEY UPDATE OF sliding_sync_connections"
+
             # The `previous_connection_position` is a user-supplied value, so we
             # need to make sure that the one they supplied is actually theirs.
-            sql = """
+            sql = f"""
                 SELECT connection_key
                 FROM sliding_sync_connection_positions
                 INNER JOIN sliding_sync_connections USING (connection_key)
                 WHERE
                     connection_position = ?
                     AND user_id = ? AND effective_device_id = ? AND conn_id = ?
+                {lock_clause}
             """
             txn.execute(
                 sql, (previous_connection_position, user_id, device_id, conn_id)
@@ -338,6 +374,15 @@ class SlidingSyncStore(SQLBaseStore):
                 (have_sent_room.status.value, have_sent_room.last_token)
             )
 
+        for (
+            room_id,
+            have_sent_room,
+        ) in per_connection_state.sticky_events._statuses.items():
+            key_values.append((connection_position, "sticky_events", room_id))
+            value_values.append(
+                (have_sent_room.status.value, have_sent_room.last_token)
+            )
+
         self.db_pool.simple_upsert_many_txn(
             txn,
             table="sliding_sync_connection_streams",
@@ -355,6 +400,11 @@ class SlidingSyncStore(SQLBaseStore):
         )
 
         # ... and upsert changes to the room configs.
+        #
+        # We deliberately don't persist `RoomSyncConfig.sticky_events`. It only says
+        # whether the current request asked for sticky events in the room (as per the
+        # `lists`/`rooms` of the extension), not what the client has received, which
+        # is tracked separately in `PerConnectionState.sticky_events`.
         keys = []
         values = []
         for room_id, room_config in per_connection_state.room_configs.items():
@@ -517,6 +567,9 @@ class SlidingSyncStore(SQLBaseStore):
             room_configs[room_id] = RoomSyncConfig(
                 timeline_limit=timeline_limit,
                 required_state_map=stored_required_state_id_maps[required_state_id],
+                # `RoomSyncConfig.sticky_events` is not persisted and instead is
+                # determined by the request (use the default here)
+                # sticky_events=False
             )
 
         # Clean up any `required_state_id`s that are no longer used by any
@@ -560,6 +613,7 @@ class SlidingSyncStore(SQLBaseStore):
         rooms: dict[str, HaveSentRoom[str]] = {}
         receipts: dict[str, HaveSentRoom[str]] = {}
         account_data: dict[str, HaveSentRoom[str]] = {}
+        sticky_events: dict[str, HaveSentRoom[str]] = {}
 
         receipt_rows = self.db_pool.simple_select_list_txn(
             txn,
@@ -582,6 +636,8 @@ class SlidingSyncStore(SQLBaseStore):
                 receipts[room_id] = have_sent_room
             elif stream == "account_data":
                 account_data[room_id] = have_sent_room
+            elif stream == "sticky_events":
+                sticky_events[room_id] = have_sent_room
             else:
                 # For forwards compatibility we ignore unknown streams, as in
                 # future we want to be able to easily add more stream types.
@@ -592,6 +648,7 @@ class SlidingSyncStore(SQLBaseStore):
             rooms=RoomStatusMap(rooms),
             receipts=RoomStatusMap(receipts),
             account_data=RoomStatusMap(account_data),
+            sticky_events=RoomStatusMap(sticky_events),
             room_configs=room_configs,
             room_lazy_membership={},
         )
@@ -774,6 +831,7 @@ class PerConnectionStateDB:
     rooms: "RoomStatusMap[str]"
     receipts: "RoomStatusMap[str]"
     account_data: "RoomStatusMap[str]"
+    sticky_events: "RoomStatusMap[str]"
 
     room_configs: Mapping[str, "RoomSyncConfig"]
 
@@ -820,11 +878,24 @@ class PerConnectionStateDB:
             for room_id, status in per_connection_state.account_data.get_updates().items()
         }
 
+        sticky_events = {
+            room_id: HaveSentRoom(
+                status=status.status,
+                last_token=(
+                    await status.last_token.to_string(store)
+                    if status.last_token is not None
+                    else None
+                ),
+            )
+            for room_id, status in per_connection_state.sticky_events.get_updates().items()
+        }
+
         log_kv(
             {
                 "rooms": rooms,
                 "receipts": receipts,
                 "account_data": account_data,
+                "sticky_events": sticky_events,
                 "room_configs": per_connection_state.room_configs.maps[0],
             }
         )
@@ -834,6 +905,7 @@ class PerConnectionStateDB:
             rooms=RoomStatusMap(rooms),
             receipts=RoomStatusMap(receipts),
             account_data=RoomStatusMap(account_data),
+            sticky_events=RoomStatusMap(sticky_events),
             room_configs=per_connection_state.room_configs.maps[0],
             room_lazy_membership=per_connection_state.room_lazy_membership,
         )
@@ -874,10 +946,23 @@ class PerConnectionStateDB:
             for room_id, status in self.account_data._statuses.items()
         }
 
+        sticky_events = {
+            room_id: HaveSentRoom(
+                status=status.status,
+                last_token=(
+                    await MultiWriterStreamToken.parse(store, status.last_token)
+                    if status.last_token is not None
+                    else None
+                ),
+            )
+            for room_id, status in self.sticky_events._statuses.items()
+        }
+
         return PerConnectionState(
             last_used_ts=self.last_used_ts,
             rooms=RoomStatusMap(rooms),
             receipts=RoomStatusMap(receipts),
             account_data=RoomStatusMap(account_data),
+            sticky_events=RoomStatusMap(sticky_events),
             room_configs=self.room_configs,
         )

@@ -25,11 +25,13 @@ import logging
 import re
 from enum import Enum
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Awaitable
+from typing import TYPE_CHECKING, Awaitable, NoReturn
 from urllib import parse as urlparse
 
 import attr
 from prometheus_client.core import Histogram
+from pydantic import Field, PositiveInt, StrictStr, model_validator
+from typing_extensions import Self
 
 from twisted.web.server import Request
 
@@ -53,8 +55,9 @@ from synapse.api.errors import (
 from synapse.api.filtering import Filter
 from synapse.events.utils import (
     EventClientSerializer,
+    EventFormat,
+    FilteredEvent,
     SerializeEventConfig,
-    format_event_for_client_v2,
 )
 from synapse.handlers.pagination import GetMessagesResult
 from synapse.http.server import HttpServer
@@ -62,6 +65,7 @@ from synapse.http.servlet import (
     ResolveRoomIdMixin,
     RestServlet,
     assert_params_in_dict,
+    parse_and_validate_json_object_from_request,
     parse_boolean,
     parse_enum,
     parse_integer,
@@ -79,10 +83,20 @@ from synapse.rest.client.transactions import HttpTransactionCache
 from synapse.state import CREATE_KEY, POWER_KEY
 from synapse.storage.databases.main import DataStore
 from synapse.streams.config import PaginationConfig
-from synapse.types import JsonDict, Requester, StreamToken, ThirdPartyInstanceID, UserID
+from synapse.types import (
+    Absent,
+    AbsentType,
+    JsonDict,
+    Requester,
+    StreamToken,
+    ThirdPartyInstanceID,
+    UserID,
+)
+from synapse.types.rest import RequestBodyModel
 from synapse.types.state import StateFilter
 from synapse.util.cancellation import cancellable
 from synapse.util.clock import Clock
+from synapse.util.duration import Duration
 from synapse.util.events import generate_fake_event_id
 from synapse.util.stringutils import parse_and_validate_server_name
 
@@ -214,9 +228,8 @@ class RoomStateEventRestServlet(RestServlet):
         self.auth = hs.get_auth()
         self.clock = hs.get_clock()
         self._event_serializer = hs.get_event_client_serializer()
-        self._max_event_delay_ms = hs.config.server.max_event_delay_ms
         self._spam_checker_module_callbacks = hs.get_module_api_callbacks().spam_checker
-        self._msc4354_enabled = hs.config.experimental.msc4354_enabled
+        self._msc4140_enabled = hs.config.server.msc4140_enabled
 
     def register(self, http_server: HttpServer) -> None:
         # /rooms/$roomid/state/$eventtype
@@ -286,10 +299,10 @@ class RoomStateEventRestServlet(RestServlet):
 
         if format == "event":
             event = await self._event_serializer.serialize_event(
-                data,
+                FilteredEvent.state(data),
                 self.clock.time_msec(),
-                config=SerializeEventConfig(
-                    event_format=format_event_for_client_v2,
+                config=await self._event_serializer.create_config(
+                    event_format=EventFormat.ClientV2,
                     requester=requester,
                 ),
             )
@@ -315,6 +328,28 @@ class RoomStateEventRestServlet(RestServlet):
 
         content = parse_json_object_from_request(request)
 
+        origin_server_ts = None
+        if requester.app_service_id:
+            origin_server_ts = parse_integer(request, "ts")
+
+        # FIXME(MSC4140): remove by 2026-12-31, once RoomDelayedEventRestServlet has been stable for a suitable amount of time.
+        delay = _parse_request_for_delayed_event_delay(request, self._msc4140_enabled)
+        if delay is not None:
+            delay_id = await self.delayed_events_handler.add(
+                requester,
+                room_id=room_id,
+                event_type=event_type,
+                state_key=state_key,
+                origin_server_ts=origin_server_ts,
+                content=content,
+                delay=delay,
+                sticky_duration_ms=None,
+            )
+
+            set_tag("delay_id", delay_id)
+            ret = {"delay_id": delay_id}
+            return 200, ret
+
         is_requester_admin = await self.auth.is_server_admin(requester)
         if not is_requester_admin:
             spam_check = (
@@ -333,31 +368,6 @@ class RoomStateEventRestServlet(RestServlet):
                     errcode=spam_check[0],
                     additional_fields=spam_check[1],
                 )
-
-        origin_server_ts = None
-        if requester.app_service:
-            origin_server_ts = parse_integer(request, "ts")
-
-        sticky_duration_ms: int | None = None
-        if self._msc4354_enabled:
-            sticky_duration_ms = parse_integer(request, StickyEvent.QUERY_PARAM_NAME)
-
-        delay = _parse_request_delay(request, self._max_event_delay_ms)
-        if delay is not None:
-            delay_id = await self.delayed_events_handler.add(
-                requester,
-                room_id=room_id,
-                event_type=event_type,
-                state_key=state_key,
-                origin_server_ts=origin_server_ts,
-                content=content,
-                delay=delay,
-                sticky_duration_ms=sticky_duration_ms,
-            )
-
-            set_tag("delay_id", delay_id)
-            ret = {"delay_id": delay_id}
-            return 200, ret
 
         try:
             if event_type == EventTypes.Member:
@@ -380,10 +390,6 @@ class RoomStateEventRestServlet(RestServlet):
                     "room_id": room_id,
                     "sender": requester.user.to_string(),
                 }
-                if sticky_duration_ms is not None:
-                    event_dict[StickyEvent.EVENT_FIELD_NAME] = StickyEventField(
-                        duration_ms=sticky_duration_ms
-                    )
 
                 if state_key is not None:
                     event_dict["state_key"] = state_key
@@ -415,7 +421,7 @@ class RoomSendEventRestServlet(TransactionRestServlet):
         self.event_creation_handler = hs.get_event_creation_handler()
         self.delayed_events_handler = hs.get_delayed_events_handler()
         self.auth = hs.get_auth()
-        self._max_event_delay_ms = hs.config.server.max_event_delay_ms
+        self._msc4140_enabled = hs.config.server.msc4140_enabled
         self._msc4354_enabled = hs.config.experimental.msc4354_enabled
 
     def register(self, http_server: HttpServer) -> None:
@@ -434,14 +440,21 @@ class RoomSendEventRestServlet(TransactionRestServlet):
         content = parse_json_object_from_request(request)
 
         origin_server_ts = None
-        if requester.app_service:
+        if requester.app_service_id:
             origin_server_ts = parse_integer(request, "ts")
 
         sticky_duration_ms: int | None = None
         if self._msc4354_enabled:
-            sticky_duration_ms = parse_integer(request, StickyEvent.QUERY_PARAM_NAME)
+            sticky_duration_ms = parse_integer(request, StickyEvent.REQUEST_PARAM_NAME)
+            if sticky_duration_ms is not None and sticky_duration_ms <= 0:
+                raise SynapseError(
+                    HTTPStatus.BAD_REQUEST,
+                    f"{StickyEvent.REQUEST_PARAM_NAME} must be strictly positive",
+                    Codes.INVALID_PARAM,
+                )
 
-        delay = _parse_request_delay(request, self._max_event_delay_ms)
+        # FIXME(MSC4140): remove by 2026-12-31, once RoomDelayedEventRestServlet has been stable for a suitable amount of time.
+        delay = _parse_request_for_delayed_event_delay(request, self._msc4140_enabled)
         if delay is not None:
             delay_id = await self.delayed_events_handler.add(
                 requester,
@@ -514,47 +527,140 @@ class RoomSendEventRestServlet(TransactionRestServlet):
         )
 
 
-def _parse_request_delay(
-    request: SynapseRequest,
-    max_delay: int | None,
-) -> int | None:
+class RoomDelayedEventRestServlet(TransactionRestServlet):
+    CATEGORY = "Delayed event management requests"
+    PATTERNS = client_patterns(
+        "/org.matrix.msc4140/rooms/(?P<room_id>[^/]*)/delayed_event/(?P<event_type>[^/]*)/(?P<txn_id>[^/]*)$",
+        releases=(),
+        unstable=True,
+    )
+
+    def __init__(self, hs: "HomeServer"):
+        super().__init__(hs)
+        self.delayed_events_handler = hs.get_delayed_events_handler()
+        self.auth = hs.get_auth()
+        self._msc4140_enabled = hs.config.server.msc4140_enabled
+        self._msc4354_enabled = hs.config.experimental.msc4354_enabled
+
+    async def on_PUT(
+        self, request: SynapseRequest, room_id: str, event_type: str, txn_id: str
+    ) -> tuple[int, JsonDict]:
+        requester = await self.auth.get_user_by_req(request, allow_guest=True)
+        set_tag("txn_id", txn_id)
+
+        return await self.txns.fetch_or_execute_request(
+            request,
+            requester,
+            self._do,
+            request,
+            requester,
+            room_id,
+            event_type,
+        )
+
+    class DelayedEventBodyModel(RequestBodyModel):
+        delay_ms: PositiveInt
+        content: JsonDict
+        state_key: StrictStr | AbsentType = Absent
+
+    class StickyDelayedEventBodyModel(DelayedEventBodyModel):
+        sticky_duration_ms: PositiveInt | AbsentType = Field(
+            Absent, alias=StickyEvent.REQUEST_PARAM_NAME
+        )
+
+        @model_validator(mode="after")
+        def validate_sticky(self) -> Self:
+            if self.state_key is not Absent and self.sticky_duration_ms is not Absent:
+                raise ValueError("Cannot specify both state_key and sticky_duration_ms")
+            return self
+
+    async def _do(
+        self,
+        request: SynapseRequest,
+        requester: Requester,
+        room_id: str,
+        event_type: str,
+    ) -> tuple[int, JsonDict]:
+        if not self._msc4140_enabled:
+            _raise_delayed_events_unsupported()
+
+        if not self._msc4354_enabled:
+            # When the MSC is disabled, skip validating the sticky duration field
+            request_body = parse_and_validate_json_object_from_request(
+                request, self.DelayedEventBodyModel
+            )
+            sticky_duration_ms = None
+        else:
+            request_body = parse_and_validate_json_object_from_request(
+                request, self.StickyDelayedEventBodyModel
+            )
+            sticky_duration_ms = (
+                request_body.sticky_duration_ms
+                if request_body.sticky_duration_ms is not Absent
+                else None
+            )
+
+        state_key = (
+            request_body.state_key if request_body.state_key is not Absent else None
+        )
+
+        origin_server_ts = None
+        if requester.app_service_id:
+            origin_server_ts = parse_integer(request, "ts")
+
+        delay_id = await self.delayed_events_handler.add(
+            requester,
+            room_id=room_id,
+            event_type=event_type,
+            state_key=state_key,
+            origin_server_ts=origin_server_ts,
+            content=request_body.content,
+            delay=Duration(milliseconds=request_body.delay_ms),
+            sticky_duration_ms=sticky_duration_ms,
+        )
+
+        set_tag("delay_id", delay_id)
+        ret = {"delay_id": delay_id}
+        return 200, ret
+
+
+def _parse_request_for_delayed_event_delay(
+    request: SynapseRequest, msc4140_enabled: bool
+) -> Duration | None:
     """Parses from the request string the delay parameter for
         delayed event requests, and checks it for correctness.
 
     Args:
         request: the twisted HTTP request.
-        max_delay: the maximum allowed value of the delay parameter,
-            or None if no delay parameter is allowed.
     Returns:
         The value of the requested delay, or None if it was absent.
 
     Raises:
-        SynapseError: if the delay parameter is present and forbidden,
-            or if it exceeds the maximum allowed value.
+        SynapseError: if the delay parameter is present and invalid.
     """
-    delay = parse_integer(request, "org.matrix.msc4140.delay")
-    if delay is None:
+    delay_param_name = "org.matrix.msc4140.delay"
+    # Allow negatives here to validate the delay only if delayed events are enabled,
+    # and so that any non-positive value is rejected with the same error
+    delay_ms = parse_integer(request, delay_param_name, negative=True)
+    if delay_ms is None:
         return None
-    if max_delay is None:
+    if not msc4140_enabled:
+        _raise_delayed_events_unsupported()
+    if delay_ms <= 0:
         raise SynapseError(
             HTTPStatus.BAD_REQUEST,
-            "Delayed events are not supported on this server",
-            Codes.UNKNOWN,
-            {
-                "org.matrix.msc4140.errcode": "M_MAX_DELAY_UNSUPPORTED",
-            },
+            f"Query parameter {delay_param_name} must be an integer greater than zero.",
+            Codes.INVALID_PARAM,
         )
-    if delay > max_delay:
-        raise SynapseError(
-            HTTPStatus.BAD_REQUEST,
-            "The requested delay exceeds the allowed maximum.",
-            Codes.UNKNOWN,
-            {
-                "org.matrix.msc4140.errcode": "M_MAX_DELAY_EXCEEDED",
-                "org.matrix.msc4140.max_delay": max_delay,
-            },
-        )
-    return delay
+    return Duration(milliseconds=delay_ms)
+
+
+def _raise_delayed_events_unsupported() -> NoReturn:
+    raise SynapseError(
+        HTTPStatus.FORBIDDEN,
+        "Sending delayed events is disabled on this homeserver",
+        Codes.FORBIDDEN,
+    )
 
 
 # TODO: Needs unit testing for room ID + alias joins
@@ -866,7 +972,9 @@ async def encode_messages_response(
         serialized_result[
             "state"
         ] = await serialize_deps.event_serializer.serialize_events(
-            get_messages_result.state, time_now, config=serialize_options
+            [FilteredEvent.state(e) for e in get_messages_result.state],
+            time_now,
+            config=serialize_options,
         )
 
     return serialized_result
@@ -922,7 +1030,7 @@ class RoomMessageListRestServlet(RestServlet):
         ):
             as_client_event = False
 
-        serialize_options = SerializeEventConfig(
+        serialize_options = await self.event_serializer.create_config(
             as_client_event=as_client_event, requester=requester
         )
 
@@ -1111,7 +1219,7 @@ class RoomEventServlet(RestServlet):
                 event,
                 self.clock.time_msec(),
                 bundle_aggregations=aggregations,
-                config=SerializeEventConfig(requester=requester),
+                config=await self._event_serializer.create_config(requester=requester),
             )
             return 200, event_dict
 
@@ -1151,7 +1259,9 @@ class RoomEventContextServlet(RestServlet):
             raise SynapseError(404, "Event not found.", errcode=Codes.NOT_FOUND)
 
         time_now = self.clock.time_msec()
-        serializer_options = SerializeEventConfig(requester=requester)
+        serializer_options = await self._event_serializer.create_config(
+            requester=requester
+        )
         results = {
             "events_before": await self._event_serializer.serialize_events(
                 event_context.events_before,
@@ -1172,7 +1282,7 @@ class RoomEventContextServlet(RestServlet):
                 config=serializer_options,
             ),
             "state": await self._event_serializer.serialize_events(
-                event_context.state,
+                [FilteredEvent.state(e) for e in event_context.state],
                 time_now,
                 config=serializer_options,
             ),
@@ -1435,6 +1545,7 @@ class RoomRedactEventRestServlet(TransactionRestServlet):
                         event_id=event_id,
                         initial_redaction_event=event,
                         relation_types=with_relations,
+                        room_version=room_version,
                     )
 
             event_id = event.event_id
@@ -1528,7 +1639,7 @@ class RoomAliasListServlet(RestServlet):
     PATTERNS = [
         re.compile(
             r"^/_matrix/client/unstable/org\.matrix\.msc2432"
-            r"/rooms/(?P<room_id>[^/]*)/aliases"
+            r"/rooms/(?P<room_id>[^/]*)/aliases$"
         ),
     ] + list(client_patterns("/rooms/(?P<room_id>[^/]*)/aliases$", unstable=False))
     CATEGORY = "Client API requests"
@@ -1715,16 +1826,18 @@ class RoomHierarchyRestServlet(RestServlet):
 
 class RoomSummaryRestServlet(ResolveRoomIdMixin, RestServlet):
     PATTERNS = (
-        # deprecated endpoint, to be removed
+        # deprecated unstable endpoint, to be removed
         re.compile(
             "^/_matrix/client/unstable/im.nheko.summary"
             "/rooms/(?P<room_identifier>[^/]*)/summary$"
         ),
-        # recommended endpoint
+        # recommended unstable endpoint
         re.compile(
             "^/_matrix/client/unstable/im.nheko.summary"
             "/summary/(?P<room_identifier>[^/]*)$"
         ),
+        # stable endpoint
+        re.compile("^/_matrix/client/v1/room_summary/(?P<room_identifier>[^/]*)$"),
     )
     CATEGORY = "Client API requests"
 
@@ -1772,14 +1885,14 @@ def register_servlets(hs: "HomeServer", http_server: HttpServer) -> None:
     RoomTypingRestServlet(hs).register(http_server)
     RoomEventContextServlet(hs).register(http_server)
     RoomHierarchyRestServlet(hs).register(http_server)
-    if hs.config.experimental.msc3266_enabled:
-        RoomSummaryRestServlet(hs).register(http_server)
+    RoomSummaryRestServlet(hs).register(http_server)
     RoomEventServlet(hs).register(http_server)
     JoinedRoomsRestServlet(hs).register(http_server)
     RoomAliasListServlet(hs).register(http_server)
     SearchRestServlet(hs).register(http_server)
     RoomCreateRestServlet(hs).register(http_server)
     TimestampLookupRestServlet(hs).register(http_server)
+    RoomDelayedEventRestServlet(hs).register(http_server)
 
     # Some servlets only get registered for the main process.
     if hs.config.worker.worker_app is None:

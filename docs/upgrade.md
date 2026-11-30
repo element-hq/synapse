@@ -117,6 +117,127 @@ each upgrade are complete before moving on to the next upgrade, to avoid
 stacking them up. You can monitor the currently running background updates with
 [the Admin API](usage/administration/admin_api/background_updates.html#status).
 
+# Upgrading to v1.165.0
+
+## Python 3.11+ is now required
+
+The minimum supported Python version has been increased from v3.10 to v3.11.
+You will need Python 3.11+ to run Synapse v1.165.0.
+
+If you use current versions of the
+[matrixorg/synapse](setup/installation.html#docker-images-and-ansible-playbooks)
+Docker images, no action is required.
+
+## Stable MatrixRTC transport discovery
+
+Synapse has added stable support for [MSC4143](https://github.com/matrix-org/matrix-spec-proposals/pull/4143)
+and serves `GET /_matrix/client/v1/rtc/transports` with the transports configured in
+[`matrix_rtc.transports`](usage/configuration/config_documentation.md#matrix_rtc).
+
+Clients that implement the stable LiveKit transport from [MSC4195](https://github.com/matrix-org/matrix-spec-proposals/pull/4195)
+expect transports of type `m.livekit`. The `livekit` transport type is deprecated. An
+`m.livekit` config entry should be added for each LiveKit SFU. As long as clients still
+depend on the unstable LiveKit transport from earlier versions of [MSC4195](https://github.com/matrix-org/matrix-spec-proposals/pull/4195),
+matching `livekit` entries should still be listed in addition.
+
+# Upgrading to v1.163.0
+
+## `limit_profile_requests_to_users_who_share_rooms` now requires `require_auth_for_profile_requests`
+
+The shared-room check enabled by
+[`limit_profile_requests_to_users_who_share_rooms`](usage/configuration/config_documentation.md#limit_profile_requests_to_users_who_share_rooms)
+is only applied to authenticated requests, and profile requests are only
+authenticated when
+[`require_auth_for_profile_requests`](usage/configuration/config_documentation.md#require_auth_for_profile_requests)
+is enabled. Enabling the former without the latter therefore never restricted
+any profile lookup.
+
+Synapse will now refuse to start with that combination. If you have
+`limit_profile_requests_to_users_who_share_rooms: true` in your configuration,
+either also set `require_auth_for_profile_requests: true`, or remove the option to
+keep the behaviour you have today.
+
+## Privacy-preserving `/requestToken` responses are now enabled by default
+
+The default value of `request_token_inhibit_3pid_errors` has changed from `false`
+to `true`. Synapse will now conceal whether an email address is associated with an
+account when responding to `/requestToken` requests, unless the setting is
+explicitly configured as `false`.
+
+Administrators who rely on the previous responses can retain them by adding the
+following to their configuration:
+
+```yaml
+request_token_inhibit_3pid_errors: false
+```
+
+# Upgrading to v1.161.0
+
+## Deprecation of `matrix_rtc.livekit_service_url`
+
+When configuring the MatrixRTC LiveKit transport, the `livekit_service_url` is now
+deprecated but should continue to be listed to ensure backwards compatibility with
+older clients. A new sibling `url` config property is added that should be set to
+your SFU's WebSocket URL. Clients that support `url` will use the Client-Server API
+to (indirectly) interact with the LiveKit authorization service. The service needs
+to be set up as an application service in order to support these endpoints. See
+https://github.com/element-hq/lk-jwt-service and
+https://element-hq.github.io/synapse/v1.161/usage/configuration/config_documentation.html#matrix_rtc
+for further details.
+
+# Upgrading to v1.159.0
+
+## Change of signing key expiry date for the Debian/Ubuntu package repository (2026)
+
+Administrators using the Debian/Ubuntu packages from `packages.matrix.org`,
+please be aware that we have recently updated the expiry date on the repository's GPG signing key,
+but this change must be imported into your keyring.
+
+If you have the `matrix-org-archive-keyring` package installed and it updates before the current key expires, this should
+happen automatically.
+
+Otherwise, if you see an error similar to `The following signatures were invalid: EXPKEYSIG F473DD4473365DE1`, you
+will need to get a fresh copy of the keys. You can do so with:
+
+```sh
+sudo wget -O /usr/share/keyrings/matrix-org-archive-keyring.gpg https://packages.matrix.org/debian/matrix-org-archive-keyring.gpg
+```
+
+The old version of the key will expire on `2027-03-15`.
+
+# Upgrading to v1.158.0
+
+## Drop support for Ubuntu 25.10 'Questing Quokka', add support for Ubuntu 26.04 'Resolute Raccoon'
+
+Ubuntu 25.10 'Questing Quokka' [is end-of-life as of
+2026-07-01](https://endoflife.date/ubuntu). This release drops support for Ubuntu 25.10,
+and in its place adds support for Ubuntu 26.04 'Resolute Raccoon'.
+
+# Upgrading to v1.157.0
+
+## MSC3861 Auth Delegation must be migrated to stable Matrix Authentication Service integration
+
+Support for the deprecated MSC3861 Auth Delegation (`experimental_features.msc3861`)
+has been dropped in this version, in favour of the stable Matrix Authentication Service
+integration.
+
+See [the previous upgrade notes](#stable-integration-with-matrix-authentication-service)
+and the [`matrix_authentication_service` section in the Configuration Manual](usage/configuration/config_documentation.md#matrix_authentication_service)
+for more information.
+
+# Upgrading to v1.152.0
+
+## Workers which quarantine media must be stream writers
+
+A new [`quarantined_media_changes` stream writer](./workers.md#the-quarantined_media_changes-stream) is
+introduced. Existing deployments which route the `/quarantine_media` endpoints to a
+worker (instead of the main process) *must* also add those workers to the
+`quarantined_media_changes` stream writer list. Quarantining media will not work without
+this.
+
+If your deployment does not use workers, or instead uses the main process for
+quarantining media, you do not need to make any changes to your configuration.
+
 # Upgrading to v1.150.0
 
 ## Removal of the `systemd` pip extra
@@ -314,7 +435,8 @@ using these metrics.
 Support for [Matrix Authentication Service (MAS)](https://github.com/element-hq/matrix-authentication-service) is now stable, with a simplified configuration.
 This stable integration requires MAS 0.20.0 or later.
 
-The existing `experimental_features.msc3861` configuration option is now deprecated and will be removed in Synapse v1.137.0.
+The existing `experimental_features.msc3861` configuration option is now deprecated and will be removed in Synapse v1.157.0.
+(*Note*: this previously read v1.137.0 but the removal date was missed.)
 
 Synapse deployments already using MAS should now use the new configuration options:
 

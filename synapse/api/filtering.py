@@ -123,6 +123,13 @@ USER_FILTER_SCHEMA = {
         "filter": FILTER_SCHEMA,
         "room_filter": ROOM_FILTER_SCHEMA,
         "room_event_filter": ROOM_EVENT_FILTER_SCHEMA,
+        "profile_fields_filter": {
+            "type": "object",
+            "properties": {
+                "ids": {"type": "array", "items": {"type": "string"}},
+            },
+            "additionalProperties": True,
+        },
     },
     "properties": {
         "presence": {"$ref": "#/definitions/filter"},
@@ -130,6 +137,9 @@ USER_FILTER_SCHEMA = {
         "room": {"$ref": "#/definitions/room_filter"},
         "event_format": {"type": "string", "enum": ["client", "federation"]},
         "event_fields": {"type": "array", "items": {"type": "string"}},
+        "org.matrix.msc4429.profile_fields": {
+            "$ref": "#/definitions/profile_fields_filter"
+        },
     },
     "additionalProperties": True,  # Allow new fields for forward compatibility
 }
@@ -217,6 +227,13 @@ class FilterCollection:
         self.event_fields = filter_json.get("event_fields", [])
         self.event_format = filter_json.get("event_format", "client")
 
+        self.profile_fields: set[str] = set()
+        if hs.config.server.include_profile_updates_in_sync:
+            profile_fields_filter = filter_json.get("org.matrix.msc4429.profile_fields")
+
+            if isinstance(profile_fields_filter, Mapping):
+                self.profile_fields = set(profile_fields_filter.get("ids", []))
+
     def __repr__(self) -> str:
         return "<FilterCollection %s>" % (json.dumps(self._filter_json),)
 
@@ -274,6 +291,9 @@ class FilterCollection:
         return await self._room_account_data_filter.filter(
             await self._room_filter.filter(events)
         )
+
+    def filter_rooms(self, room_ids: Iterable[str]) -> set[str]:
+        return self._room_filter.filter_rooms(room_ids)
 
     def blocks_all_rooms(self) -> bool:
         return self._room_filter.filters_all_rooms()

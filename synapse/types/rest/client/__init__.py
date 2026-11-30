@@ -18,9 +18,11 @@
 # [This file includes modifications made by New Vector Limited]
 #
 #
+import pydantic_core.core_schema
 from pydantic import (
     ConfigDict,
     Field,
+    GetPydanticSchema,
     StrictBool,
     StrictInt,
     StrictStr,
@@ -28,9 +30,10 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic_core import PydanticCustomError
 from typing_extensions import Annotated, Self
 
+from synapse.api.constants import SlidingSync, StickyEvent
+from synapse.types import Absent, AbsentType, NonNegativeStrictInt
 from synapse.types.rest import RequestBodyModel
 from synapse.util.threepids import validate_email
 
@@ -51,11 +54,22 @@ class AuthenticationData(RequestBodyModel):
     type: StrictStr | None = None
 
 
+class UserInteractiveAuthBody(RequestBodyModel):
+    """
+    A request body that may carry user-interactive authentication data. Other keys
+    are endpoint-specific and are left for the endpoint to handle.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    auth: AuthenticationData | None = None
+
+
 # See also assert_valid_client_secret()
 ClientSecretStr = Annotated[
     str,
     StringConstraints(
-        pattern="[0-9a-zA-Z.=_-]",
+        pattern="^[0-9a-zA-Z.=_-]+$",
         min_length=1,
         max_length=255,
         strict=True,
@@ -85,25 +99,33 @@ class EmailRequestTokenBody(ThreepidRequestTokenBody):
     # know the exact spelling (eg. upper and lower case) of address in the database.
     # Without this, an email stored in the database as "foo@bar.com" would cause
     # user requests for "FOO@bar.com" to raise a Not Found error.
+    #
+    # A ValueError produces a Pydantic error of type "value_error", which
+    # validate_json_object translates to M_INVALID_PARAM, the errcode the spec
+    # lists for an invalid address on /account/3pid/email/requestToken:
+    # https://spec.matrix.org/v1.19/client-server-api/#post_matrixclientv3account3pidemailrequesttoken
     @field_validator("email")
     @classmethod
     def _email_validator(cls, email: StrictStr) -> StrictStr:
-        try:
-            return validate_email(email)
-        except ValueError as e:
-            # To ensure backward compatibility of HTTP error codes, we return a
-            # Pydantic error with the custom, unrecognized error type
-            # "email_custom_err_type" instead of the default error type
-            # "value_error". This results in the more generic BAD_JSON HTTP
-            # error instead of the more specific INVALID_PARAM one.
-            raise PydanticCustomError("email_custom_err_type", str(e), None) from e
+        return validate_email(email)
 
 
-ISO3116_1_Alpha_2 = Annotated[str, StringConstraints(pattern="[A-Z]{2}", strict=True)]
+ISO3166_1_Alpha_2 = Annotated[
+    str,
+    GetPydanticSchema(
+        lambda source, handler: pydantic_core.core_schema.custom_error_schema(
+            pydantic_core.core_schema.str_schema(pattern="[A-Z]{2}", strict=True),
+            custom_error_type="value_error",
+            custom_error_context={
+                "error": "Not a valid ISO 3166-1 alpha-2 country code"
+            },
+        )
+    ),
+]
 
 
 class MsisdnRequestTokenBody(ThreepidRequestTokenBody):
-    country: ISO3116_1_Alpha_2
+    country: ISO3166_1_Alpha_2
     phone_number: StrictStr
 
 
@@ -319,10 +341,10 @@ class SlidingSyncBody(RequestBodyModel):
                 enabled
             """
 
-            enabled: StrictBool | None = False
+            enabled: StrictBool = False
 
         class AccountDataExtension(RequestBodyModel):
-            """The Account Data extension (MSC3959)
+            """The Account Data extension (MSC4548, previously MSC3959)
 
             Attributes:
                 enabled
@@ -332,14 +354,14 @@ class SlidingSyncBody(RequestBodyModel):
                     extension to.
             """
 
-            enabled: StrictBool | None = False
+            enabled: StrictBool = False
             # Process all lists defined in the Sliding Window API. (This is the default.)
-            lists: list[StrictStr] | None = ["*"]
+            lists: list[StrictStr] = [SlidingSync.EXTENSION_WILDCARD]
             # Process all room subscriptions defined in the Room Subscription API. (This is the default.)
-            rooms: list[StrictStr] | None = ["*"]
+            rooms: list[StrictStr] = [SlidingSync.EXTENSION_WILDCARD]
 
         class ReceiptsExtension(RequestBodyModel):
-            """The Receipts extension (MSC3960)
+            """The Receipts extension (MSC4551, previously MSC3960)
 
             Attributes:
                 enabled
@@ -349,14 +371,14 @@ class SlidingSyncBody(RequestBodyModel):
                     extension to.
             """
 
-            enabled: StrictBool | None = False
+            enabled: StrictBool = False
             # Process all lists defined in the Sliding Window API. (This is the default.)
-            lists: list[StrictStr] | None = ["*"]
+            lists: list[StrictStr] = [SlidingSync.EXTENSION_WILDCARD]
             # Process all room subscriptions defined in the Room Subscription API. (This is the default.)
-            rooms: list[StrictStr] | None = ["*"]
+            rooms: list[StrictStr] = [SlidingSync.EXTENSION_WILDCARD]
 
         class TypingExtension(RequestBodyModel):
-            """The Typing Notification extension (MSC3961)
+            """The Typing Notification extension (MSC4508, previously MSC3961)
 
             Attributes:
                 enabled
@@ -366,11 +388,11 @@ class SlidingSyncBody(RequestBodyModel):
                     extension to.
             """
 
-            enabled: StrictBool | None = False
+            enabled: StrictBool = False
             # Process all lists defined in the Sliding Window API. (This is the default.)
-            lists: list[StrictStr] | None = ["*"]
+            lists: list[StrictStr] = [SlidingSync.EXTENSION_WILDCARD]
             # Process all room subscriptions defined in the Room Subscription API. (This is the default.)
-            rooms: list[StrictStr] | None = ["*"]
+            rooms: list[StrictStr] = [SlidingSync.EXTENSION_WILDCARD]
 
         class ThreadSubscriptionsExtension(RequestBodyModel):
             """The Thread Subscriptions extension (MSC4308)
@@ -380,8 +402,42 @@ class SlidingSyncBody(RequestBodyModel):
                 limit: maximum number of subscription changes to return (default 100)
             """
 
-            enabled: StrictBool | None = False
+            enabled: StrictBool = False
             limit: StrictInt = 100
+
+        class StickyEventsExtension(RequestBodyModel):
+            """The Sticky Events extension (MSC4354 / MSC4480)
+
+            Attributes:
+                enabled
+                limit: maximum number of sticky events to return per room. Defaults
+                    to, and is capped at, `StickyEvent.MAX_EVENTS_PER_ROOM_IN_SLIDING_SYNC`.
+                lists: List of list keys (from the Sliding Window API) to apply this
+                    extension to.
+                rooms: List of room IDs (from the Room Subscription API) to apply this
+                    extension to.
+            """
+
+            enabled: StrictBool = False
+            limit: NonNegativeStrictInt = (
+                StickyEvent.MAX_EVENTS_PER_ROOM_IN_SLIDING_SYNC
+            )
+            # Process all lists defined in the Sliding Window API. (This is the default.)
+            lists: list[StrictStr] = [SlidingSync.EXTENSION_WILDCARD]
+            # Process all room subscriptions defined in the Room Subscription API. (This is the default.)
+            rooms: list[StrictStr] = [SlidingSync.EXTENSION_WILDCARD]
+
+        class ProfilesExtension(RequestBodyModel):
+            """The Profile Updates extension (MSC4262)
+
+            Attributes:
+                enabled
+                fields: List of fields to filter upon (optional)
+            """
+
+            enabled: StrictBool = False
+            # Optionally filter on specific fields
+            fields: list[StrictStr] | AbsentType = Absent
 
         to_device: ToDeviceExtension | None = None
         e2ee: E2eeExtension | None = None
@@ -390,6 +446,12 @@ class SlidingSyncBody(RequestBodyModel):
         typing: TypingExtension | None = None
         thread_subscriptions: ThreadSubscriptionsExtension | None = Field(
             None, alias="io.element.msc4308.thread_subscriptions"
+        )
+        sticky_events: StickyEventsExtension | AbsentType = Field(
+            Absent, alias="org.matrix.msc4354.sticky_events"
+        )
+        profiles: ProfilesExtension | AbsentType = Field(
+            Absent, alias="org.matrix.msc4262.profiles"
         )
 
     conn_id: StrictStr | None = None

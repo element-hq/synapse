@@ -33,11 +33,11 @@ from synapse.api.constants import (
     EventContentFields,
     EventTypes,
     Membership,
+    SlidingSync,
 )
 from synapse.api.errors import SlidingSyncUnknownPosition
 from synapse.api.room_versions import KNOWN_ROOM_VERSIONS
 from synapse.events import StrippedStateEvent
-from synapse.events.utils import parse_stripped_state_event
 from synapse.logging.opentracing import start_active_span, trace
 from synapse.storage.databases.main.sliding_sync import UPDATE_INTERVAL_LAST_USED_TS
 from synapse.storage.databases.main.state import (
@@ -52,6 +52,7 @@ from synapse.storage.roommember import (
     RoomsForUserStateReset,
 )
 from synapse.types import (
+    Absent,
     MutableStateMap,
     RoomStreamToken,
     StateMap,
@@ -71,7 +72,6 @@ from synapse.types.handlers.sliding_sync import (
 from synapse.types.state import StateFilter
 from synapse.util import MutableOverlayMapping
 from synapse.util.duration import Duration
-from synapse.util.sentinel import Sentinel
 
 if TYPE_CHECKING:
     from synapse.server import HomeServer
@@ -106,37 +106,81 @@ assert 2 * UPDATE_INTERVAL_LAST_USED_TS < MINIMUM_NOT_USED_AGE_EXPIRY
 RoomsForUserType = RoomsForUserStateReset | RoomsForUser | RoomsForUserSlidingSync
 
 
+@attr.s(slots=True, frozen=True, auto_attribs=True)
+class _StickyEventsScope:
+    """The `lists`/`rooms` of the sticky events extension request (MSC4480), i.e.
+    the lists/room subscriptions in scope for it. Empty when the extension is
+    disabled.
+    """
+
+    lists: AbstractSet[str]
+    rooms: AbstractSet[str]
+
+    def includes_list(self, list_key: str) -> bool:
+        return SlidingSync.EXTENSION_WILDCARD in self.lists or list_key in self.lists
+
+    def includes_room(self, room_id: str) -> bool:
+        return SlidingSync.EXTENSION_WILDCARD in self.rooms or room_id in self.rooms
+
+
+_EMPTY_STICKY_EVENTS_SCOPE = _StickyEventsScope(lists=frozenset(), rooms=frozenset())
+
+
 @attr.s(auto_attribs=True, slots=True, frozen=True)
 class SlidingSyncInterestedRooms:
     """The set of rooms and metadata a client is interested in based on their
     sliding sync request.
 
     Returned by `compute_interested_rooms`.
-
-    Attributes:
-        lists: A mapping from list name to the list result for the response
-        relevant_room_map: A map from rooms that match the sync request to
-            their room sync config.
-        relevant_rooms_to_send_map: Subset of `relevant_room_map` that
-            includes the rooms that *may* have relevant updates. Rooms not
-            in this map will definitely not have room updates (though
-            extensions may have updates in these rooms).
-        newly_joined_rooms: The set of rooms that were joined in the token range
-            and the user is still joined to at the end of this range.
-        newly_left_rooms: The set of rooms that we left in the token range
-            and are still "leave" at the end of this range.
-        dm_room_ids: The set of rooms the user consider as direct-message (DM) rooms
     """
 
     lists: Mapping[str, SlidingSyncResult.SlidingWindowList]
+    """
+    A mapping from list name to the list result for the response
+    """
+
     relevant_room_map: Mapping[str, RoomSyncConfig]
+    """
+    A map from rooms that match the sync request to
+    their room sync config.
+    """
+
     relevant_rooms_to_send_map: Mapping[str, RoomSyncConfig]
+    """
+    Subset of `relevant_room_map` that
+    includes the rooms that *may* have relevant updates. Rooms not
+    in this map will definitely not have room updates (though
+    extensions may have updates in these rooms).
+    """
+
     all_rooms: set[str]
+    """
+    The set of room IDs of all rooms that could appear in any list.
+    This set includes rooms that are outside the list ranges.
+    In other words, this is the set of all rooms that the client is
+    _interested_ in (in a pure sense),
+    even if these rooms are omitted from the current window (which
+    is, in a sense, just a computational optimisation).
+    """
+
     room_membership_for_user_map: Mapping[str, RoomsForUserType]
 
     newly_joined_rooms: AbstractSet[str]
+    """
+    The set of rooms that were joined in the token range
+    and the user is still joined to at the end of this range.
+    """
+
     newly_left_rooms: AbstractSet[str]
+    """
+    The set of rooms that we left in the token range
+    and are still "leave" at the end of this range.
+    """
+
     dm_room_ids: AbstractSet[str]
+    """
+    The set of rooms the user consider as direct-message (DM) rooms
+    """
 
     @staticmethod
     def empty() -> "SlidingSyncInterestedRooms":
@@ -201,6 +245,7 @@ class SlidingSyncRoomLists:
         self.rooms_to_exclude_globally = hs.config.server.rooms_to_exclude_from_sync
         self.is_mine_id = hs.is_mine_id
         self._clock = hs.get_clock()
+        self._enable_sticky_events = hs.config.experimental.msc4354_enabled
 
     async def compute_interested_rooms(
         self,
@@ -253,6 +298,7 @@ class SlidingSyncRoomLists:
         lists: dict[str, SlidingSyncResult.SlidingWindowList] = {}
         # Keep track of the rooms that we can display and need to fetch more info about
         relevant_room_map: dict[str, RoomSyncConfig] = {}
+        sticky_events_scope = self._get_sticky_events_scope(sync_config)
         # The set of room IDs of all rooms that could appear in any list. These
         # include rooms that are outside the list ranges.
         all_rooms: set[str] = set()
@@ -478,11 +524,14 @@ class SlidingSyncRoomLists:
 
                     # Since creating the `RoomSyncConfig` takes some work, let's just do it
                     # once.
-                    room_sync_config = RoomSyncConfig.from_room_config(list_config)
+                    list_room_sync_config = RoomSyncConfig.from_room_config(
+                        list_config,
+                        sticky_events=sticky_events_scope.includes_list(list_key),
+                    )
 
                     # Exclude partially-stated rooms if we must wait for the room to be
                     # fully-stated
-                    if room_sync_config.must_await_full_state(self.is_mine_id):
+                    if list_room_sync_config.must_await_full_state(self.is_mine_id):
                         filtered_sync_room_map = {
                             room_id: room
                             for room_id, room in filtered_sync_room_map.items()
@@ -543,6 +592,16 @@ class SlidingSyncRoomLists:
                                 #
                                 # Update our `relevant_room_map` with the room we're going
                                 # to display and need to fetch more info about.
+                                room_sync_config = list_room_sync_config
+                                if (
+                                    room_sync_config.sticky_events
+                                    and room_membership.membership != Membership.JOIN
+                                ):
+                                    # Sticky events are only fetched for rooms the
+                                    # user is joined to (see `RoomSyncConfig.sticky_events`).
+                                    room_sync_config = attr.evolve(
+                                        room_sync_config, sticky_events=False
+                                    )
                                 existing_room_sync_config = relevant_room_map.get(
                                     room_id
                                 )
@@ -600,7 +659,11 @@ class SlidingSyncRoomLists:
 
                     # Take the superset of the `RoomSyncConfig` for each room.
                     room_sync_config = RoomSyncConfig.from_room_config(
-                        room_subscription
+                        room_subscription,
+                        # Sticky events are only fetched for rooms the user is
+                        # joined to (see `RoomSyncConfig.sticky_events`).
+                        sticky_events=sticky_events_scope.includes_room(room_id)
+                        and current_room_entry.membership == Membership.JOIN,
                     )
 
                     # Exclude partially-stated rooms if we must wait for the room to be
@@ -624,7 +687,10 @@ class SlidingSyncRoomLists:
         # Filtered subset of `relevant_room_map` for rooms that may have updates
         # (in the event stream)
         relevant_rooms_to_send_map = await self._filter_relevant_rooms_to_send(
-            previous_connection_state, from_token, relevant_room_map
+            previous_connection_state,
+            from_token,
+            to_token,
+            relevant_room_map,
         )
 
         return SlidingSyncInterestedRooms(
@@ -661,6 +727,7 @@ class SlidingSyncRoomLists:
         lists: dict[str, SlidingSyncResult.SlidingWindowList] = {}
         # Keep track of the rooms that we can display and need to fetch more info about
         relevant_room_map: dict[str, RoomSyncConfig] = {}
+        sticky_events_scope = self._get_sticky_events_scope(sync_config)
         # The set of room IDs of all rooms that could appear in any list. These
         # include rooms that are outside the list ranges.
         all_rooms: set[str] = set()
@@ -692,11 +759,14 @@ class SlidingSyncRoomLists:
 
                     # Since creating the `RoomSyncConfig` takes some work, let's just do it
                     # once.
-                    room_sync_config = RoomSyncConfig.from_room_config(list_config)
+                    list_room_sync_config = RoomSyncConfig.from_room_config(
+                        list_config,
+                        sticky_events=sticky_events_scope.includes_list(list_key),
+                    )
 
                     # Exclude partially-stated rooms if we must wait for the room to be
                     # fully-stated
-                    if room_sync_config.must_await_full_state(self.is_mine_id):
+                    if list_room_sync_config.must_await_full_state(self.is_mine_id):
                         filtered_sync_room_map = {
                             room_id: room
                             for room_id, room in filtered_sync_room_map.items()
@@ -731,6 +801,16 @@ class SlidingSyncRoomLists:
                                 #
                                 # Update our `relevant_room_map` with the room we're going
                                 # to display and need to fetch more info about.
+                                room_sync_config = list_room_sync_config
+                                if (
+                                    room_sync_config.sticky_events
+                                    and room_membership.membership != Membership.JOIN
+                                ):
+                                    # Sticky events are only fetched for rooms the
+                                    # user is joined to (see `RoomSyncConfig.sticky_events`).
+                                    room_sync_config = attr.evolve(
+                                        room_sync_config, sticky_events=False
+                                    )
                                 existing_room_sync_config = relevant_room_map.get(
                                     room_id
                                 )
@@ -786,7 +866,12 @@ class SlidingSyncRoomLists:
 
                     # Take the superset of the `RoomSyncConfig` for each room.
                     room_sync_config = RoomSyncConfig.from_room_config(
-                        room_subscription
+                        room_subscription,
+                        # Sticky events are only fetched for rooms the user is
+                        # joined to (see `RoomSyncConfig.sticky_events`).
+                        sticky_events=sticky_events_scope.includes_room(room_id)
+                        and room_membership_for_user_at_to_token.membership
+                        == Membership.JOIN,
                     )
 
                     # Exclude partially-stated rooms if we must wait for the room to be
@@ -812,7 +897,10 @@ class SlidingSyncRoomLists:
         # Filtered subset of `relevant_room_map` for rooms that may have updates
         # (in the event stream)
         relevant_rooms_to_send_map = await self._filter_relevant_rooms_to_send(
-            previous_connection_state, from_token, relevant_room_map
+            previous_connection_state,
+            from_token,
+            to_token,
+            relevant_room_map,
         )
 
         return SlidingSyncInterestedRooms(
@@ -826,15 +914,43 @@ class SlidingSyncRoomLists:
             dm_room_ids=dm_room_ids,
         )
 
+    def _get_sticky_events_scope(
+        self, sync_config: SlidingSyncConfig
+    ) -> _StickyEventsScope:
+        """Get the lists/room subscriptions in scope for the sticky events extension
+        (see `RoomSyncConfig.sticky_events`).
+        """
+        if not self._enable_sticky_events or sync_config.extensions is None:
+            return _EMPTY_STICKY_EVENTS_SCOPE
+
+        sticky_events_request = sync_config.extensions.sticky_events
+        if (
+            sticky_events_request is Absent
+            or not sticky_events_request.enabled
+            # A `limit` of 0 means there is nothing to fetch, so treat the rooms as
+            # out of scope (which keeps track of what we aren't sending).
+            or sticky_events_request.limit <= 0
+        ):
+            return _EMPTY_STICKY_EVENTS_SCOPE
+
+        return _StickyEventsScope(
+            lists=frozenset(sticky_events_request.lists),
+            rooms=frozenset(sticky_events_request.rooms),
+        )
+
     async def _filter_relevant_rooms_to_send(
         self,
         previous_connection_state: PerConnectionState,
         from_token: StreamToken | None,
+        to_token: StreamToken,
         relevant_room_map: dict[str, RoomSyncConfig],
     ) -> dict[str, RoomSyncConfig]:
         """Filters the `relevant_room_map` down to those rooms that may have
-        updates we need to fetch and return."""
+        updates we need to fetch and return.
 
+        Sticky events count as updates for the rooms with `RoomSyncConfig.sticky_events`
+        set, as they are fetched alongside the rest of the room data.
+        """
         # Filtered subset of `relevant_room_map` for rooms that may have updates
         # (in the event stream)
         relevant_rooms_to_send_map: dict[str, RoomSyncConfig] = relevant_room_map
@@ -852,12 +968,11 @@ class SlidingSyncRoomLists:
                             previous_connection_state.room_configs.get(room_id)
                         )
                         if prev_room_sync_config is not None:
-                            # Always include rooms whose timeline limit has increased.
-                            # (see the "XXX: Odd behavior" described below)
-                            if (
-                                prev_room_sync_config.timeline_limit
-                                < room_config.timeline_limit
-                            ):
+                            # Always include rooms whose effective config has
+                            # expanded. This covers timeline-limit increases and
+                            # required-state additions introduced by room
+                            # subscriptions overriding list-derived params.
+                            if room_config.requests_more_than(prev_room_sync_config):
                                 rooms_should_send.add(room_id)
                                 continue
 
@@ -918,6 +1033,49 @@ class SlidingSyncRoomLists:
                             raise SlidingSyncUnknownPosition()
 
                     rooms_should_send.update(rooms_that_have_updates)
+
+                    # Rooms in scope for the sticky events extension can have
+                    # sticky events to send even when nothing new has happened
+                    # in the room, e.g. because the room has just come into
+                    # scope, or because we hit the `limit` last time.
+                    live_sticky_events_room_ids = []
+                    for room_id, room_config in relevant_room_map.items():
+                        if (
+                            not room_config.sticky_events
+                            or room_id in rooms_should_send
+                        ):
+                            continue
+
+                        sticky_events_status = (
+                            previous_connection_state.sticky_events.have_sent_room(
+                                room_id
+                            )
+                        )
+                        if sticky_events_status.status == HaveSentRoomFlag.LIVE:
+                            live_sticky_events_room_ids.append(room_id)
+                        elif (
+                            sticky_events_status.status == HaveSentRoomFlag.NEVER
+                            or sticky_events_status.status
+                            == HaveSentRoomFlag.PREVIOUSLY
+                        ):
+                            rooms_should_send.add(room_id)
+                        else:
+                            assert_never(sticky_events_status.status)
+
+                    # For `HaveSentRoomFlag.LIVE` rooms, we only need to check for new sticky events.
+                    #
+                    # The `sticky_events` and `room` stream positions in the token can differ, so a
+                    # sticky event may fall outside the `room` stream range we checked while still
+                    # being new in terms of the `sticky_events` stream. Checking the `sticky_events`
+                    # stream directly makes sure we don't miss it.
+                    rooms_should_send.update(
+                        await self.store.get_rooms_with_sticky_events_between(
+                            live_sticky_events_room_ids,
+                            from_token=from_token.sticky_events_key,
+                            to_token=to_token.sticky_events_key,
+                        )
+                    )
+
                     relevant_rooms_to_send_map = {
                         room_id: room_sync_config
                         for room_id, room_sync_config in relevant_room_map.items()
@@ -1590,7 +1748,7 @@ class SlidingSyncRoomLists:
                 stripped_state_map = {}
                 if isinstance(raw_stripped_state_events, list):
                     for raw_stripped_event in raw_stripped_state_events:
-                        stripped_state_event = parse_stripped_state_event(
+                        stripped_state_event = StrippedStateEvent.from_json_dict(
                             raw_stripped_event
                         )
                         if stripped_state_event is not None:
@@ -1699,10 +1857,8 @@ class SlidingSyncRoomLists:
         # (applies to invite/knock rooms)
         rooms_ids_without_stripped_state: set[str] = set()
         for room_id in room_ids_without_results:
-            stripped_state_map = room_id_to_stripped_state_map.get(
-                room_id, Sentinel.UNSET_SENTINEL
-            )
-            assert stripped_state_map is not Sentinel.UNSET_SENTINEL, (
+            stripped_state_map = room_id_to_stripped_state_map.get(room_id, Absent)
+            assert stripped_state_map is not Absent, (
                 f"Stripped state left unset for room {room_id}. "
                 + "Make sure you're calling `_bulk_get_stripped_state_for_rooms_from_sync_room_map(...)` "
                 + "with that room_id. (this is a problem with Synapse itself)"

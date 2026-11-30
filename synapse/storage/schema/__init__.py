@@ -19,7 +19,7 @@
 #
 #
 
-SCHEMA_VERSION = 94  # remember to update the list below when updating
+SCHEMA_VERSION = 96  # remember to update the list below when updating
 """Represents the expectations made by the codebase about the database schema
 
 This should be incremented whenever the codebase changes its requirements on the
@@ -174,6 +174,21 @@ Changes in SCHEMA_VERSION = 93
 
 Changes in SCHEMA_VERSION = 94
     - Add `recheck` column (boolean, default true) to the `redactions` table.
+    - MSC4242: Add state DAG tables.
+    - MSC4429/MSC4262: Track updates to user profile fields via a new stream.
+    - Add an `inserted_ts` column to the `state_groups_persisting` table.
+
+Changes in SCHEMA_VERSION = 95
+    - MSC4140: Stop using the `delayed_events_stream_pos` table, now that
+      delayed state events are no longer canceled by more recent state events
+      sent from a different user.
+    - `event_edges.is_state` is no longer read from (it has not been written to since SCHEMA_VERSION 72).
+    - Add `server_announcement_rooms` table.
+
+Changes in SCHEMA_VERSION = 96
+    - Readers of `state_groups_state` treat a row with a NULL `event_id` as a
+      tombstone: the key is absent from the group's state. Nothing writes such
+      rows yet.
 """
 
 

@@ -18,7 +18,7 @@
 #
 #
 from http import HTTPStatus
-from typing import Collection, ContextManager
+from typing import Collection, ContextManager, Sequence, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 from parameterized import parameterized, parameterized_class
@@ -26,14 +26,22 @@ from parameterized import parameterized, parameterized_class
 from twisted.internet import defer
 from twisted.internet.testing import MemoryReactor
 
-from synapse.api.constants import AccountDataTypes, EventTypes, JoinRules
+from synapse.api.constants import (
+    AccountDataTypes,
+    EventTypes,
+    JoinRules,
+    Membership,
+    ProfileFields,
+)
 from synapse.api.errors import Codes, ResourceLimitError
 from synapse.api.filtering import FilterCollection, Filtering
 from synapse.api.room_versions import RoomVersion, RoomVersions
-from synapse.events import EventBase
+from synapse.events import EventBase, make_event_from_dict
 from synapse.events.snapshot import EventContext
-from synapse.federation.federation_base import event_from_pdu_json
 from synapse.handlers.sync import (
+    LAZY_LOADED_MEMBERS_CACHE_MAX_SIZE,
+    LAZY_LOADED_PROFILE_FIELDS_CACHE_MAX_AGE,
+    LazyLoadedMembersCache,
     SyncConfig,
     SyncRequestKey,
     SyncResult,
@@ -44,16 +52,22 @@ from synapse.rest.client import knock, login, room
 from synapse.server import HomeServer
 from synapse.types import (
     JsonDict,
+    JsonValue,
     MultiWriterStreamToken,
     RoomStreamToken,
     StreamKeyType,
+    StreamToken,
     UserID,
     create_requester,
 )
 from synapse.util.clock import Clock
+from synapse.util.duration import Duration
 
 import tests.unittest
 import tests.utils
+from tests.test_utils.event_builders import make_test_pdu_event
+from tests.test_utils.event_injection import inject_member_event
+from tests.unittest import override_config
 
 _request_key = 0
 
@@ -307,7 +321,7 @@ class SyncTestCase(tests.unittest.HomeserverTestCase):
         self.assertEqual(len(alice_sync_result.joined), 1)
         self.assertEqual(alice_sync_result.joined[0].room_id, room_id)
         last_room_creation_event_id = (
-            alice_sync_result.joined[0].timeline.events[-1].event_id
+            alice_sync_result.joined[0].timeline.events[-1].event.event_id
         )
 
         # Eve, a ne'er-do-well, registers.
@@ -402,7 +416,7 @@ class SyncTestCase(tests.unittest.HomeserverTestCase):
             )
         )
         last_room_creation_event_id = (
-            initial_sync_result.joined[0].timeline.events[-1].event_id
+            initial_sync_result.joined[0].timeline.events[-1].event.event_id
         )
 
         # Send a state event, and a regular event, both using the same prev ID
@@ -437,7 +451,7 @@ class SyncTestCase(tests.unittest.HomeserverTestCase):
         self.assertEqual(room_sync.room_id, room_id)
         self.assertTrue(room_sync.timeline.limited)
         self.assertEqual(
-            [e.event_id for e in room_sync.timeline.events],
+            [e.event.event_id for e in room_sync.timeline.events],
             [e3_event, e4_event],
         )
         self.assertEqual(
@@ -476,7 +490,7 @@ class SyncTestCase(tests.unittest.HomeserverTestCase):
             )
         )
         last_room_creation_event_id = (
-            initial_sync_result.joined[0].timeline.events[-1].event_id
+            initial_sync_result.joined[0].timeline.events[-1].event.event_id
         )
 
         # Send a state event, and a regular event, both using the same prev ID
@@ -521,7 +535,7 @@ class SyncTestCase(tests.unittest.HomeserverTestCase):
         self.assertEqual(room_sync.room_id, room_id)
         self.assertTrue(room_sync.timeline.limited)
         self.assertEqual(
-            [e.event_id for e in room_sync.timeline.events],
+            [e.event.event_id for e in room_sync.timeline.events],
             [e3_event],
         )
         self.assertEqual(
@@ -563,7 +577,7 @@ class SyncTestCase(tests.unittest.HomeserverTestCase):
             )
         )
         last_room_creation_event_id = (
-            initial_sync_result.joined[0].timeline.events[-1].event_id
+            initial_sync_result.joined[0].timeline.events[-1].event.event_id
         )
 
         # Send a state event, and a regular event, both using the same prev ID
@@ -593,7 +607,7 @@ class SyncTestCase(tests.unittest.HomeserverTestCase):
         self.assertEqual(room_sync.room_id, room_id)
         self.assertTrue(room_sync.timeline.limited)
         self.assertEqual(
-            [e.event_id for e in room_sync.timeline.events],
+            [e.event.event_id for e in room_sync.timeline.events],
             [e3_event],
         )
 
@@ -632,7 +646,7 @@ class SyncTestCase(tests.unittest.HomeserverTestCase):
         self.assertEqual(room_sync.room_id, room_id)
         self.assertFalse(room_sync.timeline.limited)
         self.assertEqual(
-            [e.event_id for e in room_sync.timeline.events],
+            [e.event.event_id for e in room_sync.timeline.events],
             [e4_event],
         )
 
@@ -701,7 +715,7 @@ class SyncTestCase(tests.unittest.HomeserverTestCase):
             )
         )
         last_room_creation_event_id = (
-            initial_sync_result.joined[0].timeline.events[-1].event_id
+            initial_sync_result.joined[0].timeline.events[-1].event.event_id
         )
 
         # Send a state event, and a regular event, both using the same prev ID
@@ -728,7 +742,7 @@ class SyncTestCase(tests.unittest.HomeserverTestCase):
         room_sync = initial_sync_result.joined[0]
         self.assertEqual(room_sync.room_id, room_id)
         self.assertEqual(
-            [e.event_id for e in room_sync.timeline.events],
+            [e.event.event_id for e in room_sync.timeline.events],
             [e3_event],
         )
         if self.use_state_after:
@@ -757,7 +771,7 @@ class SyncTestCase(tests.unittest.HomeserverTestCase):
         self.assertEqual(room_sync.room_id, room_id)
         self.assertFalse(room_sync.timeline.limited)
         self.assertEqual(
-            [e.event_id for e in room_sync.timeline.events],
+            [e.event.event_id for e in room_sync.timeline.events],
             [e4_event, e5_event],
         )
 
@@ -855,7 +869,7 @@ class SyncTestCase(tests.unittest.HomeserverTestCase):
             # The last three events in the timeline should be those leading up to the
             # leave
             self.assertEqual(
-                [e.event_id for e in sync_room_result.timeline.events[-3:]],
+                [e.event.event_id for e in sync_room_result.timeline.events[-3:]],
                 [before_message_event, before_state_event, leave_event],
             )
 
@@ -871,6 +885,322 @@ class SyncTestCase(tests.unittest.HomeserverTestCase):
         else:
             # ... And the state should be empty
             self.assertEqual(sync_room_result.state, {})
+
+    def test_state_after_leave_last_local_user(self) -> None:
+        """When the leaving user is the last local user in the room (causing the
+        server to clear current_state_events), the leave event must still appear
+        in state_after on an incremental sync.
+
+        This is to make sure we play nicely with this behavior: When the server leaves a
+        room, it will insert new rows with `event_id = null` into the
+        `current_state_delta_stream` table for all current state.
+        The leave gets no row of its own, only an `event_id = null` row for the
+        leaving user's membership.
+
+        Regression test for https://github.com/element-hq/synapse/issues/18793
+        """
+        if not self.use_state_after:
+            self.skipTest("Only relevant for `state_after` (MSC4222)")
+
+        # Alice is the sole local user. She creates a room and joins.
+        alice = self.register_user("alice", "password")
+        alice_tok = self.login(alice, "password")
+        alice_requester = create_requester(alice)
+
+        room_id = self.helper.create_room_as(alice, tok=alice_tok)
+
+        # Sync up to get a since_token.
+        initial_sync_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                alice_requester,
+                generate_sync_config(alice, use_state_after=True),
+                request_key=generate_request_key(),
+            )
+        )
+        # A state change before the leave, which has a delta of its own.
+        topic_event = self.helper.send_state(
+            room_id, "m.room.topic", {"topic": "before leaving"}, tok=alice_tok
+        )["event_id"]
+
+        # Alice leaves. She is the last local user, so the server clears
+        # current_state_events for this room.
+        leave_event = self.helper.leave(room_id, alice, tok=alice_tok)["event_id"]
+
+        # Incremental sync with include_leave so we see the archived room.
+        filter_dict: JsonDict = {"room": {"include_leave": True}}
+        sync_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                alice_requester,
+                generate_sync_config(
+                    alice,
+                    filter_collection=FilterCollection(self.hs, filter_dict),
+                    use_state_after=True,
+                ),
+                request_key=generate_request_key(),
+                since_token=initial_sync_result.next_batch,
+            )
+        )
+
+        # The room must appear in the archived section.
+        self.assertEqual(len(sync_result.archived), 1)
+        sync_room_result = sync_result.archived[0]
+        self.assertEqual(sync_room_result.room_id, room_id)
+
+        # state_after must include the leave membership event and the state
+        # change that happened just before the leave, and nothing else (i.e.
+        # not the entire cleared room state).
+        self.assertEqual(
+            {key: event.event_id for key, event in sync_room_result.state.items()},
+            {
+                ("m.room.member", alice): leave_event,
+                ("m.room.topic", ""): topic_event,
+            },
+        )
+
+    def test_state_after_leave_last_local_user_after_own_membership_change(
+        self,
+    ) -> None:
+        """When the last local user changes their own membership event (e.g. their
+        display name) and then leaves within the same incremental sync window, the
+        leave event (not the earlier membership event) must appear in state_after.
+
+        This is to make sure we play nicely with this behavior: When the server leaves a
+        room, it will insert new rows with `event_id = null` into the
+        `current_state_delta_stream` table for all current state.
+        The user's membership then has a row for their display name change, followed
+        by an `event_id = null` row, and none for their leave, so the earlier row must
+        not be used.
+        """
+        if not self.use_state_after:
+            self.skipTest("Only relevant for `state_after` (MSC4222)")
+
+        # Alice is the sole local user. She creates a room and joins.
+        alice = self.register_user("alice", "password")
+        alice_tok = self.login(alice, "password")
+        alice_requester = create_requester(alice)
+
+        room_id = self.helper.create_room_as(alice, tok=alice_tok)
+
+        # Sync up to get a since_token.
+        initial_sync_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                alice_requester,
+                generate_sync_config(alice, use_state_after=True),
+                request_key=generate_request_key(),
+            )
+        )
+
+        # Alice changes her display name. This membership event has a delta of
+        # its own for her `m.room.member` state key.
+        self.helper.send_state(
+            room_id,
+            EventTypes.Member,
+            {"membership": "join", "displayname": "Alice"},
+            tok=alice_tok,
+            state_key=alice,
+        )
+
+        # Alice leaves. She is the last local user, so the server clears
+        # current_state_events for this room.
+        leave_event = self.helper.leave(room_id, alice, tok=alice_tok)["event_id"]
+
+        # Incremental sync. A newly left room is sent down in the archived section.
+        sync_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                alice_requester,
+                generate_sync_config(alice, use_state_after=True),
+                request_key=generate_request_key(),
+                since_token=initial_sync_result.next_batch,
+            )
+        )
+
+        # The room must appear in the archived section.
+        self.assertEqual(len(sync_result.archived), 1)
+        sync_room_result = sync_result.archived[0]
+        self.assertEqual(sync_room_result.room_id, room_id)
+
+        # state_after must have Alice's leave, not her display name change.
+        self.assertEqual(
+            {key: event.event_id for key, event in sync_room_result.state.items()},
+            {("m.room.member", alice): leave_event},
+        )
+
+    def test_state_after_leave_last_local_user_membership_filtered_from_timeline(
+        self,
+    ) -> None:
+        """When the last local user leaves and their timeline filter excludes
+        membership events, the leave event must still appear in state_after on an
+        incremental sync.
+
+        This is to make sure we play nicely with this behavior: When the server leaves a
+        room, it will insert new rows with `event_id = null` into the
+        `current_state_delta_stream` table for all current state.
+        The leave has no row of its own, and the filter keeps it out of the timeline
+        too.
+        """
+        if not self.use_state_after:
+            self.skipTest("Only relevant for `state_after` (MSC4222)")
+
+        # Alice is the sole local user. She creates a room and joins.
+        alice = self.register_user("alice", "password")
+        alice_tok = self.login(alice, "password")
+        alice_requester = create_requester(alice)
+
+        room_id = self.helper.create_room_as(alice, tok=alice_tok)
+
+        # Sync up to get a since_token.
+        initial_sync_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                alice_requester,
+                generate_sync_config(alice, use_state_after=True),
+                request_key=generate_request_key(),
+            )
+        )
+
+        # A message before the leave, so the filtered timeline isn't empty (a room
+        # with nothing to send down is left out of the sync response).
+        message_event = self.helper.send(room_id, "hello", tok=alice_tok)["event_id"]
+
+        # Alice leaves. She is the last local user, so the server clears
+        # current_state_events for this room.
+        leave_event = self.helper.leave(room_id, alice, tok=alice_tok)["event_id"]
+
+        # Incremental sync with a timeline filter that excludes membership events,
+        # so the leave is not in the timeline.
+        filter_dict: JsonDict = {
+            "room": {"timeline": {"not_types": [EventTypes.Member]}}
+        }
+        sync_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                alice_requester,
+                generate_sync_config(
+                    alice,
+                    filter_collection=FilterCollection(self.hs, filter_dict),
+                    use_state_after=True,
+                ),
+                request_key=generate_request_key(),
+                since_token=initial_sync_result.next_batch,
+            )
+        )
+
+        # The room must appear in the archived section, with only the message in
+        # the timeline.
+        self.assertEqual(len(sync_result.archived), 1)
+        sync_room_result = sync_result.archived[0]
+        self.assertEqual(sync_room_result.room_id, room_id)
+        self.assertEqual(
+            [event.event.event_id for event in sync_room_result.timeline.events],
+            [message_event],
+        )
+
+        # state_after must still have Alice's leave.
+        self.assertEqual(
+            {key: event.event_id for key, event in sync_room_result.state.items()},
+            {("m.room.member", alice): leave_event},
+        )
+
+    @parameterized.expand(
+        [(True,), (False,)],
+        name_func=lambda func, num, p: (
+            f"{func.__name__}_{'existing' if p.args[0] else 'new'}_topic"
+        ),
+    )
+    def test_state_after_leave_last_local_user_with_state_change_persisted_together(
+        self, topic_existed: bool
+    ) -> None:
+        """When another state event is persisted in the same batch as the last local
+        user's leave, both the leave and that state event must appear in state_after
+        on an incremental sync, whether or not the room already had that state.
+
+        This is to make sure we play nicely with this behavior: When the server leaves a
+        room, it will insert new rows with `event_id = null` into the
+        `current_state_delta_stream` table for all current state.
+        Neither the leave nor the state event persisted with it gets a row of its own:
+        the leave only gets the `event_id = null` row of the leaving user's membership,
+        and the state event only gets one if the room already had that state, so the
+        two cases are recovered differently.
+        """
+        if not self.use_state_after:
+            self.skipTest("Only relevant for `state_after` (MSC4222)")
+
+        # Alice is the sole local user. She creates a room and joins.
+        alice = self.register_user("alice", "password")
+        alice_tok = self.login(alice, "password")
+        alice_requester = create_requester(alice)
+
+        room_id = self.helper.create_room_as(alice, tok=alice_tok)
+        if topic_existed:
+            self.helper.send_state(
+                room_id, EventTypes.Topic, {"topic": "before leaving"}, tok=alice_tok
+            )
+
+        # Sync up to get a since_token.
+        initial_sync_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                alice_requester,
+                generate_sync_config(alice, use_state_after=True),
+                request_key=generate_request_key(),
+            )
+        )
+
+        # Alice sets the topic and leaves, with both events persisted in one batch.
+        # She is the last local user, so the server clears current_state_events for
+        # this room, and neither event gets a delta of its own.
+        self.get_success(
+            self.hs.get_event_creation_handler().create_and_send_new_client_events(
+                requester=alice_requester,
+                room_id=room_id,
+                prev_event_id=None,
+                event_dicts=[
+                    {
+                        "type": EventTypes.Topic,
+                        "state_key": "",
+                        "room_id": room_id,
+                        "sender": alice,
+                        "content": {"topic": "set when leaving"},
+                    },
+                    {
+                        "type": EventTypes.Member,
+                        "state_key": alice,
+                        "room_id": room_id,
+                        "sender": alice,
+                        "content": {"membership": "leave"},
+                    },
+                ],
+                ratelimit=False,
+            )
+        )
+
+        # Incremental sync. A newly left room is sent down in the archived section.
+        sync_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                alice_requester,
+                generate_sync_config(alice, use_state_after=True),
+                request_key=generate_request_key(),
+                since_token=initial_sync_result.next_batch,
+            )
+        )
+
+        # The room must appear in the archived section, with the topic change and
+        # the leave in the timeline.
+        self.assertEqual(len(sync_result.archived), 1)
+        sync_room_result = sync_result.archived[0]
+        self.assertEqual(sync_room_result.room_id, room_id)
+        timeline_events = [event.event for event in sync_room_result.timeline.events]
+        self.assertEqual(
+            [(event.type, event.state_key) for event in timeline_events],
+            [(EventTypes.Topic, ""), (EventTypes.Member, alice)],
+        )
+        topic_event, leave_event = (event.event_id for event in timeline_events)
+
+        # state_after must have both the topic change and Alice's leave.
+        self.assertEqual(
+            {key: event.event_id for key, event in sync_room_result.state.items()},
+            {
+                (EventTypes.Topic, ""): topic_event,
+                (EventTypes.Member, alice): leave_event,
+            },
+        )
 
     def _patch_get_latest_events(self, latest_events: list[str]) -> ContextManager:
         """Monkey-patch `get_prev_events_for_room`
@@ -912,7 +1242,7 @@ class SyncTestCase(tests.unittest.HomeserverTestCase):
         prev_events = self.get_success(self.store.get_prev_events_for_room(room_id))
 
         # create a call invite event
-        call_event = event_from_pdu_json(
+        call_event = make_test_pdu_event(
             {
                 "type": EventTypes.CallInvite,
                 "content": {},
@@ -947,7 +1277,7 @@ class SyncTestCase(tests.unittest.HomeserverTestCase):
         )
         event_ids = []
         for event in sync_result.joined[0].timeline.events:
-            event_ids.append(event.event_id)
+            event_ids.append(event.event.event_id)
         self.assertNotIn(call_event.event_id, event_ids)
 
         # it will come down in a private room, though
@@ -960,7 +1290,7 @@ class SyncTestCase(tests.unittest.HomeserverTestCase):
         priv_prev_events = self.get_success(
             self.store.get_prev_events_for_room(private_room_id)
         )
-        private_call_event = event_from_pdu_json(
+        private_call_event = make_test_pdu_event(
             {
                 "type": EventTypes.CallInvite,
                 "content": {},
@@ -995,7 +1325,7 @@ class SyncTestCase(tests.unittest.HomeserverTestCase):
         )
         priv_event_ids = []
         for event in private_sync_result.joined[0].timeline.events:
-            priv_event_ids.append(event.event_id)
+            priv_event_ids.append(event.event.event_id)
 
         self.assertIn(private_call_event.event_id, priv_event_ids)
 
@@ -1058,13 +1388,22 @@ class SyncTestCase(tests.unittest.HomeserverTestCase):
         )
 
         # This should block waiting for the presence stream to update
-        self.pump()
+        #
+        # Advance time a little bit to make the
+        # `wait_for_stream_token(...)` sleep loop iterate.
+        self.reactor.advance(Duration(seconds=2).as_secs())
+        # It should still not be done yet
         self.assertFalse(sync_d.called)
 
         # Marking the stream ID as persisted should unblock the request.
         self.get_success(ctx_mgr.__aexit__(None, None, None))
 
-        self.get_success(sync_d, by=1.0)
+        # Advance time to make another iteration of `wait_for_stream_token(...)` sleep
+        # loop so it sees that we're finally caught up now.
+        self.reactor.advance(Duration(seconds=1).as_secs())
+
+        # Done waiting
+        self.get_success(sync_d)
 
     @parameterized.expand(
         [(key,) for key in StreamKeyType.__members__.values()],
@@ -1140,6 +1479,1712 @@ def generate_sync_config(
         device_id=device_id,
         use_state_after=use_state_after,
     )
+
+
+class SyncProfileUpdatesTestCase(tests.unittest.HomeserverTestCase):
+    """Tests Sync Handler for profile updates."""
+
+    servlets = [
+        admin.register_servlets,
+        login.register_servlets,
+        room.register_servlets,
+    ]
+
+    def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
+        super().prepare(reactor, clock, hs)
+        self.sync_handler = self.hs.get_sync_handler()
+        self.profile_handler = self.hs.get_profile_handler()
+        self.store = self.hs.get_datastores().main
+        self.user = self.register_user("user", "password")
+        self.tok = self.login("user", "password")
+        self.other_user = self.register_user("other_user", "password")
+        self.other_tok = self.login("other_user", "password")
+        self.joined_room = self.helper.create_room_as(self.user, tok=self.tok)
+        self.get_success(
+            self.store.set_profile_field(
+                UserID.from_string(self.user),
+                ProfileFields.AVATAR_URL,
+                "mxc://example.invalid/abcdef",
+            )
+        )
+        self.get_success(
+            self.store.set_profile_field(
+                user_id=UserID.from_string(self.user),
+                field_name="m.status",
+                new_value={"text": "Swimming in the Great Lakes!", "emoji": "🏊"},
+            )
+        )
+        self.helper.join(
+            room=self.joined_room, user=self.other_user, tok=self.other_tok
+        )
+
+    def test_initial_sync_no_profile_updates_if_not_enabled(self) -> None:
+        """Test that without `include_profile_updates_in_sync` enabled the initial sync
+        response does not contain any profile updates."""
+        self.get_success(
+            self.profile_handler.set_field(
+                target_user=UserID.from_string(self.other_user),
+                requester=create_requester(self.other_user),
+                field_name="m.status",
+                new_value={"text": "On holiday", "emoji": "🏖"},
+            )
+        )
+
+        requester = create_requester(self.user)
+        initial_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                sync_config=generate_sync_config(
+                    self.user,
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        self.assertEqual(initial_result.profile_updates, {})
+
+    @override_config({"include_profile_updates_in_sync": True})
+    def test_initial_sync_no_profile_updates_if_not_filtered_for(self) -> None:
+        """Test that with `include_profile_updates_in_sync` enabled the initial sync
+        response does not contain any profile updates, if fields are not filtered for."""
+        self.get_success(
+            self.profile_handler.set_field(
+                target_user=UserID.from_string(self.other_user),
+                requester=create_requester(self.other_user),
+                field_name="m.status",
+                new_value={"text": "On holiday", "emoji": "🏖"},
+            )
+        )
+
+        requester = create_requester(self.user)
+        initial_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        self.assertEqual(
+            initial_result.profile_updates,
+            {},
+        )
+
+    @override_config({"include_profile_updates_in_sync": True})
+    def test_initial_sync_responds_with_tracked_profile_updates(self) -> None:
+        """Test that with `include_profile_updates_in_sync` enabled the initial sync
+        response does contain profile updates for users who share rooms, for the fields
+        the client requests. This response should include our syncing user."""
+        self.get_success(
+            self.profile_handler.set_field(
+                target_user=UserID.from_string(self.other_user),
+                requester=create_requester(self.other_user),
+                field_name="m.status",
+                new_value={"text": "On holiday", "emoji": "🏖"},
+            )
+        )
+        # Also set a field the client doesn't want
+        self.get_success(
+            self.profile_handler.set_field(
+                target_user=UserID.from_string(self.other_user),
+                requester=create_requester(self.other_user),
+                field_name="displayname",
+                new_value="New displayname",
+            )
+        )
+
+        requester = create_requester(self.user)
+        initial_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json={
+                            "org.matrix.msc4429.profile_fields": {"ids": ["m.status"]}
+                        },
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        assert initial_result.profile_updates[self.user] is not None
+        assert initial_result.profile_updates["@other_user:test"] is not None
+        self.assertEqual(
+            initial_result.profile_updates["@other_user:test"]["m.status"],
+            {"text": "On holiday", "emoji": "🏖"},
+        )
+        self.assertFalse(
+            "displayname" in initial_result.profile_updates["@other_user:test"].keys(),
+        )
+        self.assertCountEqual(
+            initial_result.profile_updates.keys(),
+            [
+                self.user,
+                "@other_user:test",
+            ],
+        )
+
+    @parameterized.expand(
+        [
+            True,
+            False,
+        ]
+    )
+    @override_config({"include_profile_updates_in_sync": True})
+    def test_initial_sync_does_not_include_untracked_users_profile_updates(
+        self, is_lazy: bool
+    ) -> None:
+        """Test that with `include_profile_updates_in_sync` enabled the initial sync
+        response does not contain profile updates for users who do not share rooms."""
+        third_user = self.register_user("third_user", "password")
+        self.get_success(
+            self.profile_handler.set_field(
+                target_user=UserID.from_string(third_user),
+                requester=create_requester(third_user),
+                field_name="m.status",
+                new_value={"text": "On holiday", "emoji": "🏖"},
+            )
+        )
+
+        requester = create_requester(self.user)
+        filter_json: dict[str, dict] = {
+            "org.matrix.msc4429.profile_fields": {
+                "ids": ["m.status", "displayname", "avatar_url"]
+            }
+        }
+        if is_lazy:
+            filter_json["room"] = {
+                "state": {
+                    "lazy_load_members": True,
+                },
+            }
+        initial_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json=filter_json,
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        self.assertIsNone(initial_result.profile_updates.get(third_user))
+
+    @override_config({"include_profile_updates_in_sync": True})
+    def test_initial_sync_lazy_loading_responds_with_only_profiles_with_events(
+        self,
+    ) -> None:
+        """Test that with `include_profile_updates_in_sync` enabled the initial sync
+        lazy loading response does contain profile updates for events in the timeline.
+
+        This test ensures lazy loading sync only returns profiles that we also have
+        events for in the sync response. The second room in this test has the most
+        recent events from "third_user" and thus we don't get the profile of
+        "other_user" down the line, who is in the the same rooms as the syncer,
+        but not in the second room.
+        """
+        third_user = self.register_user("third_user", "password")
+        third_tok = self.login("third_user", "password")
+        self.helper.join(
+            room=self.joined_room,
+            user=third_user,
+            tok=third_tok,
+        )
+
+        requester = create_requester(self.user)
+
+        self.get_success(
+            self.profile_handler.set_field(
+                target_user=UserID.from_string(self.other_user),
+                requester=create_requester(self.other_user),
+                field_name="m.status",
+                new_value={"text": "On holiday", "emoji": "🏖"},
+            )
+        )
+        # Check that lazy-loading filters out profile updates as well on initial sync.
+        self.get_success(
+            self.profile_handler.set_field(
+                target_user=UserID.from_string(third_user),
+                requester=create_requester(third_user),
+                field_name="m.status",
+                new_value={"text": "On fire", "emoji": "🔥"},
+            )
+        )
+        self.helper.send_messages(
+            room_id=self.joined_room, num_events=1, tok=self.other_tok
+        )
+        self.helper.send_messages(
+            room_id=self.joined_room, num_events=10, tok=third_tok
+        )
+        initial_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json={
+                            "org.matrix.msc4429.profile_fields": {
+                                "ids": ["m.status", "displayname", "avatar_url"]
+                            },
+                            "room": {
+                                "state": {
+                                    "lazy_load_members": True,
+                                },
+                            },
+                        },
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        # Only third_user is returned, as lazy loading filters out the events from
+        # the other users
+        self.assertCountEqual(
+            initial_result.profile_updates.keys(),
+            [
+                "@third_user:test",
+            ],
+        )
+
+    @override_config({"include_profile_updates_in_sync": True})
+    def test_incremental_sync_sends_down_profile_update_diffs(
+        self,
+    ) -> None:
+        """Test that with `include_profile_updates_in_sync` enabled the incremental
+        sync response does contain profile update diffs."""
+        requester = create_requester(self.user)
+        initial_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json={
+                            "org.matrix.msc4429.profile_fields": {
+                                "ids": ["m.status", "displayname", "avatar_url"]
+                            }
+                        },
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        self.get_success(
+            self.profile_handler.set_field(
+                target_user=UserID.from_string(self.other_user),
+                requester=create_requester(self.other_user),
+                field_name="m.status",
+                new_value={"text": "On holiday", "emoji": "🏖"},
+            )
+        )
+        # Set a field the client didn't ask for
+        self.get_success(
+            self.profile_handler.set_field(
+                target_user=UserID.from_string(self.other_user),
+                requester=create_requester(self.other_user),
+                field_name="uninterestingfield",
+                new_value="Content",
+            )
+        )
+        incremental_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                since_token=initial_result.next_batch,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json={
+                            "org.matrix.msc4429.profile_fields": {
+                                "ids": ["m.status", "displayname", "avatar_url"]
+                            }
+                        },
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        assert incremental_result.profile_updates["@other_user:test"] is not None
+        self.assertEqual(
+            incremental_result.profile_updates["@other_user:test"]["m.status"],
+            {"text": "On holiday", "emoji": "🏖"},
+        )
+        # We only send diffs in incremental sync for profile field updates
+        self.assertFalse(
+            "displayname"
+            in incremental_result.profile_updates["@other_user:test"].keys(),
+        )
+        # The client didn't ask for this field
+        self.assertFalse(
+            "uninterestingfield"
+            in incremental_result.profile_updates["@other_user:test"].keys(),
+        )
+
+    @override_config({"include_profile_updates_in_sync": True})
+    def test_incremental_sync_does_not_filter_profile_updates_when_lazy_loading(
+        self,
+    ) -> None:
+        """Test that with `include_profile_updates_in_sync` enabled the incremental
+        sync lazy loading response does contain profile updates even if the user would
+        be filtered out by lazy loading.
+        """
+        third_user = self.register_user("third_user", "password")
+        third_tok = self.login("third_user", "password")
+        self.helper.join(
+            room=self.joined_room,
+            user=third_user,
+            tok=third_tok,
+        )
+
+        requester = create_requester(self.user)
+        initial_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json={
+                            "org.matrix.msc4429.profile_fields": {
+                                "ids": ["m.status", "displayname"]
+                            }
+                        },
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        self.get_success(
+            self.profile_handler.set_field(
+                target_user=UserID.from_string(self.other_user),
+                requester=create_requester(self.other_user),
+                field_name="m.status",
+                new_value={"text": "On holiday", "emoji": "🏖"},
+            )
+        )
+        self.get_success(
+            self.profile_handler.set_field(
+                target_user=UserID.from_string(third_user),
+                requester=create_requester(third_user),
+                field_name="m.status",
+                new_value={"text": "On fire", "emoji": "🔥"},
+            )
+        )
+        self.helper.send_messages(
+            room_id=self.joined_room, num_events=1, tok=self.other_tok
+        )
+        self.helper.send_messages(
+            room_id=self.joined_room, num_events=10, tok=third_tok
+        )
+        self.get_success(
+            self.profile_handler.set_field(
+                target_user=UserID.from_string(third_user),
+                requester=create_requester(third_user),
+                field_name="uninterestingfield",
+                new_value="Content",
+            )
+        )
+        # Join a federated user to the room
+        self.get_success(
+            inject_member_event(
+                self.hs,
+                self.joined_room,
+                "@federateduser:federatedhs",
+                "join",
+            )
+        )
+        incremental_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                since_token=initial_result.next_batch,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json={
+                            "org.matrix.msc4429.profile_fields": {
+                                "ids": ["m.status", "displayname"]
+                            },
+                            "room": {
+                                "state": {
+                                    "lazy_load_members": True,
+                                },
+                            },
+                        },
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+
+        # Ensure our federated user is filtered out, even though they have an
+        # event in the joined room timeline
+        self.assertFalse(
+            "@federateduser:federatedhs" in incremental_result.profile_updates.keys()
+        )
+
+        # Lazy loading only filters initial sync profile updates. Incremental syncs
+        # should include all tracked profile updates for the syncing user.
+        self.assertCountEqual(
+            incremental_result.profile_updates.keys(),
+            [
+                "@other_user:test",
+                "@third_user:test",
+            ],
+        )
+        assert incremental_result.profile_updates["@other_user:test"] is not None
+
+        # This is a field update, so should be here
+        self.assertEqual(
+            incremental_result.profile_updates["@other_user:test"]["m.status"],
+            {"text": "On holiday", "emoji": "🏖"},
+        )
+
+        # We don't have events for this user in this response, so their full profile
+        # is not included
+        self.assertFalse(
+            "displayname"
+            in incremental_result.profile_updates["@other_user:test"].keys(),
+        )
+        assert incremental_result.profile_updates["@third_user:test"] is not None
+
+        # This user has events in the timeline, thus the fields the client asked for
+        # are included
+        self.assertEqual(
+            incremental_result.profile_updates["@third_user:test"]["m.status"],
+            {"text": "On fire", "emoji": "🔥"},
+        )
+        self.assertFalse(
+            "uninterestingfield"
+            in incremental_result.profile_updates["@third_user:test"].keys(),
+        )
+        self.assertEqual(
+            incremental_result.profile_updates["@third_user:test"]["displayname"],
+            "third_user",
+        )
+
+    @parameterized.expand(
+        [
+            [True, True],
+            [False, False],
+            [True, False],
+            [False, True],
+        ]
+    )
+    @override_config({"include_profile_updates_in_sync": True})
+    def test_sync_filters_out_profile_updates_from_federated_users(
+        self,
+        is_initial: bool,
+        is_lazy: bool,
+    ) -> None:
+        """Test that with `include_profile_updates_in_sync` enabled any sync response
+        doesn't contain federated users even if there are timeline events from them.
+        """
+        # Join a federated user to the room, causing a membership event into
+        # the joined rooms sync response
+        self.get_success(
+            inject_member_event(
+                self.hs,
+                self.joined_room,
+                "@federateduser1:federatedhs",
+                "join",
+            )
+        )
+        requester = create_requester(self.user)
+        filter_json: dict[str, dict] = {
+            "org.matrix.msc4429.profile_fields": {
+                "ids": ["m.status", "displayname", "avatar_url"]
+            },
+        }
+        if is_lazy:
+            filter_json["room"] = {
+                "state": {
+                    "lazy_load_members": True,
+                },
+            }
+        initial_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json=filter_json,
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        # Ensure our federated user is filtered out, even though they have an
+        # event in the joined room timeline
+        self.assertFalse(
+            "@federateduser1:federatedhs" in initial_result.profile_updates.keys()
+        )
+        if not is_initial:
+            # Join another federated user to the room, causing a membership event into
+            # the joined rooms sync response
+            self.get_success(
+                inject_member_event(
+                    self.hs,
+                    self.joined_room,
+                    "@federateduser2:federatedhs",
+                    "join",
+                )
+            )
+            incremental_result = self.get_success(
+                self.sync_handler.wait_for_sync_for_user(
+                    requester,
+                    since_token=initial_result.next_batch,
+                    sync_config=generate_sync_config(
+                        user_id=self.user,
+                        filter_collection=FilterCollection(
+                            hs=self.hs,
+                            filter_json=filter_json,
+                        ),
+                    ),
+                    request_key=generate_request_key(),
+                )
+            )
+
+            # Ensure our federated user is filtered out, even though they have an
+            # event in the joined room timeline
+            self.assertFalse(
+                "@federateduser2:federatedhs"
+                in incremental_result.profile_updates.keys()
+            )
+
+    @parameterized.expand(
+        [
+            [True, True],
+            [False, False],
+            [True, False],
+            [False, True],
+        ]
+    )
+    @override_config({"include_profile_updates_in_sync": True})
+    def test_sync_response_always_includes_the_user_themselves(
+        self,
+        is_initial: bool,
+        is_lazy: bool,
+    ) -> None:
+        """Test that with `include_profile_updates_in_sync` enabled any sync response
+        always contains the users own updates.
+
+        This test is made with a user that is not in any rooms, to prove our code
+        to collect interested users from the profile updates always collect the user.
+        """
+        third_user = self.register_user("third_user", "password")
+        requester = create_requester(third_user)
+        filter_json: dict[str, dict] = {
+            "org.matrix.msc4429.profile_fields": {"ids": ["field"]},
+        }
+        if is_lazy:
+            filter_json["room"] = {
+                "state": {
+                    "lazy_load_members": True,
+                },
+            }
+        if is_initial:
+            self.get_success(
+                self.profile_handler.set_field(
+                    target_user=UserID.from_string(third_user),
+                    requester=create_requester(third_user),
+                    field_name="field",
+                    new_value="Content",
+                )
+            )
+        initial_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                sync_config=generate_sync_config(
+                    user_id=third_user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json=filter_json,
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        if is_initial:
+            assert initial_result.profile_updates["@third_user:test"] is not None
+            self.assertEqual(
+                initial_result.profile_updates["@third_user:test"]["field"],
+                "Content",
+            )
+        else:
+            self.get_success(
+                self.profile_handler.set_field(
+                    target_user=UserID.from_string(third_user),
+                    requester=create_requester(third_user),
+                    field_name="field",
+                    new_value="Content",
+                )
+            )
+            incremental_result = self.get_success(
+                self.sync_handler.wait_for_sync_for_user(
+                    requester,
+                    since_token=initial_result.next_batch,
+                    sync_config=generate_sync_config(
+                        user_id=third_user,
+                        filter_collection=FilterCollection(
+                            hs=self.hs,
+                            filter_json=filter_json,
+                        ),
+                    ),
+                    request_key=generate_request_key(),
+                )
+            )
+            assert incremental_result.profile_updates["@third_user:test"] is not None
+            self.assertEqual(
+                incremental_result.profile_updates["@third_user:test"]["field"],
+                "Content",
+            )
+
+    @parameterized.expand(
+        [
+            [True, True],
+            [False, False],
+            [True, False],
+            [False, True],
+        ]
+    )
+    @override_config({"include_profile_updates_in_sync": True})
+    def test_sync_profile_updates_works_correctly_with_falsey_values(
+        self,
+        is_initial: bool,
+        is_lazy: bool,
+    ) -> None:
+        """Test that with `include_profile_updates_in_sync` enabled a sync response
+        correctly includes falsey profile field values.
+        """
+        requester = create_requester(self.user)
+        filter_json: dict[str, dict] = {
+            "org.matrix.msc4429.profile_fields": {"ids": ["falseyvaluefield"]},
+        }
+        if is_lazy:
+            filter_json["room"] = {
+                "state": {
+                    "lazy_load_members": True,
+                },
+            }
+        for value in [False, 0, "", [], {}, None]:
+            if is_initial:
+                self.get_success(
+                    self.profile_handler.set_field(
+                        target_user=UserID.from_string(self.other_user),
+                        requester=create_requester(self.other_user),
+                        field_name="falseyvaluefield",
+                        new_value=cast(JsonValue | dict[str, JsonValue], value),
+                    )
+                )
+            initial_result = self.get_success(
+                self.sync_handler.wait_for_sync_for_user(
+                    requester,
+                    sync_config=generate_sync_config(
+                        user_id=self.user,
+                        filter_collection=FilterCollection(
+                            hs=self.hs,
+                            filter_json=filter_json,
+                        ),
+                    ),
+                    request_key=generate_request_key(),
+                )
+            )
+            if is_initial:
+                assert initial_result.profile_updates["@other_user:test"] is not None
+                self.assertEqual(
+                    initial_result.profile_updates["@other_user:test"][
+                        "falseyvaluefield"
+                    ],
+                    value,
+                )
+            else:
+                self.get_success(
+                    self.profile_handler.set_field(
+                        target_user=UserID.from_string(self.other_user),
+                        requester=create_requester(self.other_user),
+                        field_name="falseyvaluefield",
+                        new_value=cast(JsonValue | dict[str, JsonValue], value),
+                    )
+                )
+                incremental_result = self.get_success(
+                    self.sync_handler.wait_for_sync_for_user(
+                        requester,
+                        since_token=initial_result.next_batch,
+                        sync_config=generate_sync_config(
+                            user_id=self.user,
+                            filter_collection=FilterCollection(
+                                hs=self.hs,
+                                filter_json=filter_json,
+                            ),
+                        ),
+                        request_key=generate_request_key(),
+                    )
+                )
+                assert (
+                    incremental_result.profile_updates["@other_user:test"] is not None
+                )
+                self.assertEqual(
+                    incremental_result.profile_updates["@other_user:test"][
+                        "falseyvaluefield"
+                    ],
+                    value,
+                )
+
+    @override_config({"include_profile_updates_in_sync": True})
+    def test_incremental_sync_lazy_loading_cache_filters_recently_sent_profiles_and_fields(
+        self,
+    ) -> None:
+        """Test that with `include_profile_updates_in_sync` enabled the incremental
+        sync lazy loading response filters out unchanged profiles or fields we have
+        recently sent to the client.
+        """
+        requester = create_requester(self.user)
+        self.get_success(
+            self.profile_handler.set_field(
+                target_user=UserID.from_string(self.other_user),
+                requester=create_requester(self.other_user),
+                field_name="sooninterestingfield",
+                new_value="Content",
+            )
+        )
+        initial_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json={
+                            "org.matrix.msc4429.profile_fields": {
+                                "ids": ["m.status", "displayname", "avatar_url"]
+                            },
+                        },
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        self.helper.send_messages(
+            room_id=self.joined_room,
+            num_events=1,
+            tok=self.other_tok,
+        )
+        incremental_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                since_token=initial_result.next_batch,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json={
+                            "org.matrix.msc4429.profile_fields": {
+                                "ids": ["m.status", "displayname", "avatar_url"]
+                            },
+                            "room": {
+                                "state": {
+                                    "lazy_load_members": True,
+                                },
+                            },
+                        },
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        # Lazy loading incremental sync should include profiles from events
+        self.assertCountEqual(
+            incremental_result.profile_updates.keys(),
+            [
+                "@other_user:test",
+            ],
+        )
+        assert incremental_result.profile_updates["@other_user:test"] is not None
+        self.assertEqual(
+            incremental_result.profile_updates["@other_user:test"],
+            {
+                "displayname": "other_user",
+                # avatar_url unset (user doesn't have one)
+            },
+        )
+
+        # If we have more events from the other_user, and do another lazy sync,
+        # we don't expect the full profile to be sent again due to our cache.
+        self.helper.send_messages(
+            room_id=self.joined_room, num_events=1, tok=self.other_tok
+        )
+        incremental_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                since_token=incremental_result.next_batch,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json={
+                            "org.matrix.msc4429.profile_fields": {
+                                "ids": ["m.status", "displayname", "avatar_url"]
+                            },
+                            "room": {
+                                "state": {
+                                    "lazy_load_members": True,
+                                },
+                            },
+                        },
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        self.assertCountEqual(
+            incremental_result.profile_updates.keys(),
+            [],
+        )
+        # However, if we again add an event, we do expect any fields the client didn't
+        # previously ask for to be there.
+        self.helper.send_messages(
+            room_id=self.joined_room, num_events=1, tok=self.other_tok
+        )
+        incremental_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                since_token=incremental_result.next_batch,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json={
+                            "org.matrix.msc4429.profile_fields": {
+                                "ids": [
+                                    "m.status",
+                                    "displayname",
+                                    "avatar_url",
+                                    "sooninterestingfield",
+                                ]
+                            },
+                            "room": {
+                                "state": {
+                                    "lazy_load_members": True,
+                                },
+                            },
+                        },
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        self.assertCountEqual(
+            incremental_result.profile_updates.keys(),
+            [
+                "@other_user:test",
+            ],
+        )
+        assert incremental_result.profile_updates["@other_user:test"] is not None
+        self.assertEqual(
+            set(incremental_result.profile_updates["@other_user:test"].keys()),
+            {"sooninterestingfield"},
+        )
+
+    @override_config({"include_profile_updates_in_sync": True})
+    def test_incremental_sync_sends_down_null_profile_if_user_no_longer_sharing_rooms(
+        self,
+    ) -> None:
+        """Test that with `include_profile_updates_in_sync` enabled the incremental
+        sync response includes a 'null' for users who are no longer sharing rooms, due
+        to the other user leaving the last room.
+        """
+        requester = create_requester(self.user)
+        initial_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json={
+                            "org.matrix.msc4429.profile_fields": {
+                                "ids": ["m.status", "displayname", "avatar_url"]
+                            }
+                        },
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        self.helper.leave(
+            room=self.joined_room, user=self.other_user, tok=self.other_tok
+        )
+        incremental_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                since_token=initial_result.next_batch,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json={
+                            "org.matrix.msc4429.profile_fields": {
+                                "ids": ["m.status", "displayname", "avatar_url"]
+                            }
+                        },
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        self.assertIsNone(
+            incremental_result.profile_updates["@other_user:test"],
+        )
+
+    @override_config({"include_profile_updates_in_sync": True})
+    def test_incremental_sync_sends_down_null_profile_we_no_longer_sharing_rooms(
+        self,
+    ) -> None:
+        """Test that with `include_profile_updates_in_sync` enabled the incremental
+        sync response includes a 'null' for users who are no longer sharing rooms, due
+        us leaving the last shared room.
+        """
+        requester = create_requester(self.user)
+        initial_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json={
+                            "org.matrix.msc4429.profile_fields": {
+                                "ids": ["m.status", "displayname", "avatar_url"]
+                            }
+                        },
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        self.helper.leave(
+            room=self.joined_room,
+            user=self.user,
+            tok=self.tok,
+        )
+        incremental_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                since_token=initial_result.next_batch,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json={
+                            "org.matrix.msc4429.profile_fields": {
+                                "ids": ["m.status", "displayname", "avatar_url"]
+                            }
+                        },
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        self.assertIsNone(
+            incremental_result.profile_updates["@other_user:test"],
+        )
+
+    @parameterized.expand(
+        [
+            True,
+            False,
+        ]
+    )
+    @override_config({"include_profile_updates_in_sync": True})
+    def test_incremental_sync_sends_down_deleted_fields(self, is_lazy: bool) -> None:
+        """
+        Tests that, with `include_profile_updates_in_sync` enabled,
+        an incremental sync returns deleted fields as a `null` value, both for
+        `displayname` (stored as its own column) and for
+        generic custom fields (stored as JSON).
+        """
+        # Set up a user with `displayname` and `m.status` profile fields
+        requester = create_requester(self.user)
+        other_requester = create_requester(self.other_user)
+        other_user = UserID.from_string(self.other_user)
+        filter_json: dict = {
+            "org.matrix.msc4429.profile_fields": {"ids": ["displayname", "m.status"]},
+        }
+        if is_lazy:
+            filter_json["room"] = {
+                "state": {
+                    "lazy_load_members": True,
+                },
+            }
+        sync_config = generate_sync_config(
+            user_id=self.user,
+            filter_collection=FilterCollection(
+                hs=self.hs,
+                filter_json=filter_json,
+            ),
+        )
+        self.get_success(
+            self.profile_handler.set_field(
+                target_user=other_user,
+                requester=other_requester,
+                field_name=ProfileFields.DISPLAYNAME,
+                new_value="Bob",
+            )
+        )
+        self.get_success(
+            self.profile_handler.set_field(
+                target_user=other_user,
+                requester=other_requester,
+                field_name="m.status",
+                new_value={"text": "On holiday"},
+            )
+        )
+
+        # Do an initial sync after the point of those fields being set
+        initial_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                sync_config=sync_config,
+                request_key=generate_request_key(),
+            )
+        )
+        self.assertEqual(
+            initial_result.profile_updates["@other_user:test"],
+            {"displayname": "Bob", "m.status": {"text": "On holiday"}},
+        )
+
+        # Delete the displayname and the `m.status` profile fields
+        self.get_success(
+            self.profile_handler.set_field(
+                target_user=other_user,
+                requester=other_requester,
+                field_name=ProfileFields.DISPLAYNAME,
+                new_value="",
+            )
+        )
+        self.get_success(
+            self.profile_handler.delete_profile_field(
+                target_user=other_user,
+                requester=other_requester,
+                field_name="m.status",
+            )
+        )
+
+        # Do an incremental sync.
+        # Expect the deletion of both fields to be communicated in it.
+        incremental_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                since_token=initial_result.next_batch,
+                sync_config=sync_config,
+                request_key=generate_request_key(),
+            )
+        )
+        self.assertEqual(
+            incremental_result.profile_updates,
+            # We currently represent deleted fields as `null`, even though
+            # it's ambiguous (TODO MSC change)
+            {"@other_user:test": {"displayname": None, "m.status": None}},
+        )
+
+    @override_config({"include_profile_updates_in_sync": True})
+    def test_incremental_sync_sends_down_all_requested_fields_for_users_who_have_joined(
+        self,
+    ) -> None:
+        """Test that with `include_profile_updates_in_sync` enabled the incremental
+        sync response includes all the requested fields of a user who has joined a room
+        with the syncing user.
+        """
+        requester = create_requester(self.user)
+        initial_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json={
+                            "org.matrix.msc4429.profile_fields": {
+                                "ids": ["displayname", "avatar_url"]
+                            },
+                        },
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        incremental_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                since_token=initial_result.next_batch,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json={
+                            "org.matrix.msc4429.profile_fields": {
+                                "ids": ["displayname", "avatar_url"]
+                            },
+                        },
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+
+        third_user = self.register_user("third_user", "password")
+        third_tok = self.login("third_user", "password")
+        self.helper.join(
+            room=self.joined_room,
+            user=third_user,
+            tok=third_tok,
+        )
+        # Set a status field we don't expect to see in sync
+        self.get_success(
+            self.profile_handler.set_field(
+                target_user=UserID.from_string(third_user),
+                requester=create_requester(third_user),
+                field_name="m.status",
+                new_value={"text": "On fire", "emoji": "🔥"},
+            )
+        )
+        incremental_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                since_token=incremental_result.next_batch,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json={
+                            "org.matrix.msc4429.profile_fields": {
+                                "ids": ["displayname", "avatar_url"]
+                            },
+                        },
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        assert incremental_result.profile_updates["@third_user:test"] is not None
+        self.assertCountEqual(
+            incremental_result.profile_updates.keys(),
+            [third_user],
+        )
+        self.assertEqual(
+            incremental_result.profile_updates["@third_user:test"],
+            {
+                "displayname": "third_user",
+                # avatar_url unset (user doesn't have one)
+                # m.status unset (not requested in sync)
+            },
+        )
+
+    @parameterized.expand(
+        [
+            True,
+            False,
+        ]
+    )
+    @override_config({"include_profile_updates_in_sync": True})
+    def test_incremental_sync_includes_own_profile_updates(self, is_lazy: bool) -> None:
+        """Test that with `include_profile_updates_in_sync` enabled the incremental
+        sync response includes ones own profile updates."""
+        requester = create_requester(self.user)
+        filter_json: dict[str, dict] = {
+            "org.matrix.msc4429.profile_fields": {"ids": ["m.status", "avatar_url"]}
+        }
+        if is_lazy:
+            filter_json["room"] = {
+                "state": {
+                    "lazy_load_members": True,
+                },
+            }
+        initial_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json=filter_json,
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        # Sanity-check that initial sync includes the fields
+        self.assertEqual(
+            initial_result.profile_updates["@user:test"],
+            {
+                "m.status": {"text": "Swimming in the Great Lakes!", "emoji": "🏊"},
+                "avatar_url": "mxc://example.invalid/abcdef",
+            },
+        )
+        self.get_success(
+            self.profile_handler.set_field(
+                target_user=UserID.from_string(self.user),
+                requester=requester,
+                field_name="m.status",
+                new_value={"text": "On holiday", "emoji": "🏖"},
+            )
+        )
+        incremental_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                since_token=initial_result.next_batch,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json=filter_json,
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        assert incremental_result.profile_updates["@user:test"] is not None
+        self.assertEqual(
+            incremental_result.profile_updates["@user:test"],
+            {
+                "m.status": {"text": "On holiday", "emoji": "🏖"},
+                # avatar_url not included (it didn't change during this sync window)
+                # displayname not included (we didn't request it in sync)
+            },
+        )
+
+    @parameterized.expand([[True, False], [True, True], [False, False], [False, True]])
+    @override_config({"include_profile_updates_in_sync": True})
+    def test_incremental_sync_join_leave_join_leave_includes_user_joining_and_leaving(
+        self,
+        eager_sync: bool,
+        is_lazy: bool,
+    ) -> None:
+        """Test that with `include_profile_updates_in_sync` enabled the incremental
+        sync response correctly handles multiple join / leave / join / leave in a row.
+
+        In the first variant we sync and check after each iteration of join/leave.
+        In the second variant we only sync at the end of all the join/leaves.
+        We do both of these as lazy and not-lazy variants.
+
+        This test checks that for a syncing user that is joining and leaving, a member
+        of the room gets the right profile information down the line.
+        """
+        # Use third_user for this test as other_user is already joined
+        third_user = self.register_user("third_user", "password")
+        third_tok = self.login("third_user", "password")
+
+        filter_json: dict[str, dict] = {
+            "org.matrix.msc4429.profile_fields": {"ids": ["displayname", "avatar_url"]}
+        }
+        if is_lazy:
+            filter_json["room"] = {
+                "state": {
+                    "lazy_load_members": True,
+                },
+            }
+
+        requester = create_requester(self.user)
+        initial_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json=filter_json,
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        # Join the room
+        self.helper.join(
+            room=self.joined_room,
+            user=third_user,
+            tok=third_tok,
+        )
+        next_token = initial_result.next_batch
+        if eager_sync:
+            incremental_result = self.get_success(
+                self.sync_handler.wait_for_sync_for_user(
+                    requester,
+                    since_token=next_token,
+                    sync_config=generate_sync_config(
+                        user_id=self.user,
+                        filter_collection=FilterCollection(
+                            hs=self.hs,
+                            filter_json=filter_json,
+                        ),
+                    ),
+                    request_key=generate_request_key(),
+                )
+            )
+            # We expect there to be the users profile
+            self.assertIsNotNone(
+                incremental_result.profile_updates["@third_user:test"],
+            )
+            next_token = incremental_result.next_batch
+        # Leave the room
+        self.helper.leave(
+            room=self.joined_room,
+            user=third_user,
+            tok=third_tok,
+        )
+        if eager_sync:
+            # Ensure we don't get caught by the cache
+            self.reactor.advance((LAZY_LOADED_PROFILE_FIELDS_CACHE_MAX_AGE / 1000) + 1)
+            incremental_result = self.get_success(
+                self.sync_handler.wait_for_sync_for_user(
+                    requester,
+                    since_token=next_token,
+                    sync_config=generate_sync_config(
+                        user_id=self.user,
+                        filter_collection=FilterCollection(
+                            hs=self.hs,
+                            filter_json=filter_json,
+                        ),
+                    ),
+                    request_key=generate_request_key(),
+                )
+            )
+            # We expect there to be a null profile
+            self.assertIsNone(
+                incremental_result.profile_updates["@third_user:test"],
+            )
+            next_token = incremental_result.next_batch
+        # Join the room
+        self.helper.join(
+            room=self.joined_room,
+            user=third_user,
+            tok=third_tok,
+        )
+        if eager_sync:
+            # Ensure we don't get caught by the cache
+            self.reactor.advance((LAZY_LOADED_PROFILE_FIELDS_CACHE_MAX_AGE / 1000) + 1)
+            incremental_result = self.get_success(
+                self.sync_handler.wait_for_sync_for_user(
+                    requester,
+                    since_token=next_token,
+                    sync_config=generate_sync_config(
+                        user_id=self.user,
+                        filter_collection=FilterCollection(
+                            hs=self.hs,
+                            filter_json=filter_json,
+                        ),
+                    ),
+                    request_key=generate_request_key(),
+                )
+            )
+            # We expect there to be the users profile
+            self.assertIsNotNone(
+                incremental_result.profile_updates["@third_user:test"],
+            )
+            next_token = incremental_result.next_batch
+        # Leave the room
+        self.helper.leave(
+            room=self.joined_room,
+            user=third_user,
+            tok=third_tok,
+        )
+        # Ensure we don't get caught by the cache
+        self.reactor.advance((LAZY_LOADED_PROFILE_FIELDS_CACHE_MAX_AGE / 1000) + 1)
+        incremental_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                since_token=next_token,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json=filter_json,
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        # The end result should be null profile
+        self.assertIsNone(
+            incremental_result.profile_updates["@third_user:test"],
+        )
+
+    @parameterized.expand(
+        [
+            ["string value", "new string value"],
+            [True, False],
+            [None, "not None"],
+            [[], ["with item"]],
+            [{}, {"key": "value"}],
+            [{"foo": "bar"}, {"bar": "foo"}],
+            [42, 42.24],
+        ]
+    )
+    @override_config({"include_profile_updates_in_sync": True})
+    def test_profile_updates_dont_get_silenced_by_cache(
+        self,
+        value: str | bool | list | dict | int | float | None,
+        new_value: str | bool | list | dict | int | float | None,
+    ) -> None:
+        """Test that with `include_profile_updates_in_sync` enabled the incremental
+        lazy sync response includes all the profile update changes for the user, even
+        if the profile field has been recently sent and is in our lazy loading cache.
+
+        Parameterize across different types of potential value types that profile
+        field updates could have to ensure robustness.
+        """
+        requester = create_requester(self.user)
+        initial_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json={
+                            "org.matrix.msc4429.profile_fields": {"ids": ["field"]},
+                            "room": {
+                                "state": {
+                                    "lazy_load_members": True,
+                                },
+                            },
+                        },
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        self.assertFalse(
+            "@other_user:test" in initial_result.profile_updates,
+        )
+
+        # Update the field
+        self.get_success(
+            self.profile_handler.set_field(
+                target_user=UserID.from_string(self.other_user),
+                requester=create_requester(self.other_user),
+                field_name="field",
+                new_value=cast(JsonValue | dict[str, JsonValue], value),
+            )
+        )
+        # Also send an event
+        self.helper.send(self.joined_room, "Foo", tok=self.other_tok)
+        # Sync
+        incremental_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                since_token=initial_result.next_batch,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json={
+                            "org.matrix.msc4429.profile_fields": {"ids": ["field"]},
+                            "room": {
+                                "state": {
+                                    "lazy_load_members": True,
+                                },
+                            },
+                        },
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        # We should have the field change in our sync response.
+        # It will also be added to the lazy loading cache, so the same field value
+        # isn't sent again immediately.
+        assert incremental_result.profile_updates["@other_user:test"] is not None
+        self.assertEqual(
+            incremental_result.profile_updates["@other_user:test"]["field"],
+            value,
+        )
+
+        # Update the field again, busting our cache
+        self.get_success(
+            self.profile_handler.set_field(
+                target_user=UserID.from_string(self.other_user),
+                requester=create_requester(self.other_user),
+                field_name="field",
+                new_value=cast(JsonValue | dict[str, JsonValue], new_value),
+            )
+        )
+        # Also send an event
+        self.helper.send(self.joined_room, "Foo", tok=self.other_tok)
+        # Sync
+        incremental_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                since_token=incremental_result.next_batch,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json={
+                            "org.matrix.msc4429.profile_fields": {"ids": ["field"]},
+                            "room": {
+                                "state": {
+                                    "lazy_load_members": True,
+                                },
+                            },
+                        },
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        # Even though the field was added to the lazy loading members cache,
+        # it should come through as an update, as the field value changed.
+        assert incremental_result.profile_updates["@other_user:test"] is not None
+        self.assertEqual(
+            incremental_result.profile_updates["@other_user:test"]["field"],
+            new_value,
+        )
+
+    @override_config({"include_profile_updates_in_sync": True})
+    def test_lazy_loading_cache_and_multiple_updates_to_the_same_field(
+        self,
+    ) -> None:
+        """Test that with `include_profile_updates_in_sync` enabled the incremental
+        lazy sync response includes an update to a field, even when the value changes
+        back to a value set and cached previously.
+        """
+        requester = create_requester(self.user)
+        filter_json = {
+            "org.matrix.msc4429.profile_fields": {"ids": ["field"]},
+            "room": {
+                "state": {
+                    "lazy_load_members": True,
+                },
+            },
+        }
+        initial_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json=filter_json,
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        self.assertFalse(
+            "@other_user:test" in initial_result.profile_updates,
+        )
+
+        # Update the field
+        self.get_success(
+            self.profile_handler.set_field(
+                target_user=UserID.from_string(self.other_user),
+                requester=create_requester(self.other_user),
+                field_name="field",
+                new_value="value",
+            )
+        )
+        # Also send an event
+        self.helper.send(self.joined_room, "Foo", tok=self.other_tok)
+        # Sync
+        incremental_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                since_token=initial_result.next_batch,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json=filter_json,
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        # We should have the field change in our sync response.
+        # It will also be added to the lazy loading cache, so the same field value
+        # isn't sent again immediately.
+        assert incremental_result.profile_updates["@other_user:test"] is not None
+        self.assertEqual(
+            incremental_result.profile_updates["@other_user:test"]["field"],
+            "value",
+        )
+
+        # Update the field again, busting our cache
+        self.get_success(
+            self.profile_handler.set_field(
+                target_user=UserID.from_string(self.other_user),
+                requester=create_requester(self.other_user),
+                field_name="field",
+                new_value="new value",
+            )
+        )
+        # Also send an event
+        self.helper.send(self.joined_room, "Foo", tok=self.other_tok)
+        # Sync
+        incremental_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                since_token=incremental_result.next_batch,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json=filter_json,
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        # Even though the field was added to the lazy loading members cache,
+        # it should come through as an update, as the field value changed.
+        assert incremental_result.profile_updates["@other_user:test"] is not None
+        self.assertEqual(
+            incremental_result.profile_updates["@other_user:test"]["field"],
+            "new value",
+        )
+
+        # Update the field again, but to the previous value
+        self.get_success(
+            self.profile_handler.set_field(
+                target_user=UserID.from_string(self.other_user),
+                requester=create_requester(self.other_user),
+                field_name="field",
+                new_value="value",
+            )
+        )
+        # Also send an event
+        self.helper.send(self.joined_room, "Foo", tok=self.other_tok)
+        # Sync
+        incremental_result = self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                requester,
+                since_token=incremental_result.next_batch,
+                sync_config=generate_sync_config(
+                    user_id=self.user,
+                    filter_collection=FilterCollection(
+                        hs=self.hs,
+                        filter_json=filter_json,
+                    ),
+                ),
+                request_key=generate_request_key(),
+            )
+        )
+        # Even though we've quite recently sent down this value, we should still
+        # see it again as it is a change
+        assert incremental_result.profile_updates["@other_user:test"] is not None
+        self.assertEqual(
+            incremental_result.profile_updates["@other_user:test"]["field"],
+            "value",
+        )
 
 
 class SyncStateAfterTestCase(tests.unittest.HomeserverTestCase):
@@ -1227,7 +3272,7 @@ class SyncStateAfterTestCase(tests.unittest.HomeserverTestCase):
 
         # Calculating the incrementals state will return the second state, and not the
         # first.
-        state = self.get_success(
+        state, _ = self.get_success(
             self.sync_handler._compute_state_delta_for_incremental_sync(
                 room_id=joined_room,
                 sync_config=generate_sync_config(user, use_state_after=True),
@@ -1238,6 +3283,7 @@ class SyncStateAfterTestCase(tests.unittest.HomeserverTestCase):
                 end_token=end_stream_token,
                 members_to_fetch=None,
                 timeline_state={},
+                joined=True,
             )
         )
         self.assertEqual(state[("m.test_event", "")], second_state["event_id"])
@@ -1258,7 +3304,7 @@ class SyncStateAfterTestCase(tests.unittest.HomeserverTestCase):
         since_token = self.hs.get_event_sources().get_current_token()
         end_stream_token = self.hs.get_event_sources().get_current_token()
 
-        state = self.get_success(
+        state, _ = self.get_success(
             self.sync_handler._compute_state_delta_for_incremental_sync(
                 room_id=joined_room,
                 sync_config=generate_sync_config(user, use_state_after=True),
@@ -1269,7 +3315,603 @@ class SyncStateAfterTestCase(tests.unittest.HomeserverTestCase):
                 end_token=end_stream_token,
                 members_to_fetch=set(),
                 timeline_state={},
+                joined=True,
             )
         )
 
         self.assertEqual(state, {})
+
+
+class SyncOutOfBandMembershipTestCase(tests.unittest.FederatingHomeserverTestCase):
+    """Tests the Sync Handler with memberships in rooms the server is not in."""
+
+    servlets = [
+        admin.register_servlets,
+        knock.register_servlets,
+        login.register_servlets,
+        room.register_servlets,
+    ]
+
+    def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
+        super().prepare(reactor, clock, hs)
+        self.sync_handler = self.hs.get_sync_handler()
+        self.inviter = "@inviter:" + self.OTHER_SERVER_NAME
+        self.room_version = RoomVersions.V10
+
+    def _receive_invite(self, room_id: str, user_id: str) -> str:
+        """Receive an invite for `user_id` from `self.inviter` over federation.
+
+        Returns:
+            The ID of the invite event.
+        """
+        invite_pdu: JsonDict = {
+            "room_id": room_id,
+            "depth": 1,
+            "auth_events": [],
+            "prev_events": [],
+            "origin_server_ts": 1,
+            "sender": self.inviter,
+            "type": EventTypes.Member,
+            "state_key": user_id,
+            "content": {"membership": Membership.INVITE},
+        }
+        self.add_hashes_and_signatures_from_other_server(invite_pdu, self.room_version)
+        invite_event_id = make_event_from_dict(invite_pdu, self.room_version).event_id
+        self.get_success(
+            self.hs.get_federation_server().on_invite_request(
+                origin=self.OTHER_SERVER_NAME,
+                expected_room_id=room_id,
+                expected_event_id=invite_event_id,
+                event_json=invite_pdu,
+                room_version_id=self.room_version.identifier,
+            )
+        )
+        return invite_event_id
+
+    def _receive_rescission(
+        self, room_id: str, user_id: str, invite_event_id: str
+    ) -> EventBase:
+        """Receive a leave over federation from `self.inviter` rescinding the invite.
+
+        Returns:
+            The rescinding leave event.
+        """
+        leave_pdu: JsonDict = {
+            "room_id": room_id,
+            "depth": 2,
+            "auth_events": [invite_event_id],
+            "prev_events": [invite_event_id],
+            "origin_server_ts": 2,
+            "sender": self.inviter,
+            "type": EventTypes.Member,
+            "state_key": user_id,
+            "content": {"membership": Membership.LEAVE},
+        }
+        self.add_hashes_and_signatures_from_other_server(leave_pdu, self.room_version)
+        leave_event = make_event_from_dict(leave_pdu, self.room_version)
+        self.get_success(
+            self.hs.get_federation_event_handler().on_receive_pdu(
+                self.OTHER_SERVER_NAME, leave_event
+            )
+        )
+        return leave_event
+
+    def _sync(
+        self,
+        user_id: str,
+        filter_dict: JsonDict,
+        since_token: StreamToken | None = None,
+        use_state_after: bool = False,
+    ) -> SyncResult:
+        return self.get_success(
+            self.sync_handler.wait_for_sync_for_user(
+                create_requester(user_id),
+                generate_sync_config(
+                    user_id,
+                    filter_collection=FilterCollection(self.hs, filter_dict),
+                    use_state_after=use_state_after,
+                ),
+                request_key=generate_request_key(),
+                since_token=since_token,
+            )
+        )
+
+    @parameterized.expand(
+        [
+            ("initial_sync", True, {"include_leave": True}, False),
+            ("initial_sync_without_include_leave", True, {}, False),
+            (
+                "initial_sync_lazy_load_members",
+                True,
+                {"include_leave": True, "state": {"lazy_load_members": True}},
+                False,
+            ),
+            ("initial_sync_state_after", True, {"include_leave": True}, True),
+            ("incremental_sync", False, {"include_leave": True}, False),
+            ("incremental_sync_without_include_leave", False, {}, False),
+        ]
+    )
+    def test_rescinded_invite(
+        self,
+        _: str,
+        initial_sync: bool,
+        room_filter: JsonDict,
+        use_state_after: bool,
+    ) -> None:
+        """A remote invite rescinded by the inviter is returned as an archived room
+        with the rescinding leave in its timeline, with or without `include_leave`,
+        like any other room the user was kicked from."""
+        user = self.register_user("user", "password")
+        room_id = "!room:" + self.OTHER_SERVER_NAME
+
+        invite_event_id = self._receive_invite(room_id, user)
+        since_token = self._sync(user, {}).next_batch
+        leave_event = self._receive_rescission(room_id, user, invite_event_id)
+
+        sync_result = self._sync(
+            user,
+            {"room": room_filter},
+            since_token=None if initial_sync else since_token,
+            use_state_after=use_state_after,
+        )
+
+        self.assertEqual([r.room_id for r in sync_result.archived], [room_id])
+        self.assertEqual(
+            [e.event.event_id for e in sync_result.archived[0].timeline.events],
+            [leave_event.event_id],
+        )
+
+    def test_rejected_invite_initial_sync(self) -> None:
+        """A remote invite the user rejected is returned as an archived room with
+        the rejection in its timeline on an initial sync with `include_leave`."""
+        user = self.register_user("user", "password")
+        room_id = "!room:" + self.OTHER_SERVER_NAME
+
+        invite_event_id = self._receive_invite(room_id, user)
+        # Make rejecting the invite through the inviting server fail, so the server
+        # rejects it locally as an out of band leave.
+        with patch.object(
+            self.hs.get_federation_handler(),
+            "do_remotely_reject_invite",
+            side_effect=Exception(),
+        ):
+            reject_event_id, _ = self.get_success(
+                self.hs.get_room_member_handler().remote_reject_invite(
+                    invite_event_id,
+                    txn_id=None,
+                    requester=create_requester(user),
+                    content={},
+                )
+            )
+
+        sync_result = self._sync(user, {"room": {"include_leave": True}})
+
+        self.assertEqual([r.room_id for r in sync_result.archived], [room_id])
+        self.assertEqual(
+            [e.event.event_id for e in sync_result.archived[0].timeline.events],
+            [reject_event_id],
+        )
+
+    def test_de_outliered_rescission_initial_sync(self) -> None:
+        """A rescinding leave that is later persisted with state, so it is no
+        longer an outlier, is returned once in an initial sync's timeline."""
+        user = self.register_user("user", "password")
+        room_id = "!room:" + self.OTHER_SERVER_NAME
+
+        invite_event_id = self._receive_invite(room_id, user)
+        leave_event = self._receive_rescission(room_id, user, invite_event_id)
+
+        state_group = self.get_success(
+            self.hs.get_datastores().state.store_state_group(
+                leave_event.event_id,
+                room_id,
+                prev_group=None,
+                delta_ids=None,
+                current_state_ids={(EventTypes.Member, user): leave_event.event_id},
+            )
+        )
+        de_outliered = make_event_from_dict(
+            leave_event.get_pdu_json(), self.room_version
+        )
+        persistence = self.hs.get_storage_controllers().persistence
+        assert persistence is not None
+        self.get_success(
+            persistence.persist_event(
+                de_outliered,
+                EventContext.with_state(
+                    self.hs.get_storage_controllers(),
+                    state_group=state_group,
+                    state_group_before_event=state_group,
+                    state_delta_due_to_event={},
+                    partial_state=False,
+                    state_group_deltas={},
+                ),
+            )
+        )
+        stored = self.get_success(
+            self.hs.get_datastores().main.get_event(leave_event.event_id)
+        )
+        self.assertFalse(stored.internal_metadata.is_outlier())
+        self.assertTrue(stored.internal_metadata.is_out_of_band_membership())
+
+        sync_result = self._sync(user, {"room": {"include_leave": True}})
+
+        self.assertEqual([r.room_id for r in sync_result.archived], [room_id])
+        self.assertEqual(
+            [e.event.event_id for e in sync_result.archived[0].timeline.events],
+            [leave_event.event_id],
+        )
+
+    def test_initial_sync_only_passes_out_of_band_leaves(self) -> None:
+        """`_load_filtered_recents` relies on an initial sync passing no
+        `potential_recents` other than an out of band membership. Check every kind of
+        room membership an initial sync handles."""
+        user = self.register_user("user", "password")
+        tok = self.login("user", "password")
+        other = self.register_user("other", "password")
+        other_tok = self.login("other", "password")
+
+        # Joined.
+        self.helper.create_room_as(user, tok=tok)
+
+        # Left.
+        left_room = self.helper.create_room_as(user, tok=tok)
+        self.helper.leave(left_room, user, tok=tok)
+
+        # Kicked.
+        kicked_room = self.helper.create_room_as(other, tok=other_tok)
+        self.helper.join(kicked_room, user, tok=tok)
+        self.helper.change_membership(
+            kicked_room,
+            src=other,
+            targ=user,
+            membership=Membership.LEAVE,
+            tok=other_tok,
+        )
+
+        # Banned.
+        banned_room = self.helper.create_room_as(other, tok=other_tok)
+        self.helper.join(banned_room, user, tok=tok)
+        self.helper.ban(banned_room, src=other, targ=user, tok=other_tok)
+
+        # Invited. Not a room entry, so never reaches `_load_filtered_recents`.
+        # Included so that this test fails if it becomes one that passes events.
+        invite_room = self.helper.create_room_as(other, tok=other_tok)
+        self.helper.invite(invite_room, src=other, targ=user, tok=other_tok)
+
+        # Knocked. Not a room entry, so never reaches `_load_filtered_recents`.
+        # Included so that this test fails if it becomes one that passes events.
+        knock_room = self.helper.create_room_as(
+            other, room_version=self.room_version.identifier, tok=other_tok
+        )
+        self.helper.send_state(
+            knock_room,
+            EventTypes.JoinRules,
+            {"join_rule": JoinRules.KNOCK},
+            tok=other_tok,
+        )
+        channel = self.make_request(
+            "POST", f"/_matrix/client/v3/knock/{knock_room}", {}, tok
+        )
+        self.assertEqual(channel.code, HTTPStatus.OK, channel.result)
+
+        # Out of band leave.
+        remote_room_id = "!room:" + self.OTHER_SERVER_NAME
+        invite_event_id = self._receive_invite(remote_room_id, user)
+        self._receive_rescission(remote_room_id, user, invite_event_id)
+
+        with patch.object(
+            self.sync_handler,
+            "_load_filtered_recents",
+            AsyncMock(wraps=self.sync_handler._load_filtered_recents),
+        ) as load_filtered_recents:
+            self._sync(user, {"room": {"include_leave": True}})
+
+        passed_recents = [
+            call.kwargs["potential_recents"]
+            for call in load_filtered_recents.call_args_list
+        ]
+        for potential_recents in passed_recents:
+            if potential_recents is not None:
+                # The only events an initial sync may pass are a single out of band
+                # leave, which `_load_filtered_recents` sends after the history.
+                self.assertEqual(len(potential_recents), 1)
+                self.assertTrue(
+                    potential_recents[0].internal_metadata.is_out_of_band_membership()
+                )
+        # The out of band leave was passed, so the check above is not vacuous.
+        self.assertEqual(
+            len([r for r in passed_recents if r is not None]), 1, passed_recents
+        )
+
+    @parameterized.expand(
+        [
+            ("limit_1", 1, False),
+            ("limit_3", 3, False),
+            ("limit_3_with_gap", 3, True),
+        ]
+    )
+    def test_rescinded_invite_after_leaving_initial_sync(
+        self, _: str, timeline_limit: int, with_gap: bool
+    ) -> None:
+        """When the user was previously in the room, an initial sync returns the
+        history they can see followed by the rescinding leave, and the state at
+        the start of that timeline. This holds when the room's history has a gap."""
+        user = self.register_user("user", "password")
+        tok = self.login("user", "password")
+
+        room_id = self.helper.create_room_as(
+            user, room_version=self.room_version.identifier, tok=tok
+        )
+        name_event_id = self.helper.send_state(
+            room_id, EventTypes.Name, {"name": "the room"}, tok=tok
+        )["event_id"]
+        message_event_id = self.helper.send(room_id, "message", tok=tok)["event_id"]
+        if with_gap:
+            store = self.hs.get_datastores().main
+            message_position = self.get_success(
+                store.get_position_for_event(message_event_id)
+            )
+            self.get_success(
+                store.db_pool.simple_insert(
+                    "timeline_gaps",
+                    {
+                        "room_id": room_id,
+                        "instance_name": message_position.instance_name,
+                        "stream_ordering": message_position.stream,
+                    },
+                )
+            )
+        own_leave_event_id = self.helper.leave(room_id, user, tok=tok)["event_id"]
+
+        invite_event_id = self._receive_invite(room_id, user)
+        leave_event = self._receive_rescission(room_id, user, invite_event_id)
+
+        sync_result = self._sync(
+            user,
+            {"room": {"include_leave": True, "timeline": {"limit": timeline_limit}}},
+        )
+
+        self.assertEqual([r.room_id for r in sync_result.archived], [room_id])
+        room_result = sync_result.archived[0]
+        # Sync keeps the most recent `timeline_limit` events.
+        expected_timeline = [message_event_id, own_leave_event_id, leave_event.event_id]
+        self.assertEqual(
+            [e.event.event_id for e in room_result.timeline.events],
+            expected_timeline[-timeline_limit:],
+        )
+        # The room's earlier history, such as its creation, doesn't fit.
+        self.assertTrue(room_result.timeline.limited)
+        self.assertEqual(
+            room_result.state[(EventTypes.Name, "")].event_id, name_event_id
+        )
+
+
+class LazyLoadedMembersCacheTestCase(tests.unittest.TestCase):
+    """Direct tests of the per-device cache of lazy-loaded members sent."""
+
+    # A position after every other position in these tests.
+    _END = RoomStreamToken(stream=1000)
+
+    @staticmethod
+    def _token(stream: int) -> StreamToken:
+        """A token whose room position is `stream`. Only the room position
+        matters to the cache."""
+        return StreamToken.START.copy_and_replace(
+            StreamKeyType.ROOM, RoomStreamToken(stream=stream)
+        )
+
+    def _respond(
+        self,
+        cache: LazyLoadedMembersCache,
+        since: int | None,
+        ends_at: int,
+        sent: Sequence[str] = (),
+    ) -> None:
+        """Build a response from `since` that ends at `ends_at` and sends the
+        membership `$<name>` of each `@<name>:test` in `sent`."""
+        since_token = None if since is None else self._token(since)
+        with cache.building_response(since_token) as handle:
+            handle.next_batch = RoomStreamToken(stream=ends_at)
+            for name in sent:
+                handle.mark_sent(f"@{name}:test", f"${name}")
+
+    def _cached(self, cache: LazyLoadedMembersCache, name: str) -> bool:
+        """Whether the cache holds the membership `$<name>` of `@<name>:test`,
+        at any position."""
+        return cache.was_sent(f"@{name}:test", f"${name}", self._END)
+
+    def test_forgets_only_entries_after_since(self) -> None:
+        """A request from `since` forgets the entries recorded after it and
+        keeps the rest."""
+        cache = LazyLoadedMembersCache()
+        cache.record("@a:test", "$a", RoomStreamToken(stream=5))
+        cache.record("@b:test", "$b", RoomStreamToken(stream=7))
+
+        # The client synced past both responses.
+        self._respond(cache, since=7, ends_at=7)
+        self.assertTrue(self._cached(cache, "a"))
+        self.assertTrue(self._cached(cache, "b"))
+
+        # The client lost the response that ended at 7.
+        self._respond(cache, since=6, ends_at=7)
+        self.assertTrue(self._cached(cache, "a"))
+        self.assertFalse(self._cached(cache, "b"))
+
+        # A later request from an even older token forgets the rest.
+        self._respond(cache, since=4, ends_at=7)
+        self.assertFalse(self._cached(cache, "a"))
+
+    def test_only_entries_at_or_before_since_are_trusted(self) -> None:
+        """A response does not trust an entry recorded after its `since`,
+        including one recorded while it is being built."""
+        cache = LazyLoadedMembersCache()
+        cache.record("@old:test", "$old", RoomStreamToken(stream=4))
+
+        with cache.building_response(self._token(4)) as handle:
+            # Another response for the device is built in the meantime.
+            self._respond(cache, since=4, ends_at=5, sent=["a"])
+            self.assertTrue(self._cached(cache, "a"))
+
+            self.assertTrue(handle.was_sent("@old:test", "$old"))
+            self.assertFalse(handle.was_sent("@a:test", "$a"))
+            handle.next_batch = RoomStreamToken(stream=6)
+            handle.mark_sent("@b:test", "$b")
+
+        # Once built, it deleted the other response's entry, and recorded its
+        # own as it ended later.
+        self.assertFalse(self._cached(cache, "a"))
+        self.assertTrue(self._cached(cache, "b"))
+        self.assertTrue(self._cached(cache, "old"))
+
+    def test_initial_sync_forgets_everything(self) -> None:
+        """An initial sync has no `since`, so it trusts nothing and deletes
+        everything. It still records only if it ends after the newest
+        position. A client that processed the response ending there has not
+        seen it."""
+        cache = LazyLoadedMembersCache()
+        cache.record("@a:test", "$a", RoomStreamToken(stream=5))
+        with cache.building_response(None) as handle:
+            self.assertFalse(handle.was_sent("@a:test", "$a"))
+            handle.next_batch = RoomStreamToken(stream=5)
+            handle.mark_sent("@b:test", "$b")
+        self.assertFalse(self._cached(cache, "a"))
+        self.assertFalse(self._cached(cache, "b"))
+
+        self._respond(cache, since=None, ends_at=6, sent=["c"])
+        self.assertTrue(self._cached(cache, "c"))
+
+    def test_different_event_is_not_sent(self) -> None:
+        """An entry only covers the membership event it was recorded with, so
+        a changed membership counts as not sent."""
+        cache = LazyLoadedMembersCache()
+        cache.record("@a:test", "$a1", RoomStreamToken(stream=5))
+        self.assertFalse(cache.was_sent("@a:test", "$a2", self._END))
+
+    def test_out_of_order_records_are_still_forgotten(self) -> None:
+        """Entries need not be recorded in position order. Those after a
+        request's `since` must still be forgotten."""
+        cache = LazyLoadedMembersCache()
+        cache.record("@b:test", "$b", RoomStreamToken(stream=7))
+        cache.record("@a:test", "$a", RoomStreamToken(stream=5))
+
+        self._respond(cache, since=6, ends_at=7)
+        self.assertTrue(self._cached(cache, "a"))
+        self.assertFalse(self._cached(cache, "b"))
+
+    def test_evicts_least_recently_used(self) -> None:
+        """The cache holds `LAZY_LOADED_MEMBERS_CACHE_MAX_SIZE` entries and
+        evicts the least recently used one. A hit counts as a use."""
+        cache = LazyLoadedMembersCache()
+        for i in range(LAZY_LOADED_MEMBERS_CACHE_MAX_SIZE):
+            cache.record(f"@u{i}:test", f"$u{i}", RoomStreamToken(stream=1))
+        # Touch the oldest entry so that it is no longer the eviction candidate.
+        self.assertTrue(self._cached(cache, "u0"))
+
+        cache.record("@new:test", "$new", RoomStreamToken(stream=1))
+        self.assertTrue(self._cached(cache, "u0"))
+        self.assertFalse(self._cached(cache, "u1"))
+        self.assertTrue(self._cached(cache, "new"))
+
+    def test_response_ending_at_newest_position_records_nothing(self) -> None:
+        """A response from before the newest entry forgets the newer entries.
+        If it ends at the same position as the response that carried them,
+        it records nothing. The client that processed that response has not
+        seen this one. A response that ends later records."""
+        cache = LazyLoadedMembersCache()
+        cache.record("@a:test", "$a", RoomStreamToken(stream=5))
+
+        self._respond(cache, since=4, ends_at=5, sent=["b"])
+        self.assertFalse(self._cached(cache, "a"))
+        self.assertFalse(self._cached(cache, "b"))
+
+        self._respond(cache, since=4, ends_at=6, sent=["c"])
+        self.assertTrue(self._cached(cache, "c"))
+
+    def test_forgetting_keeps_the_newest_position(self) -> None:
+        """Forgetting entries must not forget the position they were recorded
+        at. A later response from the same `since` finds nothing left to
+        forget, and must still record nothing if it ends at that position."""
+        cache = LazyLoadedMembersCache()
+        cache.record("@a:test", "$a", RoomStreamToken(stream=5))
+
+        self._respond(cache, since=4, ends_at=5)
+        self.assertFalse(self._cached(cache, "a"))
+
+        self._respond(cache, since=4, ends_at=5, sent=["b"])
+        self.assertFalse(self._cached(cache, "b"))
+
+    def test_newest_position_survives_eviction(self) -> None:
+        """The newest position is kept even when the entries recorded at it
+        have been evicted, as a response can send more members than the
+        cache holds."""
+        cache = LazyLoadedMembersCache()
+        cache.record("@old:test", "$old", RoomStreamToken(stream=5))
+        for i in range(LAZY_LOADED_MEMBERS_CACHE_MAX_SIZE):
+            cache.record(f"@u{i}:test", f"$u{i}", RoomStreamToken(stream=5))
+        self.assertFalse(self._cached(cache, "old"))
+
+        self._respond(cache, since=4, ends_at=5, sent=["b"])
+        self.assertFalse(self._cached(cache, "b"))
+
+    def test_response_sending_no_members_raises_newest(self) -> None:
+        """A response that sent no members still raises the newest position.
+        Otherwise a response built at the same time and ending at the same
+        position would record, and the client that processed the first would
+        trust what only the second sent."""
+        cache = LazyLoadedMembersCache()
+        with cache.building_response(self._token(3)) as handle:
+            self._respond(cache, since=3, ends_at=5)
+
+            handle.next_batch = RoomStreamToken(stream=5)
+            handle.mark_sent("@a:test", "$a")
+        self.assertFalse(self._cached(cache, "a"))
+
+    def test_response_ending_where_a_client_is_records_nothing(self) -> None:
+        """A request from `since` says a client is at `since`, even if no
+        response built on this cache ended there because the cache is new or
+        the response was built elsewhere. A response built at the same time
+        that ends at `since` must not record, as that client has not seen
+        it."""
+        cache = LazyLoadedMembersCache()
+        with cache.building_response(self._token(100)) as handle:
+            self._respond(cache, since=50, ends_at=100, sent=["a"])
+            self.assertFalse(self._cached(cache, "a"))
+            self.assertFalse(handle.was_sent("@a:test", "$a"))
+            handle.next_batch = RoomStreamToken(stream=101)
+            handle.mark_sent("@b:test", "$b")
+        self.assertTrue(self._cached(cache, "b"))
+
+    def test_dropped_response_ending_later_is_forgotten(self) -> None:
+        """Two responses are built at the same time. The client processes the
+        one that ends first, and the other records as it ends later. The
+        client's next request does not trust what the other sent, and
+        deletes it."""
+        cache = LazyLoadedMembersCache()
+        with cache.building_response(self._token(3)) as dropped:
+            self._respond(cache, since=3, ends_at=5, sent=["a"])
+            dropped.next_batch = RoomStreamToken(stream=6)
+            dropped.mark_sent("@b:test", "$b")
+        self.assertTrue(self._cached(cache, "b"))
+
+        with cache.building_response(self._token(5)) as handle:
+            self.assertFalse(handle.was_sent("@b:test", "$b"))
+            handle.next_batch = RoomStreamToken(stream=7)
+        self.assertFalse(self._cached(cache, "b"))
+
+    def test_failed_response_records_nothing(self) -> None:
+        """A response that was not built never reached the client, so it
+        neither records nor raises the newest position."""
+        cache = LazyLoadedMembersCache()
+        with self.assertRaises(RuntimeError):
+            with cache.building_response(None) as handle:
+                handle.next_batch = RoomStreamToken(stream=5)
+                handle.mark_sent("@a:test", "$a")
+                # Conditional only so that mypy does not see the rest of the
+                # block as unreachable.
+                if handle.since is None:
+                    raise RuntimeError("cancelled")
+        self.assertFalse(self._cached(cache, "a"))
+
+        self._respond(cache, since=None, ends_at=5, sent=["b"])
+        self.assertTrue(self._cached(cache, "b"))

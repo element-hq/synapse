@@ -113,10 +113,20 @@ class KeyStore(CacheInvalidationWorkerStore):
             # invalidate takes a tuple corresponding to the params of
             # _get_server_keys_json. _get_server_keys_json only takes one
             # param, which is itself the 2-tuple (server_name, key_id).
-            self._invalidate_cache_and_stream_bulk(
+            #
+            # Invalidate the local cache directly, but we can only send
+            # primitive types per argument over replication, so JSON-encode the
+            # nested key and unpack it on the receiving side (see
+            # `CacheInvalidationWorkerStore.process_replication_rows`).
+            for key_id in verify_keys:
+                txn.call_after(
+                    self._get_server_keys_json.invalidate,
+                    ((server_name, key_id),),
+                )
+            self._send_invalidation_to_replication_bulk(
                 txn,
-                self._get_server_keys_json,
-                [((server_name, key_id),) for key_id in verify_keys],
+                self._get_server_keys_json.__name__,
+                [(json.dumps([server_name, key_id]),) for key_id in verify_keys],
             )
             self._invalidate_cache_and_stream_bulk(
                 txn,
@@ -159,12 +169,13 @@ class KeyStore(CacheInvalidationWorkerStore):
 
             # `server_keys_json` can have multiple entries per server (one per
             # remote server we fetched from, if using perspectives). Order by
-            # `ts_added_ms` so the most recently fetched one always wins.
+            # `ts_valid_until_ms` so the entry valid for longest always wins,
+            # and by `ts_added_ms` so the most recently fetched one wins a tie.
             sql = f"""
                 SELECT server_name, key_id, key_json, ts_valid_until_ms
                 FROM server_keys_json WHERE 1=0
                 {where_clause}
-                ORDER BY ts_added_ms
+                ORDER BY ts_valid_until_ms, ts_added_ms
             """
 
             txn.execute(sql, tuple(itertools.chain.from_iterable(batch)))

@@ -23,7 +23,6 @@ from typing import TYPE_CHECKING
 from twisted.web.resource import Resource
 from twisted.web.server import Request
 
-from synapse.api.auth.mas import MasDelegatedAuth
 from synapse.api.errors import NotFoundError
 from synapse.http.server import DirectServeJsonResource
 from synapse.http.site import SynapseRequest
@@ -40,7 +39,6 @@ logger = logging.getLogger(__name__)
 class WellKnownBuilder:
     def __init__(self, hs: "HomeServer"):
         self._config = hs.config
-        self._auth = hs.get_auth()
 
     async def get_well_known(self) -> JsonDict | None:
         if not self._config.server.serve_client_wellknown:
@@ -52,30 +50,6 @@ class WellKnownBuilder:
             result["m.identity_server"] = {
                 "base_url": self._config.registration.default_identity_server
             }
-
-        if self._config.mas.enabled:
-            assert isinstance(self._auth, MasDelegatedAuth)
-
-            result["org.matrix.msc2965.authentication"] = {
-                "issuer": await self._auth.issuer(),
-                "account": await self._auth.account_management_url(),
-            }
-
-        elif self._config.experimental.msc3861.enabled:
-            # If MSC3861 is enabled, we can assume self._auth is an instance of MSC3861DelegatedAuth
-            # We import lazily here because of the authlib requirement
-            from synapse.api.auth.msc3861_delegated import MSC3861DelegatedAuth
-
-            assert isinstance(self._auth, MSC3861DelegatedAuth)
-
-            result["org.matrix.msc2965.authentication"] = {
-                "issuer": await self._auth.issuer(),
-            }
-            account_management_url = await self._auth.account_management_url()
-            if account_management_url is not None:
-                result["org.matrix.msc2965.authentication"]["account"] = (
-                    account_management_url
-                )
 
         if self._config.server.extra_well_known_client_content:
             for (

@@ -41,6 +41,7 @@ from synapse.replication.tcp.commands import (
     FederationAckCommand,
     LockReleasedCommand,
     NewActiveTaskCommand,
+    NewServerJoinedCommand,
     PositionCommand,
     RdataCommand,
     RemoteServerUpCommand,
@@ -67,6 +68,8 @@ from synapse.replication.tcp.streams import (
 )
 from synapse.replication.tcp.streams._base import (
     DeviceListsStream,
+    ProfileUpdatesStream,
+    QuarantinedMediaStream,
     StickyEventsStream,
     ThreadSubscriptionsStream,
 )
@@ -218,6 +221,12 @@ class ReplicationCommandHandler:
 
                 continue
 
+            if isinstance(stream, ProfileUpdatesStream):
+                if hs.get_instance_name() in hs.config.worker.writers.events:
+                    self._streams_to_replicate.append(stream)
+
+                continue
+
             if isinstance(stream, StickyEventsStream):
                 if hs.get_instance_name() in hs.config.worker.writers.events:
                     self._streams_to_replicate.append(stream)
@@ -226,6 +235,15 @@ class ReplicationCommandHandler:
 
             if isinstance(stream, DeviceListsStream):
                 if hs.get_instance_name() in hs.config.worker.writers.device_lists:
+                    self._streams_to_replicate.append(stream)
+
+                continue
+
+            if isinstance(stream, QuarantinedMediaStream):
+                if (
+                    hs.get_instance_name()
+                    in hs.config.worker.writers.quarantined_media_changes
+                ):
                     self._streams_to_replicate.append(stream)
 
                 continue
@@ -740,6 +758,12 @@ class ReplicationCommandHandler:
         """Called when get a new REMOTE_SERVER_UP command."""
         self._notifier.notify_remote_server_up(cmd.data)
 
+    def on_NEW_SERVER_JOINED(
+        self, conn: IReplicationConnection, cmd: NewServerJoinedCommand
+    ) -> None:
+        """Called when get a new NEW_SERVER_JOINED command."""
+        self._notifier.notify_new_server_joined(server=cmd.server, room_id=cmd.room_id)
+
     def on_LOCK_RELEASED(
         self, conn: IReplicationConnection, cmd: LockReleasedCommand
     ) -> None:
@@ -868,6 +892,9 @@ class ReplicationCommandHandler:
 
     def send_remote_server_up(self, server: str) -> None:
         self.send_command(RemoteServerUpCommand(server))
+
+    def send_new_server_joined(self, *, server: str, room_id: str) -> None:
+        self.send_command(NewServerJoinedCommand(server=server, room_id=room_id))
 
     def stream_update(self, stream_name: str, token: int | None, data: Any) -> None:
         """Called when a new update is available to stream to Redis subscribers.

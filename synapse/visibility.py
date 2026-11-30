@@ -31,14 +31,13 @@ import attr
 
 from synapse.api.constants import (
     EventTypes,
-    EventUnsignedContentFields,
     HistoryVisibility,
     JoinRules,
     Membership,
 )
 from synapse.events import EventBase
 from synapse.events.snapshot import EventContext
-from synapse.events.utils import clone_event, prune_event
+from synapse.events.utils import FilteredEvent, prune_event
 from synapse.logging.opentracing import trace
 from synapse.storage.controllers import StorageControllers
 from synapse.storage.databases.main import DataStore
@@ -82,7 +81,7 @@ async def filter_and_transform_events_for_client(
     is_peeking: bool = False,
     always_include_ids: frozenset[str] = frozenset(),
     filter_send_to_client: bool = True,
-) -> list[EventBase]:
+) -> list[FilteredEvent]:
     """
     Check which events a user is allowed to see. If the user can see the event but its
     sender asked for their data to be erased, prune the content of the event.
@@ -102,8 +101,9 @@ async def filter_and_transform_events_for_client(
             also be called to check whether a user can see the state at a given point.
 
     Returns:
-        The filtered events. The `unsigned` data is annotated with the membership state
-        of `user_id` at each event.
+        The filtered events, wrapped in FilteredEvent with the requesting user's
+        membership at each event annotated for use during serialization (MSC4115).
+        The events are returned in the same order.
     """
     # Filter out events that have been soft failed so that we don't relay them
     # to clients, unless they're a server admin and want that to happen.
@@ -176,12 +176,13 @@ async def filter_and_transform_events_for_client(
                 room_id
             ] = await storage.main.get_retention_policy_for_room(room_id)
 
-    def allowed(event: EventBase) -> EventBase | None:
+    def allowed(event: EventBase) -> FilteredEvent | None:
         state_after_event = event_id_to_state.get(event.event_id)
         filtered = _check_client_allowed_to_see_event(
             user_id=user_id,
             event=event,
             clock=storage.main.clock,
+            msc4354_enabled=storage.main.hs.config.experimental.msc4354_enabled,
             filter_send_to_client=filter_send_to_client,
             sender_ignored=event.sender in ignore_list,
             always_include_ids=always_include_ids,
@@ -233,28 +234,9 @@ async def filter_and_transform_events_for_client(
             else Membership.LEAVE
         )
 
-        # Copy the event before updating the unsigned data: this shouldn't be persisted
-        # to the cache!
-        cloned = clone_event(filtered)
-        cloned.unsigned[EventUnsignedContentFields.MEMBERSHIP] = user_membership
-        if storage.main.config.experimental.msc4354_enabled:
-            sticky_duration = cloned.sticky_duration()
-            if sticky_duration:
-                now_ms = storage.main.clock.time_msec()
-                expires_at = (
-                    # min() ensures that the origin server can't lie about the time and
-                    # send the event 'in the future', as that would allow them to exceed
-                    # the 1 hour limit on stickiness duration.
-                    min(cloned.origin_server_ts, now_ms) + sticky_duration.as_millis()
-                )
-                if expires_at > now_ms:
-                    cloned.unsigned[EventUnsignedContentFields.STICKY_TTL] = (
-                        expires_at - now_ms
-                    )
+        return FilteredEvent(event=filtered, membership=user_membership)
 
-        return cloned
-
-    # Check each event: gives an iterable of None or (a modified) EventBase.
+    # Check each event: gives an iterable of None or a FilteredEvent.
     filtered_events = map(allowed, events)
 
     # Turn it into a list and remove None entries before returning.
@@ -391,6 +373,7 @@ def _check_client_allowed_to_see_event(
     user_id: str,
     event: EventBase,
     clock: Clock,
+    msc4354_enabled: bool,
     filter_send_to_client: bool,
     is_peeking: bool,
     always_include_ids: frozenset[str],
@@ -407,6 +390,7 @@ def _check_client_allowed_to_see_event(
         user_id
         event
         clock
+        msc4354_enabled: Whether MSC4354 Sticky Events are enabled.
         filter_send_to_client
         is_peeking
         always_include_ids
@@ -462,6 +446,25 @@ def _check_client_allowed_to_see_event(
 
     if state is None:
         raise Exception("Missing state for non-outlier event")
+
+    if msc4354_enabled and not is_peeking:
+        # For sticky events, apply an exemption from the membership test part of history visibility rules.
+        # Essentially, this alters `invited`/`joined` history visibility rules to `shared` for sticky events.
+        #
+        # > History visibility **checks** MUST NOT be applied to sticky events. This applies to all endpoints where the sticky events could be returned.
+        # > Any joined user or server is authorised to see sticky events for the duration they remain sticky.[^hisvis]
+        # > — https://github.com/matrix-org/matrix-spec-proposals/blob/3635b765267452eb452cd2ced963aee52d1fd185/proposals/4354-sticky-events.md#L101-L102
+        #
+        # > [^hisvis]: This ensures that newly joined servers can see sticky events sent from before they were joined to the room, regardless
+        # > of the history visibility setting. This matches the behaviour of state events.
+        # > — https://github.com/matrix-org/matrix-spec-proposals/blob/3635b765267452eb452cd2ced963aee52d1fd185/proposals/4354-sticky-events.md#L501-L502
+        sticky_until_ts = event.locally_sticky_until_ts()
+        if (
+            sticky_until_ts is not None
+            # Check the event is still sticky
+            and clock.time_msec() < sticky_until_ts
+        ):
+            return event
 
     # get the room_visibility at the time of the event.
     visibility = get_effective_room_visibility_from_state(state)

@@ -21,6 +21,7 @@
 import platform
 import sqlite3
 import struct
+import sys
 import threading
 from typing import TYPE_CHECKING, Any, Mapping
 
@@ -75,8 +76,21 @@ class Sqlite3Engine(BaseDatabaseEngine[sqlite3.Connection, sqlite3.Cursor]):
             # Synapse is untested against older SQLite versions, and we don't want
             # to let users upgrade to a version of Synapse with broken support for their
             # sqlite version, because it risks leaving them with a half-upgraded db.
-            if sqlite3.sqlite_version_info < (3, 37, 2):
-                raise RuntimeError("Synapse requires sqlite 3.37.2 or above.")
+            #
+            # See `docs/deprecation_policy.md`
+            # Check versions at https://repology.org/project/sqlite/versions
+            #
+            # At time of writing, our oldest supported distros have these versions:
+            # bookworm (Debian 12): 3.40.1
+            # noble (Ubuntu 24.04): 3.45.1
+            # Note: Ubuntu 22.04 itself is not EOL but it is unsupported because it
+            # comes with Python 3.10, which is EOL.
+            #
+            # Staying with 3.40.0 because we had already previously announced 3.40.0 as
+            # our minimum and I didn't think it was worth issuing another announcement
+            # for the tiny bump to 3.40.1.
+            if sqlite3.sqlite_version_info < (3, 40, 0):
+                raise RuntimeError("Synapse requires SQLite 3.40.0 or above.")
 
     def check_new_database(self, txn: Cursor) -> None:
         """Gets called when setting up a brand new database. This allows us to
@@ -89,6 +103,20 @@ class Sqlite3Engine(BaseDatabaseEngine[sqlite3.Connection, sqlite3.Cursor]):
     def on_new_connection(self, db_conn: "LoggingDatabaseConnection") -> None:
         # We need to import here to avoid an import loop.
         from synapse.storage.prepare_database import prepare_database
+
+        if sys.version_info >= (3, 12):
+            # Opportunistically disable the SQLITE_DBCONFIG_DEFENSIVE
+            # flag on the database, as some of our database migrations
+            # alter the schema and this is forbidden in defensive mode.
+            #
+            # This is only known to be necessary on macOS, though SQLite can
+            # in theory be configured to be defensive by default on any
+            # platform.
+            #
+            # The constant for this is only exposed in the sqlite3 module
+            # on Python >= 3.12.
+            assert isinstance(db_conn.conn, sqlite3.Connection)
+            db_conn.conn.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, False)
 
         if self._is_in_memory:
             # In memory databases need to be rebuilt each time. Ideally we'd
