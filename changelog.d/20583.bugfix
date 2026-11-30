@@ -1,0 +1,1 @@
+Fix `current_user_participated` and the `include=participated` thread filter staying `false` after the user replies in a thread.
