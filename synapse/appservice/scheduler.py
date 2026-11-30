@@ -437,7 +437,7 @@ class _TransactionController:
             service:
         """
         if service.id in self.recoverers:
-            logger.info("AS ID %s already has a recoverer", service.id)
+            logger.warning("AS ID %s already has a recoverer", service.id)
             return
 
         logger.info("Starting recoverer for AS ID %s", service.id)

@@ -19,7 +19,7 @@
 #
 #
 from typing import Sequence
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock
 
 from typing_extensions import TypeAlias
 
@@ -331,12 +331,12 @@ class ApplicationServiceSchedulerStartTestCase(unittest.HomeserverTestCase):
         self.pump()
         self.assertEqual({"a"}, set(self.txn_ctrl.recoverers))
 
-        with patch.object(
-            self.store,
-            "get_appservices_by_state",
-            AsyncMock(return_value=self.services),
-        ):
-            self.get_success(self.scheduler.start())
+        for service in self.services:
+            self.get_success(
+                self.store.set_appservice_state(service, ApplicationServiceState.DOWN)
+            )
+
+        self.get_success(self.scheduler.start())
 
         self.assertEqual({"a", "b", "c"}, set(self.txn_ctrl.recoverers))
 
