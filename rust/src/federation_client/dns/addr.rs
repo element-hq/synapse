@@ -82,6 +82,10 @@ pub struct GaiLookup {
 
 impl GaiLookup {
     /// The first call sizes the process's pool; later calls share it.
+    ///
+    /// Every homeserver in the process shares the one pool, so a process
+    /// hosting many homeservers may need more than the default 20 threads to
+    /// keep one homeserver's slow lookups from delaying the others.
     pub fn new(threads: usize) -> io::Result<Self> {
         if threads == 0 {
             return Err(io::Error::new(
