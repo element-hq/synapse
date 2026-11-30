@@ -16,7 +16,7 @@ use std::{
     io,
     net::{SocketAddr, ToSocketAddrs},
     panic::{self, AssertUnwindSafe},
-    sync::{mpsc, Arc, LazyLock, Mutex},
+    sync::{mpsc, Arc, Mutex},
     thread,
 };
 
@@ -25,21 +25,19 @@ use tokio::sync::oneshot;
 
 use super::AddrLookup;
 
-/// Twisted's default `ThreadPool` size, which bounds today's `gai_resolver` pool.
-const MAX_LOOKUPS: usize = 20;
-
 /// Shared by every homeserver in the process and never stopped, as
 /// `getaddrinfo` can't be cancelled.
-static POOL: LazyLock<Pool> = LazyLock::new(|| Pool::new(MAX_LOOKUPS));
+static POOL: Mutex<Option<Arc<Pool>>> = Mutex::new(None);
 
 type Job = Box<dyn FnOnce() + Send>;
 
 struct Pool {
     jobs: mpsc::Sender<Job>,
+    threads: usize,
 }
 
 impl Pool {
-    fn new(threads: usize) -> Self {
+    fn new(threads: usize) -> io::Result<Self> {
         let (jobs, queue) = mpsc::channel::<Job>();
         let queue = Arc::new(Mutex::new(queue));
         for _ in 0..threads {
@@ -51,10 +49,9 @@ impl Pool {
                     let Ok(job) = job else { return };
                     // A panic fails only its own caller.
                     let _ = panic::catch_unwind(AssertUnwindSafe(job));
-                })
-                .expect("spawning a gai_resolver thread");
+                })?;
         }
-        Pool { jobs }
+        Ok(Pool { jobs, threads })
     }
 
     /// Runs `f` on a pool thread once one is free, unless the caller has gone
@@ -78,14 +75,41 @@ impl Pool {
 }
 
 /// `getaddrinfo` with `SOCK_STREAM`, `AF_UNSPEC` and no flags, at most
-/// [`MAX_LOOKUPS`] at once.
-pub struct GaiLookup;
+/// as many at once as the process's pool has threads.
+pub struct GaiLookup {
+    pool: Arc<Pool>,
+}
+
+impl GaiLookup {
+    /// The first call sizes the process's pool; later calls share it.
+    pub fn new(threads: usize) -> io::Result<Self> {
+        if threads == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a gai_resolver pool needs at least one thread",
+            ));
+        }
+        let mut pool = POOL.lock().expect("gai_resolver pool poisoned");
+        let pool = match &*pool {
+            Some(pool) => Arc::clone(pool),
+            None => Arc::clone(pool.insert(Arc::new(Pool::new(threads)?))),
+        };
+        if pool.threads != threads {
+            log::warn!(
+                "gai_resolver pool already has {} threads; ignoring {threads}",
+                pool.threads
+            );
+        }
+        Ok(GaiLookup { pool })
+    }
+}
 
 #[async_trait]
 impl AddrLookup for GaiLookup {
     async fn lookup(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         let host = host.to_owned();
-        POOL.run(move || (host.as_str(), port).to_socket_addrs().map(Vec::from_iter))
+        self.pool
+            .run(move || (host.as_str(), port).to_socket_addrs().map(Vec::from_iter))
             .await?
     }
 }
@@ -100,13 +124,20 @@ mod tests {
 
     #[test]
     fn looks_up_a_literal() {
-        let addrs = block_on(GaiLookup.lookup("127.0.0.1", 8448));
+        let addrs = block_on(GaiLookup::new(4).unwrap().lookup("127.0.0.1", 8448));
         assert_eq!(addrs.unwrap(), [SocketAddr::from(([127, 0, 0, 1], 8448))]);
+    }
+
+    /// Every test asks for 4 threads first, so whichever runs first sizes it.
+    #[test]
+    fn the_first_size_wins() {
+        assert_eq!(GaiLookup::new(4).unwrap().pool.threads, 4);
+        assert_eq!(GaiLookup::new(8).unwrap().pool.threads, 4);
     }
 
     #[test]
     fn a_panic_fails_only_its_caller() {
-        let pool = Pool::new(1);
+        let pool = Pool::new(1).unwrap();
         let panicked = block_on(pool.run(|| panic!("in a lookup")));
         assert_eq!(panicked.unwrap_err().to_string(), "lookup panicked");
         assert_eq!(block_on(pool.run(|| 1)).unwrap(), 1);
@@ -114,7 +145,7 @@ mod tests {
 
     #[test]
     fn a_queued_job_whose_caller_has_gone_is_skipped() {
-        let pool = Pool::new(1);
+        let pool = Pool::new(1).unwrap();
         let (started_tx, started) = mpsc::channel();
         let (release, released) = mpsc::channel::<()>();
         let mut blocker = Box::pin(pool.run(move || {
