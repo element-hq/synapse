@@ -19,7 +19,8 @@ use tokio::net::TcpStream;
 
 use super::{BoxedIo, Transport};
 
-/// TCP with `TCP_NODELAY` set where the socket allows it.
+/// TCP with `TCP_NODELAY` set where the socket allows it, as Twisted's
+/// `HTTP11ClientProtocol` does.
 pub struct TcpTransport;
 
 async fn connect_tcp(addr: SocketAddr) -> io::Result<TcpStream> {
