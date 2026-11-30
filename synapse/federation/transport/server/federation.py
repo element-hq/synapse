@@ -933,7 +933,10 @@ class FederationUnstableMatrixRtcLiveKitGetTokenServlet(
     FederationMatrixRtcLiveKitGetTokenServlet
 ):
     """The unstable variant of `FederationMatrixRtcLiveKitGetTokenServlet`, retained
-    for servers that don't yet request the stable endpoint."""
+    for servers that don't yet request the stable endpoint.
+
+    Tracked in: https://github.com/element-hq/synapse/issues/20519
+    """
 
     PREFIX = FEDERATION_MSC4195_UNSTABLE_PREFIX
 

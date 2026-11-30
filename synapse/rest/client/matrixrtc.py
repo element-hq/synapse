@@ -84,8 +84,10 @@ NonEmptyStr = Annotated[StrictStr, StringConstraints(min_length=1)]
 class MatrixRTCLiveKitGetTokenRestServlet(RestServlet):
     """Default implementation of `POST /_matrix/client/v1/rtc/livekit/get_token`
     from MSC4195. Used when no application service proxies the LiveKit endpoints.
+
     The unstable path is retained for backwards compatibility with clients that
     don't yet support the stable endpoint.
+    Tracked in: https://github.com/element-hq/synapse/issues/20519
     """
 
     PATTERNS = client_patterns(
@@ -131,6 +133,10 @@ class MatrixRTCLiveKitDelegateDelayedLeaveRestServlet(RestServlet):
     when no application service proxies the LiveKit endpoints. Delayed leave events
     can only be delegated for a local SFU. By default, a server has no SFU of its own,
     so every request is rejected.
+    
+    The unstable path is retained for backwards compatibility with clients that don't
+    yet support the stable endpoint.
+    Tracked in: https://github.com/element-hq/synapse/issues/20519
     """
 
     PATTERNS = client_patterns(

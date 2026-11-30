@@ -37,6 +37,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 GET_TOKEN_PATH = "/rtc/livekit/get_token"
+
+# The unstable prefix of the MSC4195 federation endpoints.
+# Tracked in: https://github.com/element-hq/synapse/issues/20519
 FEDERATION_MSC4195_UNSTABLE_PREFIX = FEDERATION_UNSTABLE_PREFIX + "/io.element.msc4195"
 
 # The slot ID of room-wide `m.call` sessions and the unstable form of it that is
@@ -208,6 +211,7 @@ class MatrixRtcLiveKitHandler:
         # sent the stable slot ID, we map it back to the unstable. This matches what
         # clients of the remote server should send to the unstable endpoint and
         # ensures that both our and their clients end up in the same room on the SFU.
+        # Tracked in: https://github.com/element-hq/synapse/issues/20580
         if content["slot_id"] == M_CALL_ROOM_SLOT_ID:
             content = {**content, "slot_id": M_CALL_ROOM_SLOT_ID_UNSTABLE}
 

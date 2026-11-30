@@ -67,6 +67,8 @@ class MatrixRtcConfigModel(ParseModel):
     Whether to advertise the `org.matrix.msc4195.stable` feature flag in `/versions`,
     telling clients that the stable MSC4195 endpoints are served by this server, when
     an application service proxies these endpoints.
+
+    Tracked in: https://github.com/element-hq/synapse/issues/20519
     """
 
     @field_validator("transports")

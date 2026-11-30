@@ -282,6 +282,7 @@ pub struct UnstableFeatureMap {
     #[serde(rename = "org.matrix.msc4143.stable")]
     msc4143_stable: bool,
     /// MSC4195: LiveKit transport for MatrixRTC (stable identifier)
+    /// Tracked in: https://github.com/element-hq/synapse/issues/20519
     #[serde(rename = "org.matrix.msc4195.stable")]
     msc4195_stable: bool,
     /// MSC4446: Allow moving the fully read marker backwards.
