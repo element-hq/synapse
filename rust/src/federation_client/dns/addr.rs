@@ -15,107 +15,125 @@
 use std::{
     io,
     net::{SocketAddr, ToSocketAddrs},
-    sync::Arc,
+    panic::{self, AssertUnwindSafe},
+    sync::{mpsc, Arc, LazyLock, Mutex},
+    thread,
 };
 
 use async_trait::async_trait;
-use tokio::sync::Semaphore;
+use tokio::sync::oneshot;
 
 use super::AddrLookup;
 
 /// Twisted's default `ThreadPool` size, which bounds today's `gai_resolver` pool.
 const MAX_LOOKUPS: usize = 20;
 
-/// `getaddrinfo` with `SOCK_STREAM`, `AF_UNSPEC` and no flags, at most
-/// [`MAX_LOOKUPS`] at once.
-pub struct GaiLookup {
-    permits: Arc<Semaphore>,
+/// Shared by every homeserver in the process and never stopped, as
+/// `getaddrinfo` can't be cancelled.
+static POOL: LazyLock<Pool> = LazyLock::new(|| Pool::new(MAX_LOOKUPS));
+
+type Job = Box<dyn FnOnce() + Send>;
+
+struct Pool {
+    jobs: mpsc::Sender<Job>,
 }
 
-impl Default for GaiLookup {
-    fn default() -> Self {
-        GaiLookup {
-            permits: Arc::new(Semaphore::new(MAX_LOOKUPS)),
+impl Pool {
+    fn new(threads: usize) -> Self {
+        let (jobs, queue) = mpsc::channel::<Job>();
+        let queue = Arc::new(Mutex::new(queue));
+        for _ in 0..threads {
+            let queue = Arc::clone(&queue);
+            thread::Builder::new()
+                .name("gai_resolver".to_owned())
+                .spawn(move || loop {
+                    let job = queue.lock().expect("gai_resolver queue poisoned").recv();
+                    let Ok(job) = job else { return };
+                    // A panic fails only its own caller.
+                    let _ = panic::catch_unwind(AssertUnwindSafe(job));
+                })
+                .expect("spawning a gai_resolver thread");
         }
+        Pool { jobs }
     }
-}
 
-impl GaiLookup {
-    /// Runs `f` on a blocking thread once one of the permits is free. The
-    /// permit is released when `f` returns, even if the caller has gone.
-    async fn blocking<T: Send + 'static>(
+    /// Runs `f` on a pool thread once one is free, unless the caller has gone
+    /// by then.
+    async fn run<T: Send + 'static>(
         &self,
         f: impl FnOnce() -> T + Send + 'static,
     ) -> io::Result<T> {
-        let permit = Arc::clone(&self.permits)
-            .acquire_owned()
+        let (result, receiver) = oneshot::channel();
+        self.jobs
+            .send(Box::new(move || {
+                if !result.is_closed() {
+                    let _ = result.send(f());
+                }
+            }))
+            .map_err(|_| io::Error::other("gai_resolver threads are gone"))?;
+        receiver
             .await
-            .map_err(io::Error::other)?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "getaddrinfo can't be cancelled, so a lookup running at shutdown \
-                      keeps its thread until the system resolver gives up; it touches \
-                      no Python or runtime state"
-        )]
-        let task = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            f()
-        });
-        task.await.map_err(io::Error::other)
+            .map_err(|_| io::Error::other("lookup panicked"))
     }
 }
+
+/// `getaddrinfo` with `SOCK_STREAM`, `AF_UNSPEC` and no flags, at most
+/// [`MAX_LOOKUPS`] at once.
+pub struct GaiLookup;
 
 #[async_trait]
 impl AddrLookup for GaiLookup {
     async fn lookup(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         let host = host.to_owned();
-        self.blocking(move || (host.as_str(), port).to_socket_addrs().map(Vec::from_iter))
+        POOL.run(move || (host.as_str(), port).to_socket_addrs().map(Vec::from_iter))
             .await?
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::RwLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use futures::{executor::block_on, FutureExt};
 
     use super::*;
 
     #[test]
     fn looks_up_a_literal() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let addrs = runtime.block_on(GaiLookup::default().lookup("127.0.0.1", 8448));
+        let addrs = block_on(GaiLookup.lookup("127.0.0.1", 8448));
         assert_eq!(addrs.unwrap(), [SocketAddr::from(([127, 0, 0, 1], 8448))]);
     }
 
-    /// A lookup keeps its permit until it returns, even once its caller is
-    /// gone.
     #[test]
-    fn permits_outlive_dropped_callers() {
-        let gai = Arc::new(GaiLookup::default());
-        let gate = Arc::new(RwLock::new(()));
-        let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
-        let closed = gate.write().unwrap();
-        runtime.block_on(async {
-            let lookups: Vec<_> = (0..MAX_LOOKUPS)
-                .map(|_| {
-                    let (gai, gate) = (Arc::clone(&gai), Arc::clone(&gate));
-                    tokio::spawn(async move { gai.blocking(move || drop(gate.read())).await })
-                })
-                .collect();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while gai.permits.available_permits() > 0 {
-                assert!(std::time::Instant::now() < deadline, "permits not taken");
-                tokio::task::yield_now().await;
-            }
+    fn a_panic_fails_only_its_caller() {
+        let pool = Pool::new(1);
+        let panicked = block_on(pool.run(|| panic!("in a lookup")));
+        assert_eq!(panicked.unwrap_err().to_string(), "lookup panicked");
+        assert_eq!(block_on(pool.run(|| 1)).unwrap(), 1);
+    }
 
-            for lookup in lookups {
-                lookup.abort();
-                assert!(lookup.await.unwrap_err().is_cancelled());
-            }
-            assert_eq!(gai.permits.available_permits(), 0);
+    #[test]
+    fn a_queued_job_whose_caller_has_gone_is_skipped() {
+        let pool = Pool::new(1);
+        let (started_tx, started) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let mut blocker = Box::pin(pool.run(move || {
+            started_tx.send(()).unwrap();
+            released.recv().unwrap();
+        }));
+        assert!(blocker.as_mut().now_or_never().is_none());
+        started.recv().unwrap();
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let abandoned = pool.run({
+            let ran = Arc::clone(&ran);
+            move || ran.store(true, Ordering::SeqCst)
         });
-        drop(closed);
+        assert!(abandoned.now_or_never().is_none());
+
+        release.send(()).unwrap();
+        block_on(blocker).unwrap();
+        assert_eq!(block_on(pool.run(|| 1)).unwrap(), 1);
+        assert!(!ran.load(Ordering::SeqCst));
     }
 }
