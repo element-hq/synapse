@@ -33,7 +33,7 @@ type Job = Box<dyn FnOnce() + Send>;
 
 struct Pool {
     jobs: mpsc::Sender<Job>,
-    threads: usize,
+    size: usize,
 }
 
 impl Pool {
@@ -51,7 +51,10 @@ impl Pool {
                     let _ = panic::catch_unwind(AssertUnwindSafe(job));
                 })?;
         }
-        Ok(Pool { jobs, threads })
+        Ok(Pool {
+            jobs,
+            size: threads,
+        })
     }
 
     /// Runs `f` on a pool thread once one is free, unless the caller has gone
@@ -98,10 +101,10 @@ impl GaiLookup {
             Some(pool) => Arc::clone(pool),
             None => Arc::clone(pool.insert(Arc::new(Pool::new(threads)?))),
         };
-        if pool.threads != threads {
+        if pool.size != threads {
             log::warn!(
                 "gai_resolver pool already has {} threads; ignoring {threads}",
-                pool.threads
+                pool.size
             );
         }
         Ok(GaiLookup { pool })
@@ -135,8 +138,8 @@ mod tests {
     /// Every test asks for 4 threads first, so whichever runs first sizes it.
     #[test]
     fn the_first_size_wins() {
-        assert_eq!(GaiLookup::new(4).unwrap().pool.threads, 4);
-        assert_eq!(GaiLookup::new(8).unwrap().pool.threads, 4);
+        assert_eq!(GaiLookup::new(4).unwrap().pool.size, 4);
+        assert_eq!(GaiLookup::new(8).unwrap().pool.size, 4);
     }
 
     #[test]
