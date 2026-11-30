@@ -73,6 +73,10 @@ class StorageProvider(metaclass=abc.ABCMeta):
             path: Relative path of file in local cache
             file_info: The metadata of the file.
         """
+        logger.debug(
+            "cannot delete file %s (%r): StorageProvider.delete not implemented by %s",
+            self.__class__.__name__,
+        )
         return None
 
 
