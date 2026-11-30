@@ -56,7 +56,12 @@ pub async fn connect(
                 clock.sleep(ATTEMPT_DELAY * n).await;
             }
             match select(transport.connect(addr), pin!(clock.sleep(CONNECT_TIMEOUT))).await {
-                Either::Left((result, _)) => result,
+                Either::Left((result, _)) => result.map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("connecting to {addr} failed: {error}"),
+                    )
+                }),
                 Either::Right(_) => Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("connecting to {addr} timed out"),
