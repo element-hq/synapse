@@ -62,7 +62,7 @@ class TransportConfigModel(ParseModel):
 class MatrixRtcConfigModel(ParseModel):
     transports: list[dict[str, Any]] = []
 
-    msc4195_stable_endpoints: StrictBool = False
+    advertise_msc4195_stable: StrictBool = False
     """
     Whether to advertise the `org.matrix.msc4195.stable` feature flag in `/versions`,
     telling clients that the stable MSC4195 endpoints are served by this server, when
@@ -100,7 +100,7 @@ class MatrixRtcConfig(Config):
             ) from e
 
         self.transports = parsed.transports
-        self.msc4195_stable_endpoints = parsed.msc4195_stable_endpoints
+        self.advertise_msc4195_stable = parsed.advertise_msc4195_stable
 
     @cached_property
     def livekit_proxied_to_appservice(self) -> bool:
@@ -127,5 +127,5 @@ class MatrixRtcConfig(Config):
         supported depends on the service, which the admin has to tell us.
         """
         if self.livekit_proxied_to_appservice:
-            return self.msc4195_stable_endpoints
+            return self.advertise_msc4195_stable
         return True

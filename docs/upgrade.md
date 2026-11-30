@@ -137,12 +137,12 @@ service continues to take precedence. However, in this case, the feature flag is
 not advertised by default because versions of lk-jwt-service before 0.10.0 don't
 include the stable endpoints. Admins that are running at least version 0.10.0
 should enable the feature flag via the new
-[`matrix_rtc.msc4195_stable_endpoints`](usage/configuration/config_documentation.md#matrix_rtc)
+[`matrix_rtc.advertise_msc4195_stable`](usage/configuration/config_documentation.md#matrix_rtc)
 config option:
 
 ```yaml
 matrix_rtc:
-  msc4195_stable_endpoints: true
+  advertise_msc4195_stable: true
 ```
 
 # Upgrading to v1.165.0

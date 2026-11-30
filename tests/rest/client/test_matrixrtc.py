@@ -304,7 +304,7 @@ class MatrixRtcVersionsTestCase(HomeserverTestCase):
             channel.json_body["unstable_features"]["org.matrix.msc4195.stable"]
         )
 
-    @unittest.override_config({"matrix_rtc": {"msc4195_stable_endpoints": False}})
+    @unittest.override_config({"matrix_rtc": {"advertise_msc4195_stable": False}})
     def test_msc4195_stable_option_ignored_without_appservice(self) -> None:
         channel = self.make_request("GET", "/_matrix/client/versions")
         self.assertEqual(channel.code, 200, channel.result)
@@ -351,7 +351,7 @@ class MatrixRtcAppserviceVersionsTestCase(HomeserverTestCase):
             channel.json_body["unstable_features"]["org.matrix.msc4195.stable"]
         )
 
-    @unittest.override_config({"matrix_rtc": {"msc4195_stable_endpoints": True}})
+    @unittest.override_config({"matrix_rtc": {"advertise_msc4195_stable": True}})
     def test_msc4195_stable_true_if_enabled(self) -> None:
         channel = self.make_request("GET", "/_matrix/client/versions")
         self.assertEqual(channel.code, 200, channel.result)

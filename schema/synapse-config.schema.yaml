@@ -3104,7 +3104,7 @@ properties:
           and, if it is enabled via `experimental_features.msc4143_enabled`, the unstable
           `/_matrix/client/unstable/org.matrix.msc4143/rtc/transports` endpoint.
         default: []
-      msc4195_stable_endpoints:
+      advertise_msc4195_stable:
         type: boolean
         description: >-
           Whether to advertise the `org.matrix.msc4195.stable` feature flag from
@@ -3137,7 +3137,7 @@ properties:
           - type: livekit
             url: wss://livekit.example.com
             livekit_service_url: https://matrix-rtc.example.com/livekit/jwt
-        msc4195_stable_endpoints: true
+        advertise_msc4195_stable: true
   enable_registration:
     type: boolean
     description: >-
