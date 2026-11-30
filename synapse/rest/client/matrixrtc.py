@@ -133,7 +133,7 @@ class MatrixRTCLiveKitDelegateDelayedLeaveRestServlet(RestServlet):
     when no application service proxies the LiveKit endpoints. Delayed leave events
     can only be delegated for a local SFU. By default, a server has no SFU of its own,
     so every request is rejected.
-    
+
     The unstable path is retained for backwards compatibility with clients that don't
     yet support the stable endpoint.
     Tracked in: https://github.com/element-hq/synapse/issues/20519
