@@ -18,7 +18,6 @@
 #
 #
 import logging
-import sqlite3
 from unittest.mock import patch
 
 from twisted.test.proto_helpers import MemoryReactor
@@ -41,7 +40,7 @@ from synapse.visibility import (
 from tests import unittest
 from tests.test_utils.event_injection import inject_event, inject_member_event
 from tests.unittest import HomeserverTestCase
-from tests.utils import USE_POSTGRES_FOR_TESTS, create_room
+from tests.utils import create_room
 
 logger = logging.getLogger(__name__)
 
@@ -289,10 +288,6 @@ class FilterEventsForServerStickyEventsTestCase(HomeserverTestCase):
     Tests that MSC4354 Sticky Events are exempt from history visibility checks
     when filtering events for remote servers.
     """
-
-    if not USE_POSTGRES_FOR_TESTS and sqlite3.sqlite_version_info < (3, 40, 0):
-        # We need the JSON functionality in SQLite
-        skip = f"SQLite version is too old to support sticky events: {sqlite3.sqlite_version_info} (See https://github.com/element-hq/synapse/issues/19428)"
 
     servlets = [
         admin.register_servlets,
