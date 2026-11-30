@@ -40,8 +40,8 @@ impl IpSet {
     }
 }
 
-/// The rule for resolved addresses: refused if in the block set and not in
-/// the allow set.
+/// The rule for resolved addresses and IP-literal destinations: refused if in
+/// the block set and not in the allow set.
 pub struct IpPolicy {
     pub blocklist: IpSet,
     pub allowlist: IpSet,
