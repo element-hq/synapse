@@ -1620,6 +1620,9 @@ class MediaRepository:
             logger.info("Deleting: %r", key)
 
             async with self.remote_media_linearizer.queue(key):
+                # Try deleting the thumbnail first.
+                # If we fail to delete the thumbnail, we leave the actual file in fact as well
+                # to avoid dangling thumbnails.
                 file_info = FileInfo(origin, file_id)
                 thumbnails = await self.store.get_remote_media_thumbnails(
                     origin, media_id
@@ -1632,6 +1635,8 @@ class MediaRepository:
                     except OSError as e:
                         logger.warning("Failed to remove file: %r", file)
                         if thumbnails_ok:
+                            # Check for a "No such file or directory error".
+                            # If found, we assume the file was deleted already.
                             thumbnails_ok = e.errno == errno.ENOENT
                 if not thumbnails_ok:
                     # Leave the parent intact to avoid dangling thumbnails
@@ -1641,10 +1646,11 @@ class MediaRepository:
                     origin, file_id
                 )
                 shutil.rmtree(thumbnail_dir, ignore_errors=True)
+                # Remove the actual media file.
                 try:
                     await self.media_storage.remove_file(file_info)
                 except OSError as e:
-                    logger.warning("Failed to remove file: %r", file_info)
+                    logger.warning("Failed to remove file '%r', due to: %s", file, e)
                     if e.errno == errno.ENOENT:
                         pass
                     else:
@@ -1723,8 +1729,10 @@ class MediaRepository:
                 try:
                     await self.media_storage.remove_file(file)
                 except OSError as e:
-                    logger.warning("Failed to remove file: %r", file)
+                    logger.warning("Failed to remove file '%r', due to: %s", file, e)
                     if thumbnails_ok:
+                        # Check for a "No such file or directory error".
+                        # If found, we assume the file was deleted already.
                         thumbnails_ok = e.errno == errno.ENOENT
             if not thumbnails_ok:
                 # Don't leave dangling thumbnails

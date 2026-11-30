@@ -178,7 +178,6 @@ class FileStorageProviderBackend(StorageProvider):
         dirname = os.path.dirname(backup_fname)
         os.makedirs(dirname, exist_ok=True)
 
-        # mypy needs help inferring the type of the second parameter, which is generic
         with start_active_span("shutil_copyfile"):
             await defer_to_thread(
                 self.reactor,
