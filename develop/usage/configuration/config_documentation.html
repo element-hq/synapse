@@ -37,7 +37,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-81a69073.js";
+            window.path_to_searchindex_js = "../../searchindex-cd31ce82.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-8fc16911.js"></script>
@@ -2518,6 +2518,12 @@ that don’t yet support the stable transport is required.</p>
 </li>
 </ul>
 </li>
+<li>
+<p><code>advertise_msc4195_stable</code> (boolean): Whether to advertise the <code>org.matrix.msc4195.stable</code> feature flag from <a href="https://github.com/matrix-org/matrix-spec-proposals/pull/4195">MSC4195</a>, which indicates to clients that Synapse serves the stable endpoints for interacting with LiveKit SFUs, when an application service proxies these endpoints.</p>
+<p>By default, Synapse serves the stable endpoints itself and always advertises the feature flag, regardless of this option, as it doesn’t include an SFU of its own. This only lets users obtain tokens for the SFUs of <em>other</em> homeservers over federation.</p>
+<p>When an SFU is configured and https://github.com/element-hq/lk-jwt-service is set up as an application service, it proxies all <a href="https://github.com/matrix-org/matrix-spec-proposals/pull/4195">MSC4195</a> endpoints instead and skips Synapse’s default implementation. In this case, the feature flag is only advertised if this option is set to <code>true</code>, which should be done if at least version 0.10.0 of lk-jwt-service is used. Earlier versions don’t include the stable endpoints.</p>
+<p>Defaults to <code>false</code>.</p>
+</li>
 </ul>
 <p>Example configuration:</p>
 <pre><code class="language-yaml">matrix_rtc:
@@ -2527,6 +2533,7 @@ that don’t yet support the stable transport is required.</p>
   - type: livekit
     url: wss://livekit.example.com
     livekit_service_url: https://matrix-rtc.example.com/livekit/jwt
+  advertise_msc4195_stable: true
 </code></pre>
 <hr>
 <h2 id="registration"><a class="header" href="#registration">Registration</a></h2>

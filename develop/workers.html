@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-81a69073.js";
+            window.path_to_searchindex_js = "searchindex-cd31ce82.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-8fc16911.js"></script>
@@ -393,6 +393,7 @@ information.</p>
 ^/_matrix/federation/v1/user/devices/
 ^/_matrix/key/v2/query
 ^/_matrix/federation/v1/hierarchy/
+^/_matrix/federation/(v1|unstable/io.element.msc4195)/rtc/livekit/get_token$
 
 # Inbound federation transaction request
 ^/_matrix/federation/v1/send/
@@ -427,6 +428,7 @@ information.</p>
 ^/_matrix/client/(r0|v3|unstable)/capabilities$
 ^/_matrix/client/(r0|v3|unstable)/notifications$
 ^/_matrix/client/(v1|unstable/org.matrix.msc4143)/rtc/transports$
+^/_matrix/client/(v1|unstable/io.element.msc4195)/rtc/livekit/(get_token|delegate_delayed_leave)$
 
 # Admin API requests
 ^/_synapse/admin/v1/rooms/[^/]+$

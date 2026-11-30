@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-81a69073.js";
+            window.path_to_searchindex_js = "searchindex-cd31ce82.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-8fc16911.js"></script>
@@ -330,6 +330,28 @@ database migrations are complete. You should wait until background updates from
 each upgrade are complete before moving on to the next upgrade, to avoid
 stacking them up. You can monitor the currently running background updates with
 <a href="usage/administration/admin_api/background_updates.html#status">the Admin API</a>.</p>
+<h1 id="upgrading-to-v11670"><a class="header" href="#upgrading-to-v11670">Upgrading to v1.167.0</a></h1>
+<h2 id="default-matrixrtc-livekit-endpoints-and-orgmatrixmsc4195stable"><a class="header" href="#default-matrixrtc-livekit-endpoints-and-orgmatrixmsc4195stable">Default MatrixRTC LiveKit endpoints and <code>org.matrix.msc4195.stable</code></a></h2>
+<p>Synapse now serves the LiveKit endpoints from
+<a href="https://github.com/matrix-org/matrix-spec-proposals/pull/4195">MSC4195</a> itself
+when no application service is configured for proxying them. By default, Synapse
+has no LiveKit SFU of its own, so this only allows users to obtain tokens for the
+SFUs of other homeservers via <code>/rtc/livekit/get_token</code>. All other token requests
+and all requests to <code>/rtc/livekit/delegate_delayed_leave</code> are rejected. In this mode,
+Synapse also advertises the <code>org.matrix.msc4195.stable</code> feature flag in
+<code>/_matrix/client/versions</code>, which lets clients know that they can use the stable
+endpoints.</p>
+<p>Admins that are running <a href="https://github.com/element-hq/lk-jwt-service">lk-jwt-service</a>
+as an application service are not affected by this change as the application
+service continues to take precedence. However, in this case, the feature flag is
+not advertised by default because versions of lk-jwt-service before 0.10.0 don’t
+include the stable endpoints. Admins that are running at least version 0.10.0
+should enable the feature flag via the new
+<a href="usage/configuration/config_documentation.html#matrix_rtc"><code>matrix_rtc.advertise_msc4195_stable</code></a>
+config option:</p>
+<pre><code class="language-yaml">matrix_rtc:
+  advertise_msc4195_stable: true
+</code></pre>
 <h1 id="upgrading-to-v11650"><a class="header" href="#upgrading-to-v11650">Upgrading to v1.165.0</a></h1>
 <h2 id="python-311-is-now-required"><a class="header" href="#python-311-is-now-required">Python 3.11+ is now required</a></h2>
 <p>The minimum supported Python version has been increased from v3.10 to v3.11.
