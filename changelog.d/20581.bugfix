@@ -1,1 +1,0 @@
-Fix OpenID Connect Back-Channel Logout answering with a 500 instead of a 400 for a logout token signed with a `kid` that is not in the provider's JWKS.
