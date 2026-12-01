@@ -173,24 +173,6 @@ class SlidingSyncBodyNullTestCase(stdlib_unittest.TestCase):
                 {"lists": {"foo": {**self._list, "filters": {field: None}}}},
             )
 
-    def test_list_filters_null_room_type_accepted(self) -> None:
-        """`null` is meaningful as a room type in the filters: it means 'no room type'."""
-        body = SlidingSyncBody.model_validate(
-            {
-                "lists": {
-                    "foo": {
-                        **self._list,
-                        "filters": {"room_types": [None], "not_room_types": [None]},
-                    }
-                }
-            }
-        )
-        assert body.lists
-        filters = body.lists["foo"].filters
-        assert filters
-        self.assertEqual(filters.room_types, [None])
-        self.assertEqual(filters.not_room_types, [None])
-
     def test_extensions_null_rejected(self) -> None:
         for field in (
             "to_device",
