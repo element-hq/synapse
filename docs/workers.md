@@ -224,6 +224,7 @@ information.
     ^/_matrix/federation/v1/user/devices/
     ^/_matrix/key/v2/query
     ^/_matrix/federation/v1/hierarchy/
+    ^/_matrix/federation/(v1|unstable/io.element.msc4195)/rtc/livekit/get_token$
 
     # Inbound federation transaction request
     ^/_matrix/federation/v1/send/
@@ -246,6 +247,7 @@ information.
     ^/_matrix/client/(r0|v3)/delete_devices$
     ^/_matrix/client/(api/v1|r0|v3|unstable)/devices(/|$)
     ^/_matrix/client/versions$
+    ^/_matrix/client/(v1|unstable/org.matrix.msc2965)/auth_metadata$
     ^/_matrix/client/(api/v1|r0|v3|unstable)/voip/turnServer$
     ^/_matrix/client/(api/v1|r0|v3|unstable)/rooms/.*/event/
     ^/_matrix/client/(api/v1|r0|v3|unstable)/joined_rooms$
@@ -256,6 +258,8 @@ information.
     ^/_matrix/client/(api/v1|r0|v3|unstable)/directory/room/.*$
     ^/_matrix/client/(r0|v3|unstable)/capabilities$
     ^/_matrix/client/(r0|v3|unstable)/notifications$
+    ^/_matrix/client/(v1|unstable/org.matrix.msc4143)/rtc/transports$
+    ^/_matrix/client/(v1|unstable/io.element.msc4195)/rtc/livekit/(get_token|delegate_delayed_leave)$
 
     # Admin API requests
     ^/_synapse/admin/v1/rooms/[^/]+$
@@ -288,8 +292,12 @@ information.
     # User directory search requests
     ^/_matrix/client/(r0|v3|unstable)/user_directory/search$
 
-    # Unstable MSC4140 support
+    # Unstable MSC4140 support (delayed event scheduling & management)
+    ^/_matrix/client/unstable/org.matrix.msc4140/rooms/.*/delayed_event/
     ^/_matrix/client/unstable/org.matrix.msc4140/delayed_events(/[^/]+(/restart)?)?$
+
+    # Unstable MSC4536 support (profile query)
+    ^/_matrix/client/unstable/org.matrix.msc4536/profile/query$
 
     # Stabilised Delegated Authentication support (`matrix_authentication_service.enabled: true`)
     ^/_synapse/mas/

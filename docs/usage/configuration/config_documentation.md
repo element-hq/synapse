@@ -613,7 +613,7 @@ listeners:
 ---
 ### `manhole`
 
-*(integer|null)* Turn on the Twisted telnet manhole service on the given port.
+*(integer|null)* Turn on the Twisted manhole service on the given port.
 
 This can also be set by the `--manhole` argument when starting Synapse.
 
@@ -1111,7 +1111,7 @@ user_ips_max_age: 14d
 ---
 ### `request_token_inhibit_3pid_errors`
 
-*(boolean)* Inhibits the `/requestToken` endpoints from returning an error that might leak information about whether an e-mail address is in use or not on this homeserver. Note that for some endpoints the error situation is the e-mail already being used, and for others the error is entering the e-mail being unused. If this option is enabled, instead of returning an error, these endpoints will act as if no error happened and return a fake session ID (`sid`) to clients. Defaults to `false`.
+*(boolean)* Inhibits the `/requestToken` endpoints from returning an error that might leak information about whether an e-mail address is in use or not on this homeserver. Note that for some endpoints the error situation is the e-mail already being used, and for others the error is entering the e-mail being unused. If this option is enabled, instead of returning an error, these endpoints will act as if no error happened and return a fake session ID (`sid`) to clients. Defaults to `true`.
 
 Example configuration:
 ```yaml
@@ -1169,13 +1169,11 @@ This setting has the following sub-options:
 
   This setting has the following sub-options:
 
-  * `min_lifetime`: Minimum message retention time of the default message retention policy. Synapse doesn't take this option into account yet. Defaults to `null`.
-
   * `max_lifetime`: Maximum message retention time of the default message retention policy. Defaults to `null`.
 
-* `allowed_lifetime_min`: Retention policy limit. If set, and the state of a room contains a `m.room.retention` event in its state which contains a `min_lifetime` that's beyond this bound, Synapse will cap the room's policy to these limits when running purge jobs. Defaults to `null`.
+* `allowed_lifetime_min`: Retention policy limit: the minimum allowed value for `max_lifetime`. If set, and the `max_lifetime` that applies to a room is below this bound, Synapse will use this value instead when running purge jobs. This applies both to a room's explicit retention policy (its `m.room.retention` state event) and to the default policy used when the room has none. Defaults to `null`.
 
-* `allowed_lifetime_max`: Retention policy limit. If set, and the state of a room contains a `m.room.retention` event in its state which contains a `max_lifetime` that's beyond this bound, Synapse will cap the room's policy to these limits when running purge jobs. Defaults to `null`.
+* `allowed_lifetime_max`: Retention policy limit: the maximum allowed value for `max_lifetime`. If set, and the `max_lifetime` that applies to a room is above this bound, Synapse will use this value instead when running purge jobs. This applies both to a room's explicit retention policy (its `m.room.retention` state event) and to the default policy used when the room has none. Defaults to `null`.
 
 * `purge_jobs` (array|null): Server admins can define the settings of the background jobs purging the events whose lifetime has expired under the `purge_jobs` section.
 
@@ -1202,7 +1200,6 @@ Example configuration:
 retention:
   enabled: true
   default_policy:
-    min_lifetime: 1d
     max_lifetime: 1y
   allowed_lifetime_min: 1d
   allowed_lifetime_max: 1y
@@ -2023,7 +2020,7 @@ rc_presence:
 
 *(object)* Ratelimiting settings for delayed event management.
 
-This is a ratelimiting option that ratelimits attempts to restart, cancel, or view delayed events based on the sending client's account, or its source IP when requests are unauthenticated.
+This is a ratelimiting option that ratelimits attempts to restart, cancel, or view delayed events based on the sending client's account.
 
 Attempts to create or send delayed events are ratelimited not by this setting, but by `rc_message`.
 
@@ -2700,27 +2697,45 @@ turn_allow_guests: false
 
 This setting has the following sub-options:
 
-* `transports` (array): A list of transport types and arguments to use for MatrixRTC connections. Defaults to `[]`.
+* `transports` (array): A list of MatrixRTC transports advertised to clients on `/_matrix/client/v1/rtc/transports` and, if it is enabled via `experimental_features.msc4143_enabled`, the unstable `/_matrix/client/unstable/org.matrix.msc4143/rtc/transports` endpoint. Defaults to `[]`.
 
   Options for each entry include:
 
-  * `type` (string): The type of transport to use to connect to the selective forwarding unit (SFU).
+  * `type` (string): The type of transport to advertise to clients.
 
-  * `url` (string): The WebSocket URL of the LiveKit SFU. If type is "livekit", either this or `livekit_service_url` is required.
+    - Transports of type `m.livekit` advertise the stable transport based on LiveKit's selective
+      forwarding unit (SFU).
+
+    - Transports of type `livekit` advertise the unstable version of the LiveKit-based transport.
+      This type is deprecated and should only be used when backwards compatibility for clients
+      that don't yet support the stable transport is required.
+
+  * `url` (string): The WebSocket URL of the LiveKit SFU. If `type` is "m.livekit", this is required. If `type` is "livekit", either this or `livekit_service_url` is required.
 
     Clients that support `url` will use the Client-Server API to (indirectly) interact with the LiveKit authorization service. The service needs to be set up as an application service in order to support these endpoints. See https://github.com/element-hq/lk-jwt-service for further details.
 
-  * `livekit_service_url` (string): Deprecated. The HTTP URL of the LiveKit authorization service. If type is "livekit", either this or `url` is required.
+  * `livekit_service_url` (string): Deprecated. The HTTP URL of the LiveKit authorization service. If `type` is "livekit", either this or `url` is required.
 
     Clients that don't support `url` will use `livekit_service_url` to directly interact with the LiveKit authorization service. This mode of operation is deprecated and should only be used for backwards compatibility.
+
+* `advertise_msc4195_stable` (boolean): Whether to advertise the `org.matrix.msc4195.stable` feature flag from [MSC4195](https://github.com/matrix-org/matrix-spec-proposals/pull/4195), which indicates to clients that Synapse serves the stable endpoints for interacting with LiveKit SFUs, when an application service proxies these endpoints.
+
+  By default, Synapse serves the stable endpoints itself and always advertises the feature flag, regardless of this option, as it doesn't include an SFU of its own. This only lets users obtain tokens for the SFUs of _other_ homeservers over federation.
+
+  When an SFU is configured and https://github.com/element-hq/lk-jwt-service is set up as an application service, it proxies all [MSC4195](https://github.com/matrix-org/matrix-spec-proposals/pull/4195) endpoints instead and skips Synapse's default implementation. In this case, the feature flag is only advertised if this option is set to `true`, which should be done if at least version 0.10.0 of lk-jwt-service is used. Earlier versions don't include the stable endpoints.
+
+  Defaults to `false`.
 
 Example configuration:
 ```yaml
 matrix_rtc:
   transports:
+  - type: m.livekit
+    url: wss://livekit.example.com
   - type: livekit
     url: wss://livekit.example.com
     livekit_service_url: https://matrix-rtc.example.com/livekit/jwt
+  advertise_msc4195_stable: true
 ```
 ---
 ## Registration

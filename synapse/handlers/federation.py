@@ -64,7 +64,6 @@ from synapse.api.errors import (
     PartialStateConflictError,
     RequestSendFailed,
     SynapseError,
-    UnsupportedRoomVersionError,
 )
 from synapse.api.room_versions import KNOWN_ROOM_VERSIONS, RoomVersion
 from synapse.crypto.event_signing import compute_event_signature
@@ -255,6 +254,10 @@ class FederationHandler:
         Returns:
             True if we actually tried to backfill something, otherwise False.
         """
+        if (await self.store.get_room_version(room_id)).msc4242_state_dags:
+            # TODO: we currently don't support backfilling in MSC4242 rooms.
+            return False
+
         # Starting the processing time here so we can include the room backfill
         # linearizer lock queue in the timing
         processing_start_time = self.clock.time_msec() if record_time else 0
@@ -712,12 +715,6 @@ class FederationHandler:
                     room_id
                 )
 
-                # See related restriction in /createRoom requests in handlers/room.py
-                if room_version_obj.msc4242_state_dags:
-                    raise UnsupportedRoomVersionError(
-                        "Homeserver does not support this room version over federation"
-                    )
-
                 ret = await self.federation_client.send_join(
                     host_list,
                     event,
@@ -740,6 +737,11 @@ class FederationHandler:
                 state = ret.state
                 auth_chain = ret.auth_chain
                 auth_chain.sort(key=lambda e: e.depth)
+
+                if ret.state_dag is not None:
+                    # MSC4242 State DAG rooms have no separate state and auth chain: the
+                    # state DAG is both, and everything is derived from it.
+                    state = ret.state_dag
 
                 logger.debug("do_invite_join auth_chain: %s", auth_chain)
                 logger.debug("do_invite_join state: %s", state)
@@ -1461,6 +1463,14 @@ class FederationHandler:
         if event.state_key is None:
             raise SynapseError(400, "The invite event did not have a state key")
 
+        if room_version.msc4242_state_dags:
+            # 4xx rather than 5xx, so the caller does not back off from us
+            raise SynapseError(
+                400,
+                "/invite is not implemented for MSC4242 state DAG rooms",
+                errcode=Codes.UNRECOGNIZED,
+            )
+
         is_blocked = await self.store.is_room_blocked(event.room_id)
         if is_blocked:
             raise SynapseError(403, "This room has been blocked on this server")
@@ -1973,7 +1983,7 @@ class FederationHandler:
         limit = min(limit, StateDag.MAX_MISSING_EVENTS)
         earliest_event_set = set(earliest_events)
 
-        seed_events = await self.store.get_events(latest_events)
+        seed_events = await self.store.get_events(latest_events, check_room_id=room_id)
 
         seed_event_ids: list[str] = []
         first_hop_event_ids: set[str] = set()
@@ -1997,7 +2007,8 @@ class FederationHandler:
         first_hop_events: list[EventBase] = []
         if first_hop_event_ids:
             first_hop_events = await self.store.get_events_as_list(
-                sorted(first_hop_event_ids)
+                sorted(first_hop_event_ids),
+                check_room_id=room_id,
             )
             # the sort exists to make [:limit] truncation deterministic
             first_hop_events.sort(key=lambda ev: ev.event_id)
