@@ -119,6 +119,39 @@ class WorkerType(StrEnum):
     THREAD_SUBSCRIPTIONS = "thread_subscriptions"
 
 
+class StreamName(StrEnum):
+    """The name of a replication stream that workers can write to (the keys of the
+    `stream_writers` config)."""
+
+    EVENTS = "events"
+    ACCOUNT_DATA = "account_data"
+    DEVICE_LISTS = "device_lists"
+    PRESENCE = "presence"
+    RECEIPTS = "receipts"
+    TO_DEVICE = "to_device"
+    TYPING = "typing"
+    PUSH_RULES = "push_rules"
+    THREAD_SUBSCRIPTIONS = "thread_subscriptions"
+    QUARANTINED_MEDIA_CHANGES = "quarantined_media_changes"
+
+
+WORKER_TYPE_TO_STREAM_WRITERS: dict[WorkerType, StreamName] = {
+    WorkerType.EVENT_PERSISTER: StreamName.EVENTS,
+    WorkerType.ACCOUNT_DATA: StreamName.ACCOUNT_DATA,
+    WorkerType.DEVICE_LISTS: StreamName.DEVICE_LISTS,
+    WorkerType.PRESENCE: StreamName.PRESENCE,
+    WorkerType.RECEIPTS: StreamName.RECEIPTS,
+    WorkerType.TO_DEVICE: StreamName.TO_DEVICE,
+    WorkerType.TYPING: StreamName.TYPING,
+    WorkerType.PUSH_RULES: StreamName.PUSH_RULES,
+    WorkerType.THREAD_SUBSCRIPTIONS: StreamName.THREAD_SUBSCRIPTIONS,
+    # FIXME: `media_repository` -> `quarantined_media_changes`
+}
+"""
+Map from worker type to the stream it writes to.
+"""
+
+
 # Workers with exposed endpoints needs either "client", "federation", or "media" listener_resources
 # Watching /_matrix/client needs a "client" listener
 # Watching /_matrix/federation needs a "federation" listener
@@ -539,20 +572,6 @@ def add_worker_roles_to_shared_config(
     # streams
     instance_map = shared_config.setdefault("instance_map", {})
 
-    # Map from worker type to the name of the stream it writes to.
-    stream_writers: dict[WorkerType, str] = {
-        WorkerType.ACCOUNT_DATA: "account_data",
-        WorkerType.EVENT_PERSISTER: "events",
-        WorkerType.DEVICE_LISTS: "device_lists",
-        WorkerType.PRESENCE: "presence",
-        WorkerType.RECEIPTS: "receipts",
-        WorkerType.TO_DEVICE: "to_device",
-        WorkerType.TYPING: "typing",
-        WorkerType.PUSH_RULES: "push_rules",
-        WorkerType.THREAD_SUBSCRIPTIONS: "thread_subscriptions",
-        # FIXME: `media_repository` -> `quarantined_media_changes`
-    }
-
     # Worker-type specific sharding config. Now a single worker can fulfill multiple
     # roles, check each.
     if WorkerType.PUSHER in worker_types_set:
@@ -565,16 +584,16 @@ def add_worker_roles_to_shared_config(
         # Handle media_repository being the writer for quarantined_media_changes
         # as a special-case
         shared_config.setdefault("stream_writers", {}).setdefault(
-            "quarantined_media_changes", []
+            StreamName.QUARANTINED_MEDIA_CHANGES.value, []
         ).append(worker_name)
 
     # Update the list of stream writers. Iterate over the whole list in case there is
     # more than one.
     for worker_type in worker_types_set:
-        stream_name = stream_writers.get(worker_type)
+        stream_name = WORKER_TYPE_TO_STREAM_WRITERS.get(worker_type)
         if stream_name is not None:
             shared_config.setdefault("stream_writers", {}).setdefault(
-                stream_name, []
+                stream_name.value, []
             ).append(worker_name)
 
             # Map of stream writer instance names to host/ports combos
