@@ -26,10 +26,10 @@
 # The environment variables it reads are:
 #   * SYNAPSE_SERVER_NAME: The desired server_name of the homeserver.
 #   * SYNAPSE_REPORT_STATS: Whether to report stats.
-#   * SYNAPSE_WORKER_TYPES: A comma separated list of worker names as specified in WORKERS_CONFIG
-#         below. Leave empty for no workers. Add a ':' and a number at the end to
-#         multiply that worker. Append multiple worker types with '+' to merge the
-#         worker types into a single worker. Add a name and a '=' to the front of a
+#   * SYNAPSE_WORKER_TYPES: A comma separated list of worker names as specified by
+#         `WorkerType` below. Leave empty for no workers. Add a ':' and a number at the
+#         end to multiply that worker. Append multiple worker types with '+' to merge
+#         the worker types into a single worker. Add a name and a '=' to the front of a
 #         worker type to give this instance a name in logs and nginx.
 #         Examples:
 #         SYNAPSE_WORKER_TYPES='event_persister, federation_sender, client_reader'
