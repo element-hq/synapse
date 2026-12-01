@@ -3,7 +3,7 @@
 ## Features
 
 - Include sticky event senders in lazy-loaded members for sliding sync, and apply the `limit` of the sticky events extension per room. ([\#20376](https://github.com/element-hq/synapse/issues/20376))
-- Serve the LiveKit endpoints from [MSC4195](https://github.com/matrix-org/matrix-spec-proposals/pull/4195) by default when no application service proxies them and add the `matrix_rtc.advertise_msc4195_stable` config option for advertising `org.matrix.msc4195.stable`. ([\#20569](https://github.com/element-hq/synapse/issues/20569))
+- Serve the LiveKit endpoints from [MSC4195](https://github.com/matrix-org/matrix-spec-proposals/pull/4195) by default when no application service proxies them and add the `matrix_rtc.advertise_msc4195_stable` (defaults to `false`) config option for advertising `org.matrix.msc4195.stable`. ([\#20569](https://github.com/element-hq/synapse/issues/20569))
 
 ## Bugfixes
 
