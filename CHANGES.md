@@ -13,7 +13,7 @@
 - Fix 500s for a room the server is not in, after the user rejected its invite or rescinded their knock: `GET /_matrix/client/v3/rooms/{roomId}/state`, `/state/{eventType}/{stateKey}`, `/members` and `/rooms/{roomId}/initialSync` now return a 403, and `/rooms/{roomId}/context/{eventId}` on the user's own membership event a 404. ([\#20500](https://github.com/element-hq/synapse/issues/20500))
 - Fix a long-standing bug where a user could forget a room they still had a pending invite to or knock on, if the server was not in the room. ([\#20501](https://github.com/element-hq/synapse/issues/20501))
 - Expose the `Retry-After` header to cross-origin browser clients on rate-limited responses. ([\#20548](https://github.com/element-hq/synapse/issues/20548))
-- Refuse outbound federation requests to a destination whose port is not 1-5 ASCII digits up to 65535, as the spec requires. ([\#20560](https://github.com/element-hq/synapse/issues/20560))
+- Refuse outbound federation requests to a destination whose port is not 1-5 ASCII digits up to 65535. ([\#20560](https://github.com/element-hq/synapse/issues/20560))
 - Fix OpenID Connect Back-Channel Logout answering with a 500 instead of a 400 for a logout token signed with a `kid` that is not in the provider's JWKS. ([\#20581](https://github.com/element-hq/synapse/issues/20581))
 
 ## Updates to the Docker image
