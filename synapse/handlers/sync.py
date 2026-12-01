@@ -24,11 +24,13 @@ import json
 import logging
 import os
 from collections import OrderedDict
+from contextlib import contextmanager
 from typing import (
     TYPE_CHECKING,
     AbstractSet,
     Any,
     Collection,
+    Iterator,
     Mapping,
     Sequence,
 )
@@ -39,6 +41,7 @@ from prometheus_client import Counter
 from synapse.api.constants import (
     AccountDataTypes,
     Direction,
+    EduTypes,
     EventContentFields,
     EventTypes,
     Membership,
@@ -61,7 +64,9 @@ from synapse.logging.opentracing import (
     trace,
 )
 from synapse.metrics import SERVER_NAME_LABEL
+from synapse.server_notices.server_notices_manager import SERVER_NOTICE_ROOM_TAG
 from synapse.storage.databases.main.event_push_actions import RoomNotifCounts
+from synapse.storage.databases.main.receipts import ReceiptInRoom
 from synapse.storage.databases.main.roommember import extract_heroes_from_room_summary
 from synapse.storage.databases.main.stream import PaginateFunction
 from synapse.storage.invite_rule import InviteRule
@@ -81,6 +86,7 @@ from synapse.types import (
     StreamKeyType,
     StreamToken,
     UserID,
+    is_compliant_user_id,
 )
 from synapse.types.state import StateFilter
 from synapse.util.async_helpers import concurrently_execute
@@ -108,8 +114,8 @@ non_empty_sync_counter = Counter(
     labelnames=["type", "lazy_loaded", SERVER_NAME_LABEL],
 )
 
-# Store the cache that tracks which lazy-loaded members have been sent to a given
-# client for no more than 30 minutes.
+# Drop the cache that tracks which lazy-loaded members have been sent to a given
+# client once it has gone unused for 30 minutes.
 LAZY_LOADED_MEMBERS_CACHE_MAX_AGE = 30 * 60 * 1000
 
 # Store the cache that tracks which lazy-loaded profile fields have been sent to a given
@@ -137,55 +143,158 @@ class LazyLoadedMembersCache:
     """The membership events a lazy-loading client has been sent, so that later
     syncs can leave them out. One per (user, device).
 
-    A member may only be left out if the client processed the response that
-    carried it. Each entry therefore records the `next_batch` position of the
-    response that carried it. A client that has processed a response syncs
-    from its `next_batch` next, so a request from `since` means the client
-    processed every response up to `since` and none after it. `start_request`
-    forgets the entries recorded after `since`. They were in responses the
-    client lost, by timing out a slow request and retrying it (#19978) or by
-    reloading from an older persisted token (#20278). Entries recorded at or
-    before `since` stay, so a client resuming from a token a few minutes old is
-    only sent again what it lost in those minutes. An initial sync forgets
-    everything.
+    The cache needs to handle concurrent requests, retries, and reusing old
+    tokens.
+
+    We can model a client's sync requests as a tree. Each sync request points to
+    exactly one parent request via its `since` token. There may be multiple
+    child requests that use its `next_batch` token as their `since` token.
+
+    For example:
+
+        •◄─•◄─•◄─•
+           └──•◄─•◄─•
+
+    In this diagram, each dot represents a sync request, and the arrows indicate
+    the `next_batch` token linking one request to the next. The branch shows
+    concurrent requests that diverge from the same parent request.
+
+    We call two requests concurrent if neither is an ancestor of the other. We
+    say there are concurrent requests if there exists another request that is
+    not an ancestor of it *and* has a position greater than or equal to its own.
+    Once one branch has advanced beyond the position of another concurrent
+    branch, we stop considering it concurrent.
+
+    Ideally, the sync token would include a field that can be used to track
+    these sync branches, similarly to sliding sync, and therefore be able to
+    differentiate branches. However, we do not do that and so we cannot directly
+    tell from a given sync request which responses the client has processed.
+
+    A member may only be left out if an ancestor sync request carried that
+    member event. When there are concurrent requests we cannot tell which of the
+    concurrent responses were processed by the client, and therefore which of
+    the member events in those responses can be safely left out. However, if
+    there are no concurrent sync requests then the cache can safely assume the
+    member was processed once it sees the client use the `next_batch` token from
+    that response.
+
+    Thus the cache needs to ensure that any cached member events only survive
+    when there are no concurrent sync requests that have reached the position of
+    the member. To allow this, each entry records the `next_batch` position of
+    the response that carried it.
+
+    We use three rules to handle concurrent requests:
+      1. A response only uses cached members recorded at or before the request's
+         `since`. Members recorded after it cannot be from an ancestor.
+      2. Once a response has been built, we forget all cached members recorded
+         after its `since`. This handles the client reusing an older `since`
+         token. Doing it at the end of the build rather than the start also
+         forgets members recorded by responses built at the same time.
+      3. We track the highest position seen for the device (`_newest`), from the
+         `since` of each request and the `next_batch` of each built response. A
+         response only records its members if its `next_batch` is after that
+         position. This handles responses that end at the same position, or that
+         finish out of order.
 
     Forgetting everything whenever `since` is before the newest entry would be
     simpler, and `_newest` alone would suffice. But Element Web only persists
     its sync token every few minutes and resumes from it on every reload, so
     that would re-send every cached member on each reload.
 
-    The notifier may build several results for one long-poll and returns only
-    the first non-empty one. An empty result carries no members, so it records
-    nothing.
+    Note that we evict the full cache here for syncs that have been idle for
+    more than 30 minutes.
 
-    Leaving out a member the client never received loses it for good. A
-    `state_after` client does not apply state from the timeline, and a `state`
-    client only sees the membership changes that fall inside the timeline.
+    Note that this assumes all syncs for a given device go to the same worker,
+    rather than be split between multiple workers.
+
+    Note that two clients sharing a device can still trust each other's
+    entries. Say client Y reached position `p` before this cache was created,
+    after a restart or once the cache was evicted. If client X's response then
+    ends at `p` before Y's next request has arrived, X records its members at
+    `p` and Y trusts them. The cache has not seen Y yet, so it cannot tell.
+    Closing this would need a per-client field in the sync token.
     """
 
     # user_id -> (event_id of the membership we last sent, room position of the
     # `next_batch` of the response that carried it). Least recently used first.
     #
-    # Not an `LruCache`, as that cannot be iterated over and `start_request`
+    # Not an `LruCache`, as that cannot be iterated over and `_forget_after`
     # needs to check every entry's position against `since`.
     _sent: OrderedDict[str, tuple[str, RoomStreamToken]] = attr.Factory(OrderedDict)
 
-    # An upper bound on the positions of the entries, so that `start_request`
-    # need not look at them when nothing was recorded after `since`. That is the
-    # steady state, where `since` is the `next_batch` of the last response.
+    # The latest position any request or response for this device has reached.
+    # This includes both the `since` token of any request and the `next_batch`
+    # token of any response built here.
+    #
+    # A response records what it sent only if its `next_batch` is strictly after
+    # `_newest`.
+    #
+    # Every entry in `_sent` is at or before `_newest`, which lets
+    # `_forget_after` skip the scan when nothing was recorded after `since`, the
+    # steady state.
+    #
+    # Only ever raised. Discarding the entries after a `since` does not change
+    # what has been reached.
     _newest: RoomStreamToken | None = None
 
-    def start_request(self, since_token: StreamToken | None) -> None:
-        """Forget the members the client did not receive. Called at the start of
-        each sync request for this device."""
-        if since_token is None:
+    @contextmanager
+    def building_response(
+        self, since_token: StreamToken | None
+    ) -> Iterator["LazyLoadedMembersHandle"]:
+        """Wraps building one response for this device, syncing from
+        `since_token`.
+
+        Yields the cache handle the response reads and stages through.
+
+        Once the response has been built:
+          1. discards the entries after `since` token; and
+          2. records what the response sent if its `next_batch` is after
+             `_newest`.
+
+        These are rules 2 and 3 of the class docstring.
+        """
+
+        since = since_token.room_key if since_token is not None else None
+        if since is not None:
+            # A request has reached `since`, whether or not a response built
+            # here ended there.
+            self._raise_newest(since)
+        handle = LazyLoadedMembersHandle(cache=self, since=since)
+
+        yield handle
+
+        # Not reached if building the response failed, which includes the
+        # request being cancelled. The client then syncs from `since` again.
+        assert handle.next_batch is not None
+
+        # Evict any cached members recorded after `since`.
+        self._forget_after(since)
+
+        # Only update the cache if the response's end is strictly after the
+        # current `_newest`.
+        if self._newest is not None and handle.next_batch.is_before_or_eq(self._newest):
+            # Another request or response already reached this position
+            # without having seen this response.
+            return
+
+        self._newest = handle.next_batch
+        for user_id, event_id in handle.staged.items():
+            self.record(user_id, event_id, handle.next_batch)
+
+    def _raise_newest(self, position: RoomStreamToken) -> None:
+        """Note that a request or response has reached `position`."""
+        if self._newest is None or self._newest.is_before_or_eq(position):
+            self._newest = position
+
+    def _forget_after(self, since: RoomStreamToken | None) -> None:
+        """Discard the entries recorded after `since`, the members a client
+        syncing from `since` did not receive. Leaves `_newest` alone."""
+        if since is None:
             self._sent.clear()
-            self._newest = None
             return
 
         # Check for the common case where nothing has been recorded after
         # `since`.
-        since = since_token.room_key
         if self._newest is None or self._newest.is_before_or_eq(since):
             return
 
@@ -195,31 +304,57 @@ class LazyLoadedMembersCache:
             if not sent_at.is_before_or_eq(since):
                 del self._sent[user_id]
 
-        # Everything left is at or before `since`.
-        self._newest = since
-
-    def was_sent(self, user_id: str, event_id: str) -> bool:
-        """Whether `event_id` is the membership of `user_id` we last sent."""
+    def was_sent(self, user_id: str, event_id: str, since: RoomStreamToken) -> bool:
+        """Whether `event_id` is the membership of `user_id` we last sent, in a
+        response that ended at or before `since`."""
         entry = self._sent.get(user_id)
         if entry is None or entry[0] != event_id:
+            return False
+        if not entry[1].is_before_or_eq(since):
             return False
         self._sent.move_to_end(user_id)
         return True
 
-    def mark_sent(self, user_id: str, event_id: str, next_batch: StreamToken) -> None:
-        """Record that `event_id` is being sent in the response ending at
-        `next_batch`."""
-        sent_at = next_batch.room_key
+    def record(self, user_id: str, event_id: str, sent_at: RoomStreamToken) -> None:
+        """Record that `event_id` is the membership of `user_id` the client
+        received, in the response ending at room position `sent_at`. Responses
+        record through `building_response`, which checks rule 3 first."""
         self._sent[user_id] = (event_id, sent_at)
         self._sent.move_to_end(user_id)
         while len(self._sent) > LAZY_LOADED_MEMBERS_CACHE_MAX_SIZE:
             self._sent.popitem(last=False)
+        self._raise_newest(sent_at)
 
-        # Only move the bound forwards. Positions taken by this process only
-        # ever advance, but a response that started earlier may record its
-        # entries after a later one has.
-        if self._newest is None or self._newest.is_before_or_eq(sent_at):
-            self._newest = sent_at
+
+@attr.s(slots=True, auto_attribs=True)
+class LazyLoadedMembersHandle:
+    """One response's view of its device's `LazyLoadedMembersCache`. Reads go
+    to the cache and trust only the entries at or before the response's
+    `since` (rule 1). What the response sends is staged here, and the cache
+    records it once the response has been built. See `building_response`."""
+
+    _cache: LazyLoadedMembersCache
+
+    # The room position of the request's `since`, or None for an initial sync.
+    since: RoomStreamToken | None
+
+    # user_id -> event_id of the membership this response sends.
+    staged: dict[str, str] = attr.Factory(dict)
+
+    # The room position of the response's `next_batch`. The handler sets it
+    # once the response's `now_token` is known, before anything is staged.
+    next_batch: RoomStreamToken | None = None
+
+    def was_sent(self, user_id: str, event_id: str) -> bool:
+        """Whether the client has received `event_id` as the membership of
+        `user_id`, as far as the cache knows."""
+        if self.since is None:
+            return False
+        return self._cache.was_sent(user_id, event_id, self.since)
+
+    def mark_sent(self, user_id: str, event_id: str) -> None:
+        """Stage that `event_id` is being sent in this response."""
+        self.staged[user_id] = event_id
 
 
 SyncRequestKey = tuple[Any, ...]
@@ -232,6 +367,14 @@ class SyncConfig:
     is_guest: bool
     device_id: str | None
     use_state_after: bool
+    # Whether the client opted in to `state_after` via the unstable
+    # `org.matrix.msc4222.use_state_after` query parameter rather than the
+    # stable one, in which case the unstable response field name is used too.
+    # Only relevant when `use_state_after` is True.
+    #
+    # FIXME(unstable_state_after): Remove support for the unstable identifiers after 2027-09-01
+    # (to allow some time for the ecosystem to adapt to the stable identifiers)
+    use_unstable_state_after_name: bool = False
 
 
 @attr.s(slots=True, frozen=True, auto_attribs=True)
@@ -267,6 +410,7 @@ class JoinedSyncResult:
     unread_thread_notifications: JsonDict
     summary: JsonDict | None
     unread_count: int
+    is_announcement: bool = False
 
     def __bool__(self) -> bool:
         """Make the result appear empty if there are no updates. This is used
@@ -281,6 +425,17 @@ class JoinedSyncResult:
             # nb the notification count does not, er, count: if there's nothing
             # else in the result, we don't need to send it.
         )
+
+    def lazy_loading_members_user_ids(self) -> set[str]:
+        """
+        Return the set of User IDs that are in-scope for lazy-loading in this
+        joined room sync result.
+
+        This is the set of all the senders of timeline events and MSC4354 sticky events.
+        """
+        return {e.event.sender for e in self.timeline.events} | {
+            e.event.sender for e in self.sticky
+        }
 
 
 @attr.s(slots=True, frozen=True, auto_attribs=True)
@@ -447,6 +602,7 @@ class SyncHandler:
             clock=self.clock,
             max_len=0,
             expiry_ms=LAZY_LOADED_MEMBERS_CACHE_MAX_AGE,
+            reset_expiry_on_get=True,
         )
         # ExpiringCache((User, Device))
         #   -> LruCache(
@@ -757,6 +913,23 @@ class SyncHandler:
                 room_id = event["room_id"]
                 ephemeral_by_room.setdefault(room_id, []).append(event)
 
+            announcement_receipts = (
+                await self.store.get_linearized_receipts_for_user_in_rooms(
+                    user_id=sync_config.user.to_string(),
+                    room_ids=sync_result_builder.synthetic_join_announcement_room_ids,
+                    to_key=receipt_key,
+                    from_key=since_token.receipt_key if since_token else None,
+                )
+            )
+            for room_id, room_receipts in announcement_receipts.items():
+                ephemeral_by_room.setdefault(room_id, []).append(
+                    {
+                        "room_id": room_id,
+                        "type": EduTypes.RECEIPT,
+                        "content": ReceiptInRoom.merge_to_content(room_receipts),
+                    }
+                )
+
         return now_token, ephemeral_by_room
 
     async def sticky_events_by_room(
@@ -792,7 +965,7 @@ class SyncHandler:
                 from_token=from_token,
                 to_token=now_token.sticky_events_key,
                 now=now,
-                limit=StickyEvent.MAX_EVENTS_IN_SYNC,
+                limit=StickyEvent.MAX_STICKY_EVENTS_IN_SYNC,
             )
             now_token = now_token.copy_and_replace(
                 StreamKeyType.STICKY_EVENTS, to_token
@@ -852,7 +1025,10 @@ class SyncHandler:
                 the the list.
             since_token
             potential_recents: If non-empty, the events between the since token
-                and current token to send down to clients.
+                and current token to send down to clients. On an initial sync, it
+                is only ever an out of band membership, which goes after the room's
+                history. `test_initial_sync_only_passes_out_of_band_leaves`
+                enforces this.
             newly_joined_room
         """
         with Measure(
@@ -866,6 +1042,9 @@ class SyncHandler:
             if (
                 potential_recents is None
                 or newly_joined_room
+                # An initial sync starts the client from nothing, so it also needs
+                # the room's history before `potential_recents`.
+                or since_token is None
                 or timeline_limit < len(potential_recents)
             ):
                 limited = True
@@ -881,9 +1060,12 @@ class SyncHandler:
             )
             if gap_token:
                 # There's a gap, so we need to ignore the passed in
-                # `potential_recents`, and reset `upto_token` to match.
-                potential_recents = None
-                upto_token = sync_result_builder.now_token
+                # `potential_recents`, and reset `upto_token` to match. On an initial
+                # sync, `potential_recents` is an out of band leave, which pagination
+                # can't find, so we keep it and paginate back from it.
+                if since_token is not None or potential_recents is None:
+                    potential_recents = None
+                    upto_token = sync_result_builder.now_token
                 limited = True
 
             log_kv({"limited": limited})
@@ -1087,11 +1269,15 @@ class SyncHandler:
         batch: TimelineBatch,
         state: MutableStateMap[EventBase],
         now_token: StreamToken,
+        lazy_loaded_members: LazyLoadedMembersHandle | None,
     ) -> JsonDict | None:
         """Works out a room summary block for this room, summarising the number
         of joined members in the room, and providing the 'hero' members if the
         room has no name so clients can consistently name rooms.  Also adds
         state events to 'state' if needed to describe the heroes.
+
+        `lazy_loaded_members` is the response's `LazyLoadedMembersHandle`, or
+        None if the request does not lazy-load members.
 
         Args
             room_id
@@ -1167,8 +1353,8 @@ class SyncHandler:
             return summary
 
         # ensure we send membership events for heroes if needed
-        cache_key = (sync_config.user.to_string(), sync_config.device_id)
-        cache = self.get_lazy_loaded_members_cache(cache_key)
+        assert lazy_loaded_members is not None
+        cache = lazy_loaded_members
 
         # track which members the client should already know about via LL:
         # Ones which are already in state...
@@ -1194,7 +1380,7 @@ class SyncHandler:
         missing_hero_state = await self.store.get_events(missing_hero_event_ids)
 
         for s in missing_hero_state.values():
-            cache.mark_sent(s.state_key, s.event_id, now_token)
+            cache.mark_sent(s.state_key, s.event_id)
             state[(EventTypes.Member, s.state_key)] = s
 
         return summary
@@ -1244,12 +1430,13 @@ class SyncHandler:
         self,
         room_id: str,
         batch: TimelineBatch,
+        sticky_events: Sequence[FilteredEvent],
         sync_config: SyncConfig,
         since_token: StreamToken | None,
         end_token: StreamToken,
-        now_token: StreamToken,
         full_state: bool,
         joined: bool,
+        lazy_loaded_members: LazyLoadedMembersHandle | None,
     ) -> MutableStateMap[EventBase]:
         """Works out the difference in state between the end of the previous sync and
         the start of the timeline.
@@ -1262,10 +1449,11 @@ class SyncHandler:
             end_token: Token of the end of the current batch. Normally this will be
                 the same as the global "now_token", but if the user has left the room,
                 the point just after their leave event.
-            now_token: The `next_batch` token of the response being built.
             full_state: Whether to force returning the full state.
                 `lazy_load_members` still applies when `full_state` is `True`.
             joined: whether the user is currently joined to the room
+            lazy_loaded_members: The response's `LazyLoadedMembersHandle`, or
+                None if the request does not lazy-load members.
 
         Returns:
             The state to return in the sync response for the room.
@@ -1309,8 +1497,11 @@ class SyncHandler:
 
                 # Membership events to fetch that can be found in the room state, or in
                 # the case of partial state rooms, the auth events of timeline events.
-                members_to_fetch = set()
+                #
+                # Fetch the members of MSC4354 sticky events
+                members_to_fetch = {event.event.sender for event in sticky_events}
                 first_event_by_sender_map = {}
+
                 for event in batch.events:
                     # Build the map from user IDs to the first timeline event they sent.
                     if event.event.sender not in first_event_by_sender_map:
@@ -1408,31 +1599,35 @@ class SyncHandler:
             # memberships of event senders. Otherwise we make an effort to limit the set
             # of memberships we send to those that we have not already sent to this client.
             if lazy_load_members and not include_redundant_members:
-                cache_key = (sync_config.user.to_string(), sync_config.device_id)
-                cache = self.get_lazy_loaded_members_cache(cache_key)
+                assert lazy_loaded_members is not None
+                cache = lazy_loaded_members
 
                 # Only send members which aren't in our cache (either because
                 # they're new to this client or have been pushed out of the
-                # cache). For an initial sync the cache has already been
-                # cleared.
+                # cache).
                 #
                 # A state change since `since_token` is always sent, regardless
                 # of whether it was previously sent to the client (e.g due to a
                 # client retrying the request).
-                logger.debug("filtering state from %r...", state_ids)
-                state_ids = {
-                    t: event_id
-                    for t, event_id in state_ids.items()
-                    if t in changed_keys or not cache.was_sent(t[1], event_id)
-                }
-                logger.debug("...to %r", state_ids)
+                #
+                # We don't filter the full state as we know this is the first
+                # time the client will see the memberships. For full state the
+                # cache *should* already be cleared by this point.
+                if not full_state:
+                    logger.debug("filtering state from %r...", state_ids)
+                    state_ids = {
+                        t: event_id
+                        for t, event_id in state_ids.items()
+                        if t in changed_keys or not cache.was_sent(t[1], event_id)
+                    }
+                    logger.debug("...to %r", state_ids)
 
                 # add any member IDs we are about to send into our cache
                 for t, event_id in itertools.chain(
                     state_ids.items(), timeline_state.items()
                 ):
                     if t[0] == EventTypes.Member:
-                        cache.mark_sent(t[1], event_id, now_token)
+                        cache.mark_sent(t[1], event_id)
 
         state: dict[str, EventBase] = {}
         if state_ids:
@@ -1573,12 +1768,18 @@ class SyncHandler:
             await_full_state=await_full_state,
         )
 
-        if batch:
+        # A timeline that starts with an outlier is just an out of band membership,
+        # which has no state to look up. The state before it is `state_at_timeline_end`.
+        first_event = next(iter(batch.events), None)
+        if (
+            first_event is not None
+            and not first_event.event.internal_metadata.is_outlier()
+        ):
             # Strictly speaking, this returns the state *after* the first event in the
             # timeline, but that is good enough here.
             state_at_timeline_start = (
                 await self._state_storage_controller.get_state_ids_for_event(
-                    batch.events[0].event.event_id,
+                    first_event.event.event_id,
                     state_filter=state_filter,
                     await_full_state=await_full_state,
                 )
@@ -1699,19 +1900,69 @@ class SyncHandler:
                     to_token=end_token.room_key,
                 )
             )
+            # A delta with `event_id=None` means the key was removed from the
+            # current state. Two things cause this:
+            #  - A state reset removed the key. With `/sync`, there is no way to tell the client a
+            #    key was removed, so there is nothing to send for it.
+            #  - The server left the room (its last local user left). It then
+            #    copies the room state from **before the batch** that contains the
+            #    leave into `current_state_delta_stream`, as deltas with
+            #    `event_id=None`. No delta refers to the events in that batch: the
+            #    leaving user's membership only gets an `event_id=None` delta, with
+            #    their membership before the leave as `prev_event_id`. So a key
+            #    that batch changed:
+            #     - only has the `event_id=None` delta if it already existed, and
+            #       any earlier delta for it is stale. That batch ends the
+            #       timeline, so we look up the keys in the timeline in state
+            #       groups, which still have the state at `end_token`.
+            #     - has no delta at all if it is new, so we also look up all the
+            #       keys in the timeline (see below).
+            #    Keys that only changed earlier keep their earlier delta, and
+            #    other keys need no update.
+            own_membership_key = (EventTypes.Member, sync_config.user.to_string())
+            state_keys_to_look_up: set[tuple[str, str]] = set()
             for delta in deltas:
+                key = (delta.event_type, delta.state_key)
                 if delta.event_id is None:
-                    # There was a state reset and this state entry is no longer
-                    # present, but we have no way of informing the client about
-                    # this, so we just skip it for now.
+                    # Look up the key if:
+                    #  - it is in the timeline (see above).
+                    #  - OR it is the user's own membership, in case a filter
+                    #    removed their leave from the timeline.
+                    if key in timeline_state or key == own_membership_key:
+                        state_keys_to_look_up.add(key)
                     continue
 
                 # Note that deltas are in stream ordering, so if there are
                 # multiple deltas for a given type/state_key we'll always pick
                 # the latest one.
-                key = (delta.event_type, delta.state_key)
                 delta_state_ids[key] = delta.event_id
                 changed_keys.add(key)
+                state_keys_to_look_up.discard(key)
+
+            if own_membership_key in state_keys_to_look_up:
+                # The server left the room in this window. It only wrote deltas
+                # for the keys that were in the room state before the batch that
+                # made it leave, so the keys that batch added have no delta at
+                # all. Look up all the keys in the timeline: the ones with a delta
+                # are already in the set.
+                state_keys_to_look_up.update(timeline_state)
+
+            if state_keys_to_look_up:
+                state_at_end = await self._state_storage_controller.get_state_ids_at(
+                    room_id,
+                    stream_position=end_token,
+                    state_filter=StateFilter.from_types(state_keys_to_look_up),
+                    # Don't wait for the full state. Partial state has every state
+                    # event except remote memberships, and any remote membership
+                    # we look up here is from an event in the timeline, which we
+                    # have. Waiting could also block the whole sync on a known
+                    # issue where the resync never finishes.
+                    await_full_state=False,
+                )
+                # This replaces any earlier delta for the same key, e.g. a
+                # display name change before the leave.
+                delta_state_ids.update(state_at_end)
+                changed_keys.update(state_at_end)
 
             return delta_state_ids, changed_keys
 
@@ -1743,15 +1994,15 @@ class SyncHandler:
         if is_linear_timeline and not batch.limited:
             state_ids: StateMap[str] = {}
             if lazy_load_members:
-                if members_to_fetch and batch.events:
+                if members_to_fetch:
                     # We're lazy-loading, so the client might need some more
-                    # member events to understand the events in this timeline.
+                    # member events to understand the events in this timeline and/or sticky section.
                     # So we fish out all the member events corresponding to the
-                    # timeline here. The caller will then dedupe any redundant
+                    # timeline and/or sticky section here. The caller will then dedupe any redundant
                     # ones.
 
-                    state_ids = (
-                        await self._state_storage_controller.get_state_ids_for_event(
+                    if batch.events:
+                        state_ids = await self._state_storage_controller.get_state_ids_for_event(
                             batch.events[0].event.event_id,
                             # we only want members!
                             state_filter=StateFilter.from_types(
@@ -1760,7 +2011,23 @@ class SyncHandler:
                             ),
                             await_full_state=False,
                         )
-                    )
+                    else:
+                        # If we don't have any events in the timeline then this means we have members
+                        # to fetch for the sake of sticky events.
+                        # It's still the case that we should return the state at the 'start' of the timeline,
+                        # which in this case is the same as the end, so use the `end_token` to get state.
+                        state_ids = (
+                            await self._state_storage_controller.get_state_ids_at(
+                                room_id,
+                                end_token,
+                                # we only want members!
+                                state_filter=StateFilter.from_types(
+                                    (EventTypes.Member, member)
+                                    for member in members_to_fetch
+                                ),
+                                await_full_state=False,
+                            )
+                        )
             # A linear, non-gappy timeline means the only changes to the `state`
             # are lazy-loaded members.
             return state_ids, set()
@@ -1970,6 +2237,33 @@ class SyncHandler:
         since_token: StreamToken | None = None,
         full_state: bool = False,
     ) -> SyncResult:
+        """Generates the response body of a sync result. See
+        `_generate_sync_result`.
+
+        A lazy-loading response is built inside the device's
+        `LazyLoadedMembersCache.building_response`, so that the cache can
+        update its entries once the response has been built.
+        """
+        if not sync_config.filter_collection.lazy_load_members():
+            return await self._generate_sync_result(
+                sync_config, since_token, full_state, lazy_loaded_members=None
+            )
+
+        cache = self.get_lazy_loaded_members_cache(
+            (sync_config.user.to_string(), sync_config.device_id)
+        )
+        with cache.building_response(since_token) as handle:
+            return await self._generate_sync_result(
+                sync_config, since_token, full_state, lazy_loaded_members=handle
+            )
+
+    async def _generate_sync_result(
+        self,
+        sync_config: SyncConfig,
+        since_token: StreamToken | None,
+        full_state: bool,
+        lazy_loaded_members: LazyLoadedMembersHandle | None,
+    ) -> SyncResult:
         """Generates the response body of a sync result.
 
         This is represented by a `SyncResult` struct, which is built from small pieces
@@ -1995,6 +2289,10 @@ class SyncHandler:
             since_token,
             full_state,
         )
+        sync_result_builder.lazy_loaded_members = lazy_loaded_members
+        if lazy_loaded_members is not None:
+            # Later steps replace other keys of `now_token`, never the room key.
+            lazy_loaded_members.next_batch = sync_result_builder.now_token.room_key
 
         logger.debug(
             "Calculating sync response for %r between %s and %s",
@@ -2270,12 +2568,27 @@ class SyncHandler:
             if room_id not in mutable_rooms_to_exclude
         )
 
+        last_membership_by_room_id = {
+            event.room_id: event.membership for event in membership_change_events
+        }
+        synthetic_join_announcement_room_ids = frozenset(
+            room_id
+            for room_id in sync_config.filter_collection.filter_rooms(
+                await self.store.get_server_announcement_room_ids_for_user(user_id)
+            )
+            if room_id not in mutable_joined_room_ids
+            and room_id not in mutable_rooms_to_exclude
+            and last_membership_by_room_id.get(room_id)
+            in (None, Membership.LEAVE, Membership.BAN)
+        )
+
         sync_result_builder = SyncResultBuilder(
             sync_config,
             full_state,
             since_token=since_token,
             now_token=now_token,
             joined_room_ids=joined_room_ids,
+            synthetic_join_announcement_room_ids=synthetic_join_announcement_room_ids,
             excluded_room_ids=frozenset(mutable_rooms_to_exclude),
             forced_newly_joined_room_ids=frozenset(forced_newly_joined_room_ids),
             membership_change_events=membership_change_events,
@@ -2423,7 +2736,10 @@ class SyncHandler:
         if not user_ids:
             return
 
-        profile_data_by_user = await self.store.get_profile_data_for_users(user_ids)
+        profile_data_by_user = await self.store.get_profile_data_for_users(
+            user_ids=user_ids,
+            field_names=profile_fields,
+        )
 
         # Serialise the profile updates into the sync response format.
         profile_updates: dict[
@@ -2436,13 +2752,7 @@ class SyncHandler:
                 # in initial sync.
                 continue
 
-            per_user_updates: dict[str, JsonValue | dict[str, JsonValue]] = {}
-            for field_name in profile_fields:
-                if field_name in profile_data.keys():
-                    per_user_updates[field_name] = profile_data[field_name]
-
-            if per_user_updates:
-                profile_updates[other_user_id] = per_user_updates
+            profile_updates[other_user_id] = profile_data
 
         if profile_updates:
             sync_result_builder.profile_updates = profile_updates
@@ -2482,9 +2792,9 @@ class SyncHandler:
                     include_users.add(invited.invite.sender)
             # joined
             for joined in sync_result_builder.joined:
-                for timeline_event in joined.timeline.events:
-                    if self._is_mine_id(timeline_event.event.sender):
-                        include_users.add(timeline_event.event.sender)
+                for sender in joined.lazy_loading_members_user_ids():
+                    if self._is_mine_id(sender):
+                        include_users.add(sender)
             # knocked
             for knocked in sync_result_builder.knocked:
                 if self._is_mine_id(knocked.knock.sender):
@@ -2572,20 +2882,17 @@ class SyncHandler:
             # profile update will come down a second time.
             #
             # Hopefully clients can just filter these out.
-            profile_data_by_user = await self.store.get_profile_data_for_users(users)
+            profile_data_by_user = await self.store.get_profile_data_for_users(
+                user_ids=users,
+                field_names=profile_fields,
+            )
 
             # Note, we've already collected field updates above via `updates`,
             # outside of events in the timeline when lazy loading. When lazy loading,
             # we're already always sending the fields that have changed, regardless
             # of the lazy loading cache.
             for other_user_id in users:
-                profile_data = profile_data_by_user.get(other_user_id)
-                if profile_data is None:
-                    # No profile data for this user, just return a blank dictionary
-                    # in incremental sync, telling the clients to remove all profile
-                    # information for this user.
-                    profile_updates[other_user_id] = None
-                    continue
+                profile_data = profile_data_by_user.get(other_user_id, {})
 
                 per_user_updates: dict[str, JsonValue | dict[str, JsonValue]] = {}
                 if include_users and other_user_id in include_users:
@@ -2735,6 +3042,11 @@ class SyncHandler:
             users = await self.store.get_users_in_room(room_id)
             extra_users_ids.update(users)
         extra_users_ids.discard(user.to_string())
+        extra_users_ids = {
+            extra_user_id
+            for extra_user_id in extra_users_ids
+            if self._is_mine_id(extra_user_id) or is_compliant_user_id(extra_user_id)
+        }
 
         if extra_users_ids:
             states = await self.presence_handler.get_states(extra_users_ids)
@@ -2771,11 +3083,6 @@ class SyncHandler:
         since_token = sync_result_builder.since_token
         sync_config = sync_result_builder.sync_config
         user_id = sync_config.user.to_string()
-
-        if sync_config.filter_collection.lazy_load_members():
-            self.get_lazy_loaded_members_cache(
-                (user_id, sync_config.device_id)
-            ).start_request(since_token)
 
         blocks_all_rooms = (
             sync_result_builder.sync_config.filter_collection.blocks_all_rooms()
@@ -2866,17 +3173,20 @@ class SyncHandler:
         # 3. Work out which rooms need reporting in the sync response.
         ignored_users = await self.store.ignored_users(user_id)
         if since_token:
-            room_changes = await self._get_room_changes_for_incremental_sync(
-                sync_result_builder, ignored_users
-            )
             tags_by_room = await self.store.get_updated_tags(
                 user_id, since_token.account_data_key
             )
+            room_changes = await self._get_room_changes_for_incremental_sync(
+                sync_result_builder,
+                ignored_users,
+                account_data_room_ids=account_data_by_room.keys() | tags_by_room.keys(),
+                ephemeral_room_ids=frozenset(ephemeral_by_room),
+            )
         else:
+            tags_by_room = await self.store.get_tags_for_user(user_id)
             room_changes = await self._get_room_changes_for_initial_sync(
                 sync_result_builder, ignored_users
             )
-            tags_by_room = await self.store.get_tags_for_user(user_id)
 
         log_kv({"rooms_changed": len(room_changes.room_entries)})
 
@@ -2935,7 +3245,10 @@ class SyncHandler:
             return True
 
         stream_id = since_token.room_key.stream
-        for room_id in sync_result_builder.joined_room_ids:
+        for room_id in (
+            sync_result_builder.joined_room_ids
+            | sync_result_builder.synthetic_join_announcement_room_ids
+        ):
             if self.store.has_room_changed_since(room_id, stream_id):
                 return True
         return False
@@ -2944,6 +3257,8 @@ class SyncHandler:
         self,
         sync_result_builder: "SyncResultBuilder",
         ignored_users: frozenset[str],
+        account_data_room_ids: AbstractSet[str],
+        ephemeral_room_ids: AbstractSet[str],
     ) -> _RoomChanges:
         """Determine the changes in rooms to report to the user.
 
@@ -2982,6 +3297,7 @@ class SyncHandler:
             sync_result_builder.forced_newly_joined_room_ids
         )
         newly_left_rooms: list[str] = []
+        left_announcement_room_ids: set[str] = set()
         room_entries: list[RoomSyncResultBuilder] = []
         invited: list[InvitedSyncResult] = []
         knocked: list[KnockedSyncResult] = []
@@ -3084,6 +3400,10 @@ class SyncHandler:
                 knock_room_sync = KnockedSyncResult(room_id, knock=last_non_join)
                 if knock_room_sync:
                     knocked.append(knock_room_sync)
+
+            if room_id in sync_result_builder.synthetic_join_announcement_room_ids:
+                left_announcement_room_ids.add(room_id)
+                continue
 
             # Always include leave/ban events. Just take the last one.
             # TODO: How do we handle ban -> leave in same batch?
@@ -3192,6 +3512,16 @@ class SyncHandler:
 
             room_entries.append(entry)
 
+        room_entries.extend(
+            await self._get_announcement_room_entries(
+                sync_result_builder,
+                sync_result_builder.synthetic_join_announcement_room_ids,
+                left_room_ids=left_announcement_room_ids,
+                account_data_room_ids=account_data_room_ids,
+                ephemeral_room_ids=ephemeral_room_ids,
+            )
+        )
+
         return _RoomChanges(
             room_entries,
             invited,
@@ -3199,6 +3529,150 @@ class SyncHandler:
             newly_joined_rooms,
             newly_left_rooms,
         )
+
+    async def _get_announcement_room_entries(
+        self,
+        sync_result_builder: "SyncResultBuilder",
+        room_ids: AbstractSet[str],
+        left_room_ids: AbstractSet[str] = frozenset(),
+        account_data_room_ids: AbstractSet[str] = frozenset(),
+        ephemeral_room_ids: AbstractSet[str] = frozenset(),
+    ) -> list["RoomSyncResultBuilder"]:
+        """Returns entries for the given announcement rooms that have something
+        to show.
+
+        A room only shows up once it has had an announcement, i.e. a non-state
+        event, so that creating the room and joining its senders does not show
+        it to every user. On an incremental sync, a room is included if it has
+        had an announcement and there is any new event in it since the
+        `since_token`, such as a sender leaving or a name change, a change
+        to the user's room account data for it, or any new ephemeral event
+        for the user, such as their own read receipt. With `full_state` set,
+        a room is also included without any new event. On an
+        initial sync, a room is included if it has ever had an announcement,
+        even when later state changes push that announcement out of the
+        timeline.
+
+        Rooms in `left_room_ids` are included even without an announcement, so
+        that the client replaces the user's real membership with the synthetic
+        join and gets the room's current state.
+
+        An entry carries the full state only if any of:
+        - there is no `since_token`
+        - the first announcement is after the `since_token`
+        - the user left or was removed from the room
+        Otherwise it carries the changes since the `since_token`, as for a
+        joined room: any sync covering a room's first announcement delivers it
+        with full state, so the client already has the room.
+
+        Sending an announcement does not wake up waiting syncs, so that an
+        announcement does not wake every user's sync at once. A waiting sync
+        picks announcements up when it next runs: at its timeout, or when
+        something else wakes it. With no other activity, an announcement is up
+        to one sync timeout late. It can be up to about two timeouts late when
+        something woke the sync without producing anything for it: the sync
+        then returns that empty result at its timeout without running again,
+        and the announcement waits for the next sync.
+
+        Args:
+            sync_result_builder
+            room_ids: The announcement rooms to consider.
+            left_room_ids: Rooms among `room_ids` that the user left or was
+                removed from since the `since_token` of `sync_result_builder`.
+            account_data_room_ids: Rooms whose room account data for the user,
+                including tags, changed since the `since_token` of
+                `sync_result_builder`. They may include rooms that are not in
+                `room_ids`.
+            ephemeral_room_ids: Rooms with new ephemeral events for the user
+                since the `since_token` of `sync_result_builder`.
+        """
+        since_token = sync_result_builder.since_token
+        now_token = sync_result_builder.now_token
+        timeline_limit = (
+            sync_result_builder.sync_config.filter_collection.timeline_limit()
+        )
+
+        room_to_events = await self.store.get_room_events_stream_for_rooms(
+            room_ids=room_ids,
+            from_key=now_token.room_key,
+            to_key=since_token.room_key if since_token else None,
+            limit=timeline_limit + 1,
+            direction=Direction.BACKWARDS,
+        )
+
+        # Rooms with an announcement since the `since_token`.
+        announced_room_ids = {
+            room_id
+            for room_id, (events, _, _) in room_to_events.items()
+            if not all(event.is_state() for event in events)
+        }
+
+        # Rooms the user left are included even without an announcement, so
+        # their real membership is replaced by the synthetic join.
+        room_ids_to_include = announced_room_ids | left_room_ids
+
+        # On an incremental sync, `room_ids_to_include` should also include
+        # rooms that have new state events but no new announcement in the
+        # window, or a room account data change, if they had an announcement
+        # before the window.
+        #
+        # On an initial or `full_state` sync, a room is included whenever it
+        # has ever had an announcement, even if it isn't among the recent
+        # events fetched above.
+        if not since_token or sync_result_builder.full_state:
+            room_ids_to_check = room_ids - room_ids_to_include
+        else:
+            room_ids_to_check = {
+                room_id
+                for room_id, (events, _, _) in room_to_events.items()
+                if events and room_id not in left_room_ids
+            }
+            # Also consider rooms whose account data has changed, or with new
+            # ephemeral events for the user.
+            room_ids_to_check |= (account_data_room_ids | ephemeral_room_ids) & (
+                room_ids - room_ids_to_include
+            )
+        first_announcement_positions = (
+            await self.store.get_first_non_state_event_positions(
+                room_ids_to_check, now_token.room_key.get_max_stream_pos()
+            )
+        )
+        room_ids_to_include.update(first_announcement_positions)
+
+        room_entries = []
+        for room_id in room_ids_to_include:
+            if room_id in room_to_events:
+                events, start_key, _ = room_to_events[room_id]
+                events.reverse()
+                upto_token = now_token.copy_and_replace(StreamKeyType.ROOM, start_key)
+            else:
+                # Without a `since_token`, `room_to_events` has an entry for every
+                # room in `room_ids`.
+                assert since_token is not None
+                events = []
+                upto_token = since_token
+
+            first_announcement_position = first_announcement_positions.get(room_id)
+            full_state = (
+                since_token is None
+                or first_announcement_position is None
+                or first_announcement_position.persisted_after(since_token.room_key)
+            )
+
+            room_entries.append(
+                RoomSyncResultBuilder(
+                    room_id=room_id,
+                    rtype="joined",
+                    events=events,
+                    newly_joined=False,
+                    full_state=full_state,
+                    since_token=since_token,
+                    upto_token=upto_token,
+                    end_token=now_token,
+                )
+            )
+
+        return room_entries
 
     async def _get_room_changes_for_initial_sync(
         self,
@@ -3232,6 +3706,7 @@ class SyncHandler:
         room_entries = []
         invited = []
         knocked = []
+        left_or_banned = []
 
         for event in room_list:
             if event.room_version_id not in KNOWN_ROOM_VERSIONS:
@@ -3261,27 +3736,67 @@ class SyncHandler:
                 knock = await self.store.get_event(event.event_id)
                 knocked.append(KnockedSyncResult(room_id=event.room_id, knock=knock))
             elif event.membership in (Membership.LEAVE, Membership.BAN):
+                # Former members of an announcement room get the synthetic join
+                # instead of this leave or ban.
+                if (
+                    event.room_id
+                    in sync_result_builder.synthetic_join_announcement_room_ids
+                ):
+                    continue
+
                 # Always send down rooms we were banned from or kicked from.
                 if not sync_config.filter_collection.include_leave:
                     if event.membership == Membership.LEAVE:
                         if user_id == event.sender:
                             continue
 
-                leave_token = now_token.copy_and_replace(
-                    StreamKeyType.ROOM, RoomStreamToken(stream=event.event_pos.stream)
+                left_or_banned.append(event)
+
+        membership_events = await self.store.get_events(
+            [event.event_id for event in left_or_banned]
+        )
+
+        for event in left_or_banned:
+            leave_token = now_token.copy_and_replace(
+                StreamKeyType.ROOM, RoomStreamToken(stream=event.event_pos.stream)
+            )
+            # An out of band leave, like a rescinded remote invite, is not in
+            # the room's timeline, so we send it after the room's history. The
+            # user may have been in the room before, and the client has nothing
+            # yet, so unlike incremental sync we don't set `out_of_band`, which
+            # would skip the room's state.
+            membership_event = membership_events.get(event.event_id)
+            room_entries.append(
+                RoomSyncResultBuilder(
+                    room_id=event.room_id,
+                    rtype="archived",
+                    events=(
+                        [membership_event]
+                        if membership_event is not None
+                        and membership_event.internal_metadata.is_outlier()
+                        and membership_event.internal_metadata.is_out_of_band_membership()
+                        else None
+                    ),
+                    newly_joined=False,
+                    full_state=True,
+                    since_token=since_token,
+                    upto_token=leave_token,
+                    end_token=leave_token,
                 )
-                room_entries.append(
-                    RoomSyncResultBuilder(
-                        room_id=event.room_id,
-                        rtype="archived",
-                        events=None,
-                        newly_joined=False,
-                        full_state=True,
-                        since_token=since_token,
-                        upto_token=leave_token,
-                        end_token=leave_token,
-                    )
-                )
+            )
+
+        room_ids_in_response = (
+            {entry.room_id for entry in room_entries}
+            | {result.room_id for result in invited}
+            | {result.room_id for result in knocked}
+        )
+        room_entries.extend(
+            await self._get_announcement_room_entries(
+                sync_result_builder,
+                sync_result_builder.synthetic_join_announcement_room_ids
+                - room_ids_in_response,
+            )
+        )
 
         return _RoomChanges(room_entries, invited, knocked, [], [])
 
@@ -3397,6 +3912,9 @@ class SyncHandler:
                 if not tags:
                     tags = None
 
+            if room_id in sync_result_builder.synthetic_join_announcement_room_ids:
+                tags = {SERVER_NOTICE_ROOM_TAG: {}, **(tags or {})}
+
             account_data_events = []
             if tags is not None:
                 account_data_events.append(
@@ -3436,16 +3954,40 @@ class SyncHandler:
             ):
                 return
 
+            sticky_events: list[FilteredEvent] = []
+            if room_builder.rtype == "joined" and sticky_event_ids:
+                # As per MSC4354:
+                # Remove sticky events that are already in the timeline, else we will needlessly duplicate
+                # events.
+                # There is no purpose in including sticky events in the sticky section if they're already in
+                # the timeline, as either way the client becomes aware of them.
+                # This is particularly important given the risk of sticky events spam since
+                # anyone can send sticky events, so halving the bandwidth on average for each sticky
+                # event is helpful.
+                timeline_event_id_set = {ev.event.event_id for ev in batch.events}
+                # Must preserve sticky event stream order
+                sticky_event_ids = [
+                    e for e in sticky_event_ids if e not in timeline_event_id_set
+                ]
+                if sticky_event_ids:
+                    # Fetch and filter the sticky events
+                    sticky_events = await filter_and_transform_events_for_client(
+                        self._storage_controllers,
+                        sync_result_builder.sync_config.user.to_string(),
+                        await self.store.get_events_as_list(sticky_event_ids),
+                    )
+
             if not room_builder.out_of_band:
                 state = await self.compute_state_delta(
                     room_id,
                     batch,
+                    sticky_events,
                     sync_config,
                     since_token,
                     room_builder.end_token,
-                    now_token,
                     full_state=full_state,
                     joined=room_builder.rtype == "joined",
+                    lazy_loaded_members=sync_result_builder.lazy_loaded_members,
                 )
             else:
                 # An out of band room won't have any state changes.
@@ -3475,37 +4017,17 @@ class SyncHandler:
                 )
             ):
                 summary = await self.compute_summary(
-                    room_id, sync_config, batch, state, now_token
+                    room_id,
+                    sync_config,
+                    batch,
+                    state,
+                    now_token,
+                    sync_result_builder.lazy_loaded_members,
                 )
 
             if room_builder.rtype == "joined":
                 unread_notifications: dict[str, int] = {}
-                sticky_events: list[FilteredEvent] = []
-                if sticky_event_ids:
-                    # As per MSC4354:
-                    # Remove sticky events that are already in the timeline, else we will needlessly duplicate
-                    # events.
-                    # There is no purpose in including sticky events in the sticky section if they're already in
-                    # the timeline, as either way the client becomes aware of them.
-                    # This is particularly important given the risk of sticky events spam since
-                    # anyone can send sticky events, so halving the bandwidth on average for each sticky
-                    # event is helpful.
-                    timeline_event_id_set = {ev.event.event_id for ev in batch.events}
-                    # Must preserve sticky event stream order
-                    sticky_event_ids = [
-                        e for e in sticky_event_ids if e not in timeline_event_id_set
-                    ]
-                    if sticky_event_ids:
-                        # Fetch and filter the sticky events
-                        sticky_events = await filter_and_transform_events_for_client(
-                            self._storage_controllers,
-                            sync_result_builder.sync_config.user.to_string(),
-                            await self.store.get_events_as_list(sticky_event_ids),
-                            # As per MSC4354:
-                            # > History visibility checks MUST NOT be applied to sticky events.
-                            # > Any joined user is authorised to see sticky events for the duration they remain sticky.
-                            always_include_ids=frozenset(sticky_event_ids),
-                        )
+
                 room_sync = JoinedSyncResult(
                     room_id=room_id,
                     timeline=batch,
@@ -3517,10 +4039,19 @@ class SyncHandler:
                     summary=summary,
                     unread_count=0,
                     sticky=sticky_events,
+                    is_announcement=(
+                        room_id
+                        in sync_result_builder.synthetic_join_announcement_room_ids
+                    ),
                 )
 
                 if room_sync or always_include:
-                    notifs = await self.unread_notifs_for_room_id(room_id, sync_config)
+                    if room_sync.is_announcement:
+                        notifs = RoomNotifCounts.empty()
+                    else:
+                        notifs = await self.unread_notifs_for_room_id(
+                            room_id, sync_config
+                        )
 
                     # Notifications for the main timeline.
                     notify_count = notifs.main_timeline.notify_count
@@ -3707,6 +4238,11 @@ class SyncResultBuilder:
         since_token: The token supplied by user, or None.
         now_token: The token to sync up to.
         joined_room_ids: List of rooms the user is joined to
+        synthetic_join_announcement_room_ids: Server announcement rooms the user
+            is not a member of, whose new announcements should still be sent with
+            a synthetic join. Rooms the user really joined are not included.
+            They are kept apart from `joined_room_ids` because most code that
+            reads `joined_room_ids` relies on the user being a member.
         excluded_room_ids: Set of room ids we should omit from the /sync response.
         forced_newly_joined_room_ids:
             Rooms that should be presented in the /sync response as if they were
@@ -3714,6 +4250,8 @@ class SyncResultBuilder:
             (This is useful if the room was previously excluded from a /sync response,
             and now the client should be made aware of it.)
             Only used by incremental syncs.
+        lazy_loaded_members: The response's `LazyLoadedMembersHandle`, or None
+            if the request does not lazy-load members.
 
         # The following mirror the fields in a sync response
         presence
@@ -3731,9 +4269,12 @@ class SyncResultBuilder:
     since_token: StreamToken | None
     now_token: StreamToken
     joined_room_ids: frozenset[str]
+    synthetic_join_announcement_room_ids: frozenset[str]
     excluded_room_ids: frozenset[str]
     forced_newly_joined_room_ids: frozenset[str]
     membership_change_events: list[EventBase]
+
+    lazy_loaded_members: LazyLoadedMembersHandle | None = None
 
     presence: list[UserPresenceState] = attr.Factory(list)
     account_data: list[JsonDict] = attr.Factory(list)
@@ -3757,6 +4298,9 @@ class SyncResultBuilder:
         newly_left_users = set()
         if self.since_token:
             for joined_sync in self.joined:
+                if joined_sync.room_id in self.synthetic_join_announcement_room_ids:
+                    continue
+
                 it = itertools.chain(
                     joined_sync.state.values(),
                     (e.event for e in joined_sync.timeline.events),

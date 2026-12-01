@@ -30,10 +30,8 @@ from synapse.api.constants import (
     EduTypes,
     EventTypes,
     ProfileUpdateAction,
-    StickyEvent,
+    SlidingSync,
 )
-from synapse.api.errors import SlidingSyncUnknownPosition
-from synapse.events.utils import FilteredEvent
 from synapse.handlers.receipts import ReceiptEventSource
 from synapse.logging.opentracing import trace
 from synapse.storage.databases.main.receipts import ReceiptInRoom
@@ -60,12 +58,10 @@ from synapse.types.handlers.sliding_sync import (
     SlidingSyncResult,
     StateValues,
 )
-from synapse.types.rest.client import SlidingSyncStickyEventsToken
 from synapse.util.async_helpers import (
     concurrently_execute,
     gather_optional_coroutines,
 )
-from synapse.visibility import filter_and_transform_events_for_client
 
 _ThreadSubscription: TypeAlias = (
     SlidingSyncResult.Extensions.ThreadSubscriptionsExtension.ThreadSubscription
@@ -100,7 +96,6 @@ class SlidingSyncExtensionHandler:
         sync_config: SlidingSyncConfig,
         previous_connection_state: "PerConnectionState",
         new_connection_state: "MutablePerConnectionState",
-        all_interested_room_ids: set[str],
         actual_lists: Mapping[str, SlidingSyncResult.SlidingWindowList],
         actual_room_ids: set[str],
         actual_room_response_map: Mapping[str, SlidingSyncResult.RoomResult],
@@ -114,53 +109,50 @@ class SlidingSyncExtensionHandler:
             previous_connection_state: Snapshot of the current per-connection state
             new_connection_state: A mutable copy of the per-connection
                 state, used to record updates to the state during this request.
-            all_interested_room_ids: The IDs of all rooms that the client is interested in,
-                even if they don't appear in the current limited window.
-                See `SlidingSyncInterestedRooms.all_rooms`.
             actual_lists: Sliding window API. A map of list key to list results in the
                 Sliding Sync response.
             actual_room_ids: The actual room IDs in the the Sliding Sync response.
-            actual_room_response_map: A map of room ID to room results in the the
-                Sliding Sync response.
+            actual_room_response_map: A map of room ID to room results for the rooms
+                we fetched data for. The sticky events (MSC4480) are taken from here
+                regardless of whether the room has any other updates.
             to_token: The latest point in the stream to sync up to.
             from_token: The point in the stream to sync from.
         """
 
-        if sync_config.extensions is None:
-            return SlidingSyncResult.Extensions()
+        extensions = sync_config.extensions or SlidingSyncConfig.Extensions()
 
         to_device_coro = None
-        if sync_config.extensions.to_device is not None:
+        if extensions.to_device is not None:
             to_device_coro = self.get_to_device_extension_response(
                 sync_config=sync_config,
-                to_device_request=sync_config.extensions.to_device,
+                to_device_request=extensions.to_device,
                 to_token=to_token,
             )
 
         e2ee_coro = None
-        if sync_config.extensions.e2ee is not None:
+        if extensions.e2ee is not None:
             e2ee_coro = self.get_e2ee_extension_response(
                 sync_config=sync_config,
-                e2ee_request=sync_config.extensions.e2ee,
+                e2ee_request=extensions.e2ee,
                 to_token=to_token,
                 from_token=from_token,
             )
 
         account_data_coro = None
-        if sync_config.extensions.account_data is not None:
+        if extensions.account_data is not None:
             account_data_coro = self.get_account_data_extension_response(
                 sync_config=sync_config,
                 previous_connection_state=previous_connection_state,
                 new_connection_state=new_connection_state,
                 actual_lists=actual_lists,
                 actual_room_ids=actual_room_ids,
-                account_data_request=sync_config.extensions.account_data,
+                account_data_request=extensions.account_data,
                 to_token=to_token,
                 from_token=from_token,
             )
 
         receipts_coro = None
-        if sync_config.extensions.receipts is not None:
+        if extensions.receipts is not None:
             receipts_coro = self.get_receipts_extension_response(
                 sync_config=sync_config,
                 previous_connection_state=previous_connection_state,
@@ -168,53 +160,53 @@ class SlidingSyncExtensionHandler:
                 actual_lists=actual_lists,
                 actual_room_ids=actual_room_ids,
                 actual_room_response_map=actual_room_response_map,
-                receipts_request=sync_config.extensions.receipts,
+                receipts_request=extensions.receipts,
                 to_token=to_token,
                 from_token=from_token,
             )
 
         typing_coro = None
-        if sync_config.extensions.typing is not None:
+        if extensions.typing is not None:
             typing_coro = self.get_typing_extension_response(
                 sync_config=sync_config,
                 actual_lists=actual_lists,
                 actual_room_ids=actual_room_ids,
                 actual_room_response_map=actual_room_response_map,
-                typing_request=sync_config.extensions.typing,
+                typing_request=extensions.typing,
                 to_token=to_token,
                 from_token=from_token,
             )
 
         thread_subs_coro = None
         if (
-            sync_config.extensions.thread_subscriptions is not None
+            extensions.thread_subscriptions is not None
             and self._enable_thread_subscriptions
         ):
             thread_subs_coro = self.get_thread_subscriptions_extension_response(
                 sync_config=sync_config,
-                thread_subscriptions_request=sync_config.extensions.thread_subscriptions,
+                thread_subscriptions_request=extensions.thread_subscriptions,
                 to_token=to_token,
                 from_token=from_token,
             )
 
         sticky_events_coro = None
-        if (
-            sync_config.extensions.sticky_events is not Absent
-            and self._enable_sticky_events
-        ):
+        # Called even when the request omits the extension, so that sticky events
+        # in out-of-scope rooms are still tracked.
+        if self._enable_sticky_events:
             sticky_events_coro = self.get_sticky_events_extension_response(
-                sync_config=sync_config,
-                sticky_events_request=sync_config.extensions.sticky_events,
-                all_interested_room_ids=all_interested_room_ids,
+                previous_connection_state=previous_connection_state,
+                new_connection_state=new_connection_state,
+                sticky_events_request=extensions.sticky_events,
+                actual_room_response_map=actual_room_response_map,
                 to_token=to_token,
                 from_token=from_token,
             )
 
         profiles_coro = None
-        if sync_config.extensions.profiles is not Absent and self._enable_profiles:
+        if extensions.profiles is not Absent and self._enable_profiles:
             profiles_coro = self.get_profiles_extension_response(
                 sync_config=sync_config,
-                profiles_request=sync_config.extensions.profiles,
+                profiles_request=extensions.profiles,
                 actual_room_ids=actual_room_ids,
                 to_token=to_token,
                 from_token=from_token,
@@ -253,10 +245,10 @@ class SlidingSyncExtensionHandler:
             profiles=profiles_response,
         )
 
+    @staticmethod
     def find_relevant_room_ids_for_extension(
-        self,
-        requested_lists: StrCollection | None,
-        requested_room_ids: StrCollection | None,
+        requested_lists: StrCollection,
+        requested_room_ids: StrCollection,
         actual_lists: Mapping[str, SlidingSyncResult.SlidingWindowList],
         actual_room_ids: AbstractSet[str],
     ) -> set[str]:
@@ -285,42 +277,40 @@ class SlidingSyncExtensionHandler:
         relevant_room_ids: set[str] = set()
 
         # See what rooms from the room subscriptions we should get account data for
-        if requested_room_ids is not None:
-            for room_id in requested_room_ids:
-                # A wildcard means we process all rooms from the room subscriptions
-                if room_id == "*":
-                    relevant_room_ids.update(actual_room_ids)
-                    break
+        for room_id in requested_room_ids:
+            # A wildcard means we process all rooms from the room subscriptions
+            if room_id == SlidingSync.EXTENSION_WILDCARD:
+                relevant_room_ids.update(actual_room_ids)
+                break
 
-                if room_id in actual_room_ids:
-                    relevant_room_ids.add(room_id)
+            if room_id in actual_room_ids:
+                relevant_room_ids.add(room_id)
 
         # See what rooms from the sliding window lists we should get account data for
-        if requested_lists is not None:
-            for list_key in requested_lists:
-                # Just some typing because we share the variable name in multiple places
-                actual_list: SlidingSyncResult.SlidingWindowList | None = None
+        for list_key in requested_lists:
+            # Just some typing because we share the variable name in multiple places
+            actual_list: SlidingSyncResult.SlidingWindowList | None = None
 
-                # A wildcard means we process rooms from all lists
-                if list_key == "*":
-                    for actual_list in actual_lists.values():
-                        # We only expect a single SYNC operation for any list
-                        assert len(actual_list.ops) == 1
-                        sync_op = actual_list.ops[0]
-                        assert sync_op.op == OperationType.SYNC
-
-                        relevant_room_ids.update(sync_op.room_ids)
-
-                    break
-
-                actual_list = actual_lists.get(list_key)
-                if actual_list is not None:
+            # A wildcard means we process rooms from all lists
+            if list_key == SlidingSync.EXTENSION_WILDCARD:
+                for actual_list in actual_lists.values():
                     # We only expect a single SYNC operation for any list
                     assert len(actual_list.ops) == 1
                     sync_op = actual_list.ops[0]
                     assert sync_op.op == OperationType.SYNC
 
                     relevant_room_ids.update(sync_op.room_ids)
+
+                break
+
+            actual_list = actual_lists.get(list_key)
+            if actual_list is not None:
+                # We only expect a single SYNC operation for any list
+                assert len(actual_list.ops) == 1
+                sync_op = actual_list.ops[0]
+                assert sync_op.op == OperationType.SYNC
+
+                relevant_room_ids.update(sync_op.room_ids)
 
         return relevant_room_ids
 
@@ -705,8 +695,8 @@ class SlidingSyncExtensionHandler:
             actual_lists: Sliding window API. A map of list key to list results in the
                 Sliding Sync response.
             actual_room_ids: The actual room IDs in the the Sliding Sync response.
-            actual_room_response_map: A map of room ID to room results in the the
-                Sliding Sync response.
+            actual_room_response_map: A map of room ID to room results for the rooms
+                we fetched data for.
             account_data_request: The account_data extension from the request
             to_token: The point in the stream to sync up to.
             from_token: The point in the stream to sync from.
@@ -747,7 +737,8 @@ class SlidingSyncExtensionHandler:
                 # (see the "XXX: Odd behavior" in
                 # `synapse.handlers.sliding_sync`).
                 room_result = actual_room_response_map.get(room_id)
-                if room_result is not None:
+                # Only consider rooms that are actually in the response.
+                if room_result:
                     if room_result.initial or room_result.unstable_expanded_timeline:
                         initial_rooms.add(room_id)
                         continue
@@ -845,7 +836,9 @@ class SlidingSyncExtensionHandler:
                     )
 
             fetched_receipts = ReceiptEventSource.filter_out_private_receipts(
-                fetched_receipts, sync_config.user.to_string()
+                fetched_receipts,
+                sync_config.user.to_string(),
+                await self.store.get_server_announcement_room_ids(),
             )
 
             for receipt in fetched_receipts:
@@ -906,8 +899,8 @@ class SlidingSyncExtensionHandler:
             actual_lists: Sliding window API. A map of list key to list results in the
                 Sliding Sync response.
             actual_room_ids: The actual room IDs in the the Sliding Sync response.
-            actual_room_response_map: A map of room ID to room results in the the
-                Sliding Sync response.
+            actual_room_response_map: A map of room ID to room results for the rooms
+                we fetched data for.
             account_data_request: The account_data extension from the request
             to_token: The point in the stream to sync up to.
             from_token: The point in the stream to sync from.
@@ -1024,108 +1017,105 @@ class SlidingSyncExtensionHandler:
 
     async def get_sticky_events_extension_response(
         self,
-        sync_config: SlidingSyncConfig,
-        sticky_events_request: SlidingSyncConfig.Extensions.StickyEventsExtension,
-        all_interested_room_ids: set[str],
+        previous_connection_state: "PerConnectionState",
+        new_connection_state: "MutablePerConnectionState",
+        sticky_events_request: (
+            SlidingSyncConfig.Extensions.StickyEventsExtension | AbsentType
+        ),
+        actual_room_response_map: Mapping[str, SlidingSyncResult.RoomResult],
         to_token: StreamToken,
         from_token: SlidingSyncStreamToken | None,
     ) -> SlidingSyncResult.Extensions.StickyEventsExtension | None:
-        if not sticky_events_request.enabled:
+        """Handle Sticky Events extension (MSC4354 / MSC4480)
+
+        The sticky events are fetched per room in
+        `SlidingSyncHandler.get_room_sync_data(...)`. This collects them and keeps
+        track of the rooms that are out of scope.
+
+        Args:
+            previous_connection_state: The current per-connection state
+            new_connection_state: A mutable copy of the per-connection
+                state, used to record updates to the state.
+            sticky_events_request: The sticky_events extension from the request,
+                or absent if the request didn't include it.
+            actual_room_response_map: A map of room ID to room results for the rooms
+                we fetched data for. The sticky events (MSC4480) are taken from here
+                regardless of whether the room has any other updates.
+            to_token: The point in the stream to sync up to.
+            from_token: The point in the stream to sync from.
+        """
+        await self._record_sticky_events_in_out_of_scope_rooms(
+            previous_connection_state=previous_connection_state,
+            new_connection_state=new_connection_state,
+            relevant_room_ids={
+                room_id
+                for room_id, room_result in actual_room_response_map.items()
+                if room_result.sticky_events is not None
+            },
+            to_token=to_token,
+            from_token=from_token,
+        )
+
+        if sticky_events_request is Absent or not sticky_events_request.enabled:
             return None
-        now = self.clock.time_msec()
-        # If there is no `since` token specified, start from the beginning of the stream
-        # to make sure the client receives all visible (unexpired) sticky events
-        since_token = sticky_events_request.since or SlidingSyncStickyEventsToken.START
-
-        since_token_as_stream_token = await since_token.to_stream_token(self.store)
-
-        if not since_token_as_stream_token.is_before_or_eq(
-            self.event_sources.get_current_token().sticky_events_key
-        ):
-            # The `since_token` is *after* the current position as seen on this worker.
-            # This either means that this worker is lagging, or the client has a token
-            # from the future. The client having a future token could happen maliciously
-            # where someone intentionally messes with the token or innocently if a
-            # database was rolled back by restoring from backup.
-            #
-            # Get the max allocated token out of the database to see which case it is.
-            # (For efficiency, we only do this after the non-database common case check.)
-            max_token = await self.store.get_sticky_events_stream_id_generator().get_max_allocated_token()
-
-            # It may be tempting to wonder why we don't do anything about the 'worker lagging'
-            # case, such as waiting for streams to catch up.
-            # The case where this worker is lagging should not happen in practice because:
-            # assuming the client didn't mess with the `since` token, it must have been
-            # produced as a `to_token` in a previous request, where the response-wide `next_pos`
-            # is equal to or later than the token given by this extension.
-            #
-            # Then in this request, the client will present that `next_pos` as the `pos` for the
-            # entire request and `wait_for_stream_token` (which is called with the request-level pos tokens)
-            # will cause us to wait for worker lag on that token, including the sticky events stream.
-            #
-            # (It also doesn't actually matter since `get_sticky_events_in_rooms` will just return
-            # an empty result and is safe against rewinding the token.)
-
-            if max_token < since_token_as_stream_token.get_max_stream_pos():
-                # The client has a token from the future.
-                #
-                # We could wait until we reach the token but we might as well not waste
-                # our resources on an invalid state scenario. Reset the sliding sync
-                # connection.
-                raise SlidingSyncUnknownPosition(
-                    "The `org.matrix.msc4354.sticky_events` extension `since` token is considered "
-                    "invalid because it includes stream positions greater than the furthest "
-                    "persisted position across all of the workers. This indicates either a Synapse "
-                    "programming error (as we should never hand out invalid future tokens), database "
-                    "was rolled back, or a fabricated `from` token. If you've modified the token, "
-                    "you can try paginating from the beginning again.",
-                )
-        (
-            sticky_events_to_token,
-            room_to_event_ids,
-        ) = await self.store.get_sticky_events_in_rooms(
-            all_interested_room_ids,
-            from_token=since_token_as_stream_token,
-            to_token=to_token.sticky_events_key,
-            now=now,
-            limit=min(sticky_events_request.limit, StickyEvent.MAX_EVENTS_IN_SYNC),
-        )
-        # No need to preserve sticky event order here because we will
-        # reassemble it in the right order after.
-        all_sticky_event_ids = {
-            ev_id for evs in room_to_event_ids.values() for ev_id in evs
-        }
-        unfiltered_events = await self.store.get_events_as_list(all_sticky_event_ids)
-        filtered_events = await filter_and_transform_events_for_client(
-            self._storage_controllers,
-            sync_config.user.to_string(),
-            unfiltered_events,
-            # As per MSC4354:
-            # > History visibility checks MUST NOT be applied to sticky events.
-            # > Any joined user is authorised to see sticky events for the duration they remain sticky.
-            always_include_ids=frozenset(all_sticky_event_ids),
-        )
-        filtered_event_map = {ev.event.event_id: ev for ev in filtered_events}
-
-        room_id_to_sticky_events: dict[str, list[FilteredEvent]] = {}
-        for room_id, sticky_event_ids in room_to_event_ids.items():
-            filtered_events_for_room = [
-                filtered_event_map[event_id]
-                # This reintroduces the correct order
-                # (by the sticky events stream)
-                for event_id in sticky_event_ids
-                if event_id in filtered_event_map
-            ]
-            if len(filtered_events_for_room) == 0:
-                continue
-
-            room_id_to_sticky_events[room_id] = filtered_events_for_room
 
         return SlidingSyncResult.Extensions.StickyEventsExtension(
-            room_id_to_sticky_events=room_id_to_sticky_events,
-            next_batch=await SlidingSyncStickyEventsToken.from_stream_token(
-                self.store, sticky_events_to_token
-            ),
+            room_id_to_sticky_events={
+                room_id: room_result.sticky_events
+                for room_id, room_result in actual_room_response_map.items()
+                if room_result.sticky_events
+            },
+        )
+
+    async def _record_sticky_events_in_out_of_scope_rooms(
+        self,
+        previous_connection_state: "PerConnectionState",
+        new_connection_state: "MutablePerConnectionState",
+        relevant_room_ids: AbstractSet[str],
+        to_token: StreamToken,
+        from_token: SlidingSyncStreamToken | None,
+    ) -> None:
+        """Record which rooms (may) have sticky events that we're not sending
+        down because they are not in scope for the sticky events extension, so
+        that we can send them when the room comes back into scope.
+
+        We only need to check rooms that are `LIVE`: `PREVIOUSLY` rooms keep
+        pointing at their previous position and `NEVER` rooms will get everything
+        when they come into scope.
+
+        Rooms that we didn't fetch sticky events for are either out of scope, or
+        in scope without any new sticky events (otherwise we would have fetched
+        them, see `_filter_relevant_rooms_to_send(...)`), so checking all of them
+        only picks up the out-of-scope ones.
+
+        Args:
+            previous_connection_state: The current per-connection state
+            new_connection_state: A mutable copy of the per-connection
+                state, used to record updates to the state.
+            relevant_room_ids: The rooms that are in scope for the extension
+                (empty if the extension is disabled). These are the rooms we
+                fetched sticky events for in this request (and so have already
+                recorded the state for).
+            to_token: The point in the stream to sync up to.
+            from_token: The point in the stream to sync from.
+        """
+        if from_token is None:
+            # No previous connection state, so nothing to record.
+            return
+
+        rooms_out_of_scope = [
+            room_id
+            for room_id, room_status in previous_connection_state.sticky_events._statuses.items()
+            if room_status.status == HaveSentRoomFlag.LIVE
+            and room_id not in relevant_room_ids
+        ]
+        changed_rooms = await self.store.get_rooms_with_sticky_events_between(
+            rooms_out_of_scope,
+            from_token=from_token.stream_token.sticky_events_key,
+            to_token=to_token.sticky_events_key,
+        )
+        new_connection_state.sticky_events.record_unsent_rooms(
+            changed_rooms, from_token.stream_token.sticky_events_key
         )
 
     async def _get_profile_ids_for_profiles_extension(
@@ -1145,7 +1135,8 @@ class SlidingSyncExtensionHandler:
         profiles for, based on sync config rooms being lazy loading or not.
 
         For rooms with lazy loading, only profiles for those users who have sent events
-        into the timeline will be included, unless they would be included otherwise.
+        into the timeline (or sticky events, MSC4480) will be included, unless they
+        would be included otherwise.
         For other rooms, all members of the room will be included as candidates.
 
         Note, this does not collect user IDs from the profile updates stream.
@@ -1154,7 +1145,8 @@ class SlidingSyncExtensionHandler:
             user_id: The full user ID syncing.
             actual_room_ids: The actual room IDs in the the Sliding Sync response.
             sync_config: The Sliding Sync config object.
-            actual_room_response_map: A calculated map of responses per room.
+            actual_room_response_map: A map of room ID to room results for the rooms
+                we fetched data for.
             actual_lists: Sliding window API. A map of list key to list results in the
                 Sliding Sync response.
 
@@ -1192,6 +1184,9 @@ class SlidingSyncExtensionHandler:
                 # Include users from timeline events
                 for timeline_event in room_data.timeline_events:
                     lazy_profile_user_ids.add(timeline_event.event.sender)
+                # Sticky event senders count as timeline senders, too (MSC4480)
+                for sticky_event in room_data.sticky_events or ():
+                    lazy_profile_user_ids.add(sticky_event.event.sender)
                 # Include users from required state
                 for state_event in room_data.required_state:
                     if state_event.type == EventTypes.Member:
@@ -1266,24 +1261,15 @@ class SlidingSyncExtensionHandler:
         profile_data_by_user = await self.store.get_profile_data_for_users(
             # Force our own user to be in the set, as we should
             # always watch our own profile updates
-            profile_user_ids | {user_id.to_string()}
+            user_ids=profile_user_ids | {user_id.to_string()},
+            field_names=fields,
         )
 
         # Serialise the profile updates into the sync response format.
         for profile_user_id, profile_data in profile_data_by_user.items():
-            per_user_updates: dict[str, JsonValue | dict[str, JsonValue]]
-            # Include the fields the client asked for, or all, if not specified
-            if fields is not None:
-                per_user_updates = {
-                    k: v for k, v in profile_data.items() if k in fields
-                }
-            else:
-                per_user_updates = profile_data
-
-            if per_user_updates:
-                response[profile_user_id] = {
-                    "updated": per_user_updates,
-                }
+            response[profile_user_id] = {
+                "updated": profile_data,
+            }
 
         return response
 
@@ -1306,7 +1292,8 @@ class SlidingSyncExtensionHandler:
             actual_room_ids: The actual room IDs in the the Sliding Sync response.
             to_token: The stream token to generate a response until.
             from_token: The stream token to generate a response from.
-            actual_room_response_map: A calculated map of responses per room.
+            actual_room_response_map: A map of room ID to room results for the rooms
+                we fetched data for.
             actual_lists: Sliding window API. A map of list key to list results in the
                 Sliding Sync response.
 
@@ -1419,21 +1406,15 @@ class SlidingSyncExtensionHandler:
             )
 
         profile_data_by_user = await self.store.get_profile_data_for_users(
-            profile_user_ids,
+            user_ids=profile_user_ids,
+            field_names=fields,
         )
 
         # Serialise the profile updates into the sync response format.
         for profile_user_id in profile_user_ids:
             if profile_user_id in left_room_user_ids:
                 continue
-            profile_data = profile_data_by_user.get(profile_user_id)
-            if profile_data is None:
-                # We don't have profile data for this user
-                # (This is different from having an empty profile)
-                # Return a null in incremental sync, telling the client to
-                # remove all profile information for this user.
-                response[profile_user_id] = None
-                continue
+            profile_data = profile_data_by_user.get(profile_user_id, {})
 
             # Calculate which fields had updates
             updated_fields: set[str] = updated_user_fields.get(profile_user_id, set())
@@ -1455,10 +1436,6 @@ class SlidingSyncExtensionHandler:
                 or profile_user_id in lazy_profile_user_ids
                 else updated_fields
             )
-            # Filter down if the client only wants a subset
-            if fields:
-                user_fields = user_fields.intersection(fields)
-
             if not user_fields:
                 continue
 
@@ -1469,7 +1446,7 @@ class SlidingSyncExtensionHandler:
                     profile_data.get(field_name, Absent)
                 )
                 if (
-                    # If the field isn't found on the profile and it is present in
+                    # If the field isn't found on the profile, and it is present in
                     # `updated_fields`, that means an existing field has been removed.
                     field_value is Absent and field_name in updated_fields
                 ):

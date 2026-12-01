@@ -24,6 +24,7 @@
 """Tests REST events for /rooms paths."""
 
 import json
+import time
 from http import HTTPStatus
 from typing import Any, Iterable, Literal
 from unittest.mock import AsyncMock, Mock, call, create_autospec, patch
@@ -45,6 +46,7 @@ from synapse.api.constants import (
     RoomTypes,
 )
 from synapse.api.errors import Codes, HttpResponseException
+from synapse.api.room_versions import RoomVersions
 from synapse.appservice import ApplicationService
 from synapse.events import EventBase, make_event_from_dict
 from synapse.events.snapshot import EventContext
@@ -52,6 +54,7 @@ from synapse.rest import admin
 from synapse.rest.client import (
     account,
     directory,
+    initial_sync,
     knock,
     login,
     profile,
@@ -67,8 +70,10 @@ from synapse.util.stringutils import random_string
 
 from tests import unittest
 from tests.http.server._base import make_request_with_cancellation_test
+from tests.server import FakeChannel
 from tests.storage.test_stream import PaginationTestCase
 from tests.test_utils import FakeResponse
+from tests.test_utils.event_builders import make_test_event, make_test_pdu_event
 from tests.test_utils.event_injection import (
     create_event,
     inject_event,
@@ -797,7 +802,7 @@ class RoomsCreateTestCase(RoomBase):
         self.assertEqual(HTTPStatus.OK, channel.code, channel.result)
         self.assertTrue("room_id" in channel.json_body)
         assert channel.resource_usage is not None
-        self.assertEqual(35, channel.resource_usage.db_txn_count)
+        self.assertEqual(26, channel.resource_usage.db_txn_count)
 
     def test_post_room_initial_state(self) -> None:
         # POST with initial_state config key, expect new room id
@@ -810,7 +815,7 @@ class RoomsCreateTestCase(RoomBase):
         self.assertEqual(HTTPStatus.OK, channel.code, channel.result)
         self.assertTrue("room_id" in channel.json_body)
         assert channel.resource_usage is not None
-        self.assertEqual(37, channel.resource_usage.db_txn_count)
+        self.assertEqual(27, channel.resource_usage.db_txn_count)
 
     def test_post_room_topic(self) -> None:
         # POST with topic key, expect new room id
@@ -1231,6 +1236,76 @@ class RoomMemberStateTestCase(RoomBase):
         self.assertEqual(json.loads(content), channel.json_body)
 
 
+class OutOfBandLeaveTestCase(unittest.HomeserverTestCase):
+    servlets = [
+        admin.register_servlets,
+        initial_sync.register_servlets,
+        login.register_servlets,
+        room.register_servlets,
+        room.register_deprecated_servlets,
+    ]
+
+    def test_room_read_endpoints_after_rejecting_remote_invite(self) -> None:
+        """A user who rejected an invite to a room this server is not in gets a
+        403 from the endpoints that serve a departed user the state at their
+        leave, as they did while the invite was pending."""
+        store = self.hs.get_datastores().main
+        persistence = self.hs.get_storage_controllers().persistence
+        assert persistence is not None
+        user_id = self.register_user("user1", "pass")
+        tok = self.login("user1", "pass")
+
+        # An invite received over federation to a room this server is not in is
+        # stored as an out-of-band outlier.
+        room_id = "!remote-room:remote_server"
+        room_version = RoomVersions.V10
+        invite = make_test_event(
+            {
+                "room_id": room_id,
+                "sender": "@inviter:remote_server",
+                "depth": 1,
+                "origin_server_ts": 1,
+                "type": EventTypes.Member,
+                "state_key": user_id,
+                "content": {"membership": Membership.INVITE},
+                "auth_events": [],
+                "prev_events": [],
+            },
+            room_version=room_version,
+        )
+        invite.internal_metadata.outlier = True
+        invite.internal_metadata.out_of_band_membership = True
+        self.get_success(
+            store.maybe_store_room_on_outlier_membership(room_id, room_version)
+        )
+        self.get_success(
+            persistence.persist_event(
+                invite, EventContext.for_outlier(self.hs.get_storage_controllers())
+            )
+        )
+
+        # When the inviting server cannot be reached, the rejection is stored as a
+        # locally generated leave: an outlier with no state group.
+        with patch.object(
+            self.hs.get_federation_handler(),
+            "do_remotely_reject_invite",
+            side_effect=Exception(),
+        ):
+            self.helper.leave(room_id, user_id, tok=tok)
+
+        for path in (
+            f"/rooms/{room_id}/state",
+            f"/rooms/{room_id}/state/m.room.member/{user_id}",
+            f"/rooms/{room_id}/members",
+            f"/rooms/{room_id}/initialSync",
+        ):
+            channel = self.make_request("GET", path, access_token=tok)
+            self.assertEqual(
+                channel.code, HTTPStatus.FORBIDDEN, (path, channel.result["body"])
+            )
+            self.assertEqual(channel.json_body["errcode"], Codes.FORBIDDEN, path)
+
+
 class RoomInviteRatelimitTestCase(RoomBase):
     user_id = "@sid1:red"
 
@@ -1587,6 +1662,37 @@ class RoomAppserviceTsParamTestCase(unittest.HomeserverTestCase):
 
         # Ensure the event was persisted with the correct timestamp.
         res = self.get_success(self.main_store.get_event(event_id))
+        self.assertEqual(ts, res.origin_server_ts)
+
+    @unittest.override_config({"max_event_delay_duration": "24h"})
+    def test_send_delayed_event_ts(self) -> None:
+        """Test scheduling a delayed event with a custom timestamp."""
+        ts = 1
+
+        url_params = {
+            "user_id": self.appservice_user,
+            "ts": ts,
+        }
+        channel = self.make_request(
+            "PUT",
+            path=f"/_matrix/client/unstable/org.matrix.msc4140/rooms/{self.room}/delayed_event/m.room.message/1234?"
+            + urlparse.urlencode(url_params),
+            content={
+                "delay_ms": 2000,
+                "content": {"body": "test", "msgtype": "m.text"},
+            },
+            access_token=self.appservice.token,
+        )
+        self.assertEqual(channel.code, 200, channel.json_body)
+
+        # Wait for the delayed event to be sent, then ensure it was persisted
+        # with the custom timestamp.
+        self.reactor.advance(Duration(seconds=2).as_secs())
+        (event_id,) = self.get_success(
+            self.main_store.get_latest_event_ids_in_room(self.room)
+        )
+        res = self.get_success(self.main_store.get_event(event_id))
+        self.assertEqual("m.room.message", res.type, res)
         self.assertEqual(ts, res.origin_server_ts)
 
     def test_send_membership_event_ts(self) -> None:
@@ -2494,6 +2600,42 @@ class RoomDelayedEventTestCase(RoomBase):
     """Tests delayed events."""
 
     user_id = "@sid1:red"
+    invalid_delay_error_type = Codes.INVALID_PARAM
+
+    def make_delayed_event_request(
+        self,
+        *,
+        room_id: str,
+        delay: Duration,
+        event_type: str,
+        state_key: str | None = None,
+        content: JsonDict,
+        txn_id: str | None = None,
+    ) -> FakeChannel:
+        """
+        Build and send a request for scheduling a delayed event.
+
+        Args:
+            room_id: The room to send the event to.
+            delay: How long to wait before sending the event.
+            event_type: The type of the event to send.
+            state_key: The state key of the event, or None for a message event.
+            content: The content of the event.
+            txn_id: The transaction ID for a delayed message event request.
+                Ignored for a delayed state event request.
+                Otherwise, generated if not given.
+
+        Returns:
+            The `FakeChannel` object which stores the result of the request.
+        """
+        if state_key is not None:
+            path = f"rooms/{room_id}/state/{event_type}/{state_key}"
+        else:
+            if txn_id is None:
+                txn_id = "m%s" % (str(time.time()))
+            path = f"rooms/{room_id}/send/{event_type}/{txn_id}"
+        path += f"?org.matrix.msc4140.delay={delay.as_millis()}"
+        return self.make_request("PUT", path, content)
 
     def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
         self.room_id = self.helper.create_room_as(self.user_id)
@@ -2501,13 +2643,11 @@ class RoomDelayedEventTestCase(RoomBase):
     @unittest.override_config({"max_event_delay_duration": "24h"})
     def test_send_delayed_invalid_event(self) -> None:
         """Test sending a delayed event with invalid content."""
-        channel = self.make_request(
-            "PUT",
-            (
-                "rooms/%s/send/m.room.message/mid1?org.matrix.msc4140.delay=2000"
-                % self.room_id
-            ).encode("ascii"),
-            {},
+        channel = self.make_delayed_event_request(
+            room_id=self.room_id,
+            delay=Duration(milliseconds=2000),
+            event_type="m.room.message",
+            content={},
         )
         self.assertEqual(HTTPStatus.BAD_REQUEST, channel.code, channel.result)
         # Assert that the standard error response uses a valid errcode.
@@ -2519,13 +2659,11 @@ class RoomDelayedEventTestCase(RoomBase):
 
     def test_delayed_event_unsupported_by_default(self) -> None:
         """Test that sending a delayed event is unsupported with the default config."""
-        channel = self.make_request(
-            "PUT",
-            (
-                "rooms/%s/send/m.room.message/mid1?org.matrix.msc4140.delay=2000"
-                % self.room_id
-            ).encode("ascii"),
-            {"body": "test", "msgtype": "m.text"},
+        channel = self.make_delayed_event_request(
+            room_id=self.room_id,
+            delay=Duration(milliseconds=2000),
+            event_type="m.room.message",
+            content={"body": "test", "msgtype": "m.text"},
         )
         self.assertEqual(HTTPStatus.FORBIDDEN, channel.code, channel.result)
         self.assertEqual(
@@ -2544,13 +2682,11 @@ class RoomDelayedEventTestCase(RoomBase):
     )
     def test_delayed_event_disabled_by_limit(self) -> None:
         """Test that delayed events are disabled by configuring the per-user limit to 0."""
-        channel = self.make_request(
-            "PUT",
-            (
-                "rooms/%s/send/m.room.message/mid1?org.matrix.msc4140.delay=2000"
-                % self.room_id
-            ).encode("ascii"),
-            {"body": "test", "msgtype": "m.text"},
+        channel = self.make_delayed_event_request(
+            room_id=self.room_id,
+            delay=Duration(milliseconds=2000),
+            event_type="m.room.message",
+            content={"body": "test", "msgtype": "m.text"},
         )
         self.assertEqual(HTTPStatus.FORBIDDEN, channel.code, channel.result)
         self.assertEqual(
@@ -2562,17 +2698,15 @@ class RoomDelayedEventTestCase(RoomBase):
     @unittest.override_config({"max_event_delay_duration": "1000"})
     def test_delayed_event_exceeds_max_delay(self) -> None:
         """Test that sending a delayed event fails if its delay is longer than allowed."""
-        channel = self.make_request(
-            "PUT",
-            (
-                "rooms/%s/send/m.room.message/mid1?org.matrix.msc4140.delay=2000"
-                % self.room_id
-            ).encode("ascii"),
-            {"body": "test", "msgtype": "m.text"},
+        channel = self.make_delayed_event_request(
+            room_id=self.room_id,
+            delay=Duration(milliseconds=2000),
+            event_type="m.room.message",
+            content={"body": "test", "msgtype": "m.text"},
         )
         self.assertEqual(HTTPStatus.BAD_REQUEST, channel.code, channel.result)
         self.assertEqual(
-            "ORG.MATRIX.MSC4140_DELAY_TOO_LARGE",
+            Codes.DELAY_TOO_LARGE,
             channel.json_body.get("errcode"),
             channel.json_body,
         )
@@ -2592,13 +2726,11 @@ class RoomDelayedEventTestCase(RoomBase):
             self.hs.get_datastores().main.set_ratelimit_for_user(self.user_id, 0, 0)
         )
 
-        make_delayed_event_request = lambda: self.make_request(
-            "POST",
-            (
-                "rooms/%s/send/m.room.message?org.matrix.msc4140.delay=15000"
-                % self.room_id
-            ).encode("ascii"),
-            {"body": "test", "msgtype": "m.text"},
+        make_delayed_event_request = lambda: self.make_delayed_event_request(
+            room_id=self.room_id,
+            delay=Duration(milliseconds=15000),
+            event_type="m.room.message",
+            content={"body": "test", "msgtype": "m.text"},
         )
         # Send a delayed event to eat up the limit
         channel = make_delayed_event_request()
@@ -2643,13 +2775,11 @@ class RoomDelayedEventTestCase(RoomBase):
         how many delayed events a user may have scheduled at once.
         """
         send_after = Duration(seconds=1)
-        make_delayed_event_request = lambda: self.make_request(
-            "POST",
-            (
-                f"rooms/%s/send/m.room.message?org.matrix.msc4140.delay={send_after.as_millis()}"
-                % self.room_id
-            ).encode("ascii"),
-            {"body": "test", "msgtype": "m.text"},
+        make_delayed_event_request = lambda: self.make_delayed_event_request(
+            room_id=self.room_id,
+            delay=send_after,
+            event_type="m.room.message",
+            content={"body": "test", "msgtype": "m.text"},
         )
         channel = make_delayed_event_request()
         self.assertEqual(HTTPStatus.OK, channel.code, channel.result)
@@ -2702,16 +2832,18 @@ class RoomDelayedEventTestCase(RoomBase):
         while a user has fewer scheduled delayed events than the old limit, but more than the new limit.
         """
         send_after: Duration
-        make_delayed_event_request = lambda: self.make_request(
-            "POST",
-            (
-                f"rooms/%s/send/m.room.message?org.matrix.msc4140.delay={send_after.as_millis()}"
-                % self.room_id
-            ).encode("ascii"),
-            {"body": f"test (send after {send_after.as_secs()}s)", "msgtype": "m.text"},
+
+        make_delayed_event_request = lambda: self.make_delayed_event_request(
+            room_id=self.room_id,
+            delay=send_after,
+            event_type="m.room.message",
+            content={
+                "body": f"test (send after {send_after.as_secs()}s)",
+                "msgtype": "m.text",
+            },
         )
 
-        for i in range(4):
+        for i in range(1, 5):
             send_after = Duration(seconds=i)
             channel = make_delayed_event_request()
             self.assertEqual(HTTPStatus.OK, channel.code, channel.result)
@@ -2742,45 +2874,100 @@ class RoomDelayedEventTestCase(RoomBase):
         channel = make_delayed_event_request()
         self.assertEqual(HTTPStatus.OK, channel.code, channel.result)
 
+    @parameterized.expand(
+        (
+            # A negative delay would put the send time in the past.
+            Duration(milliseconds=-2000),
+            # A zero delay is no delay at all; the regular send endpoints are for that.
+            Duration(),
+        )
+    )
     @unittest.override_config({"max_event_delay_duration": "24h"})
-    def test_delayed_event_with_negative_delay(self) -> None:
-        """Test that sending a delayed event fails if its delay is negative."""
-        channel = self.make_request(
-            "PUT",
-            (
-                "rooms/%s/send/m.room.message/mid1?org.matrix.msc4140.delay=-2000"
-                % self.room_id
-            ).encode("ascii"),
-            {"body": "test", "msgtype": "m.text"},
+    def test_delayed_event_with_invalid_delay(self, invalid_delay: Duration) -> None:
+        """Test that sending a delayed event fails if its delay is not positive."""
+        channel = self.make_delayed_event_request(
+            room_id=self.room_id,
+            delay=invalid_delay,
+            event_type="m.room.message",
+            content={"body": "test", "msgtype": "m.text"},
         )
         self.assertEqual(HTTPStatus.BAD_REQUEST, channel.code, channel.result)
         self.assertEqual(
-            Codes.INVALID_PARAM, channel.json_body["errcode"], channel.json_body
+            self.invalid_delay_error_type,
+            channel.json_body["errcode"],
+            channel.json_body,
+        )
+
+    @parameterized.expand(
+        (
+            # A negative delay would put the send time in the past.
+            Duration(milliseconds=-2000),
+            # A zero delay is no delay at all; the regular send endpoints are for that.
+            Duration(),
+        )
+    )
+    @unittest.override_config({"max_event_delay_duration": None})
+    def test_delayed_event_unsupported_with_invalid_delay(
+        self,
+        invalid_delay: Duration,
+    ) -> None:
+        """Test that delayed events being unsupported takes precedence over an invalid delay."""
+        channel = self.make_delayed_event_request(
+            room_id=self.room_id,
+            delay=invalid_delay,
+            event_type="m.room.message",
+            content={"body": "test", "msgtype": "m.text"},
+        )
+        self.assertEqual(HTTPStatus.FORBIDDEN, channel.code, channel.result)
+        self.assertEqual(
+            Codes.FORBIDDEN,
+            channel.json_body["errcode"],
+            channel.json_body,
         )
 
     @unittest.override_config({"max_event_delay_duration": "24h"})
     def test_send_delayed_message_event(self) -> None:
         """Test sending a valid delayed message event."""
-        channel = self.make_request(
-            "PUT",
-            (
-                "rooms/%s/send/m.room.message/mid1?org.matrix.msc4140.delay=2000"
-                % self.room_id
-            ).encode("ascii"),
-            {"body": "test", "msgtype": "m.text"},
+        channel = self.make_delayed_event_request(
+            room_id=self.room_id,
+            delay=Duration(milliseconds=2000),
+            event_type="m.room.message",
+            content={"body": "test", "msgtype": "m.text"},
         )
         self.assertEqual(HTTPStatus.OK, channel.code, channel.result)
 
     @unittest.override_config({"max_event_delay_duration": "24h"})
+    def test_send_delayed_message_event_idempotent(self) -> None:
+        """
+        Test that repeated requests to schedule a delayed message event
+        with the same transaction ID are idempotent.
+        """
+        make_delayed_event_request = lambda: self.make_delayed_event_request(
+            room_id=self.room_id,
+            delay=Duration(milliseconds=2000),
+            event_type="m.room.message",
+            content={"body": "test", "msgtype": "m.text"},
+            txn_id="txn_id_0",
+        )
+        channel = make_delayed_event_request()
+        self.assertEqual(HTTPStatus.OK, channel.code, channel.result)
+
+        delay_id = channel.json_body["delay_id"]
+
+        # Repeat the request, which reuses its txn_id
+        channel = make_delayed_event_request()
+        self.assertEqual(HTTPStatus.OK, channel.code, channel.result)
+        self.assertEqual(delay_id, channel.json_body.get("delay_id"))
+
+    @unittest.override_config({"max_event_delay_duration": "24h"})
     def test_send_delayed_state_event(self) -> None:
         """Test sending a valid delayed state event."""
-        channel = self.make_request(
-            "PUT",
-            (
-                "rooms/%s/state/m.room.topic/?org.matrix.msc4140.delay=2000"
-                % self.room_id
-            ).encode("ascii"),
-            {"topic": "This is a topic"},
+        channel = self.make_delayed_event_request(
+            room_id=self.room_id,
+            delay=Duration(milliseconds=2000),
+            event_type="m.room.topic",
+            state_key="",
+            content={"topic": "This is a topic"},
         )
         self.assertEqual(HTTPStatus.OK, channel.code, channel.result)
 
@@ -2796,15 +2983,13 @@ class RoomDelayedEventTestCase(RoomBase):
         exempt from ratelimiting.
         """
 
-        # Test that new delayed events are correctly ratelimited.
-        make_delayed_event_request = lambda: self.make_request(
-            "POST",
-            (
-                "rooms/%s/send/m.room.message?org.matrix.msc4140.delay=2000"
-                % self.room_id
-            ).encode("ascii"),
-            {"body": "test", "msgtype": "m.text"},
+        make_delayed_event_request = lambda: self.make_delayed_event_request(
+            room_id=self.room_id,
+            delay=Duration(milliseconds=2000),
+            event_type="m.room.message",
+            content={"body": "test", "msgtype": "m.text"},
         )
+        # Test that new delayed events are correctly ratelimited.
         channel = make_delayed_event_request()
         self.assertEqual(HTTPStatus.OK, channel.code, channel.result)
         channel = make_delayed_event_request()
@@ -2818,6 +3003,152 @@ class RoomDelayedEventTestCase(RoomBase):
         # Test that the new delayed events aren't ratelimited anymore.
         channel = make_delayed_event_request()
         self.assertEqual(HTTPStatus.OK, channel.code, channel.result)
+
+
+class RoomDelayedEventDedicatedEndpointTestCase(RoomDelayedEventTestCase):
+    """Tests the dedicated request endpoint for scheduling delayed events."""
+
+    invalid_delay_error_type = Codes.BAD_JSON
+
+    def make_delayed_event_request(
+        self,
+        *,
+        room_id: str,
+        delay: Duration,
+        event_type: str,
+        state_key: str | None = None,
+        content: JsonDict,
+        txn_id: str | None = None,
+    ) -> FakeChannel:
+        return self.make_request(
+            "PUT",
+            self.helper.build_delayed_event_request_path(
+                room_id=room_id,
+                event_type=event_type,
+                txn_id=txn_id,
+            ),
+            self.helper.build_delayed_event_request_body(
+                delay=delay,
+                state_key=state_key,
+                content=content,
+            ),
+        )
+
+    @unittest.override_config({"max_event_delay_duration": "24h"})
+    def test_delayed_event_with_content_at_top(self) -> None:
+        """Test that the dedicated endpoint fails with event content keys at the top level of the body."""
+        channel = self.make_request(
+            "PUT",
+            self.helper.build_delayed_event_request_path(
+                room_id=self.room_id,
+                event_type="m.room.message",
+            ),
+            content={
+                "delay_ms": 2000,
+                "body": "test",
+                "msgtype": "m.text",
+            },
+        )
+        self.assertEqual(HTTPStatus.BAD_REQUEST, channel.code, channel.result)
+        self.assertEqual(
+            Codes.MISSING_PARAM,
+            channel.json_body["errcode"],
+            channel.json_body,
+        )
+
+    @parameterized.expand(("delay_ms", "content"))
+    @unittest.override_config({"max_event_delay_duration": "24h"})
+    def test_delayed_event_with_missing_key(self, missing_key: str) -> None:
+        """Test that the dedicated endpoint fails with a body missing a required key."""
+        body = self.helper.build_delayed_event_request_body(
+            delay=Duration(milliseconds=2000),
+            content={"body": "test", "msgtype": "m.text"},
+        )
+        del body[missing_key]
+        channel = self.make_request(
+            "PUT",
+            self.helper.build_delayed_event_request_path(
+                room_id=self.room_id,
+                event_type="m.room.message",
+            ),
+            content=body,
+        )
+        self.assertEqual(HTTPStatus.BAD_REQUEST, channel.code, channel.result)
+        self.assertEqual(
+            Codes.MISSING_PARAM,
+            channel.json_body["errcode"],
+            channel.json_body,
+        )
+
+    @unittest.override_config({"max_event_delay_duration": "24h"})
+    def test_delayed_event_with_no_keys(self) -> None:
+        """Test that the dedicated endpoint fails with a body missing all required keys."""
+        channel = self.make_request(
+            "PUT",
+            self.helper.build_delayed_event_request_path(
+                room_id=self.room_id,
+                event_type="m.room.topic",
+            ),
+            {},
+        )
+        self.assertEqual(HTTPStatus.BAD_REQUEST, channel.code, channel.result)
+        self.assertEqual(
+            Codes.BAD_JSON,
+            channel.json_body["errcode"],
+            channel.json_body,
+        )
+
+    @unittest.override_config({"max_event_delay_duration": "24h"})
+    def test_delayed_event_with_null_state_key(self) -> None:
+        """
+        Test that the dedicated endpoint fails to schedule a message event
+        with a "state_key" of `None` in the request body.
+        """
+        body = self.helper.build_delayed_event_request_body(
+            delay=Duration(milliseconds=2000),
+            content={"body": "test", "msgtype": "m.text"},
+        )
+        body["state_key"] = None
+        channel = self.make_request(
+            "PUT",
+            self.helper.build_delayed_event_request_path(
+                room_id=self.room_id,
+                event_type="m.room.message",
+            ),
+            body,
+        )
+        self.assertEqual(HTTPStatus.BAD_REQUEST, channel.code, channel.result)
+        self.assertEqual(
+            Codes.BAD_JSON,
+            channel.json_body["errcode"],
+            channel.json_body,
+        )
+
+    @unittest.override_config({"max_event_delay_duration": "24h"})
+    def test_send_delayed_state_event_idempotent(self) -> None:
+        """
+        Test that repeated requests to schedule a delayed state event
+        with the same transaction ID are idempotent.
+        Note that only the dedicated endpoint can test this, as the one based on /state
+        does not support idempotent requests by using a transaction ID.
+        """
+        make_delayed_event_request = lambda: self.make_delayed_event_request(
+            room_id=self.room_id,
+            delay=Duration(milliseconds=2000),
+            event_type="m.room.topic",
+            state_key="",
+            content={"topic": "This is a topic"},
+            txn_id="txn_id_0",
+        )
+        channel = make_delayed_event_request()
+        self.assertEqual(HTTPStatus.OK, channel.code, channel.result)
+
+        delay_id = channel.json_body["delay_id"]
+
+        # Repeat the request, which reuses its txn_id
+        channel = make_delayed_event_request()
+        self.assertEqual(HTTPStatus.OK, channel.code, channel.result)
+        self.assertEqual(delay_id, channel.json_body.get("delay_id"))
 
 
 class RoomSearchTestCase(unittest.HomeserverTestCase):
@@ -3924,6 +4255,41 @@ class ContextTestCase(unittest.HomeserverTestCase):
             channel.json_body["errcode"], Codes.NOT_JSON, channel.json_body
         )
 
+    def test_out_of_band_membership_not_found(self) -> None:
+        """An out-of-band membership has no context but is served by `/event`."""
+        # Receive an invite over federation to a room this server is not in.
+        invite = make_test_pdu_event(
+            {
+                "type": EventTypes.Member,
+                "room_id": "!room:remote",
+                "sender": "@inviter:remote",
+                "state_key": self.user_id,
+                "content": {"membership": Membership.INVITE},
+            },
+            RoomVersions.V10,
+        )
+        self.get_success(
+            self.hs.get_federation_handler().on_invite_request(
+                origin="remote", event=invite, room_version=RoomVersions.V10
+            )
+        )
+
+        channel = self.make_request(
+            "GET",
+            f"/rooms/!room:remote/context/{invite.event_id}",
+            access_token=self.tok,
+        )
+        self.assertEqual(channel.code, HTTPStatus.NOT_FOUND, channel.json_body)
+        self.assertEqual(channel.json_body["errcode"], Codes.NOT_FOUND)
+
+        channel = self.make_request(
+            "GET",
+            f"/rooms/!room:remote/event/{invite.event_id}",
+            access_token=self.tok,
+        )
+        self.assertEqual(channel.code, HTTPStatus.OK, channel.json_body)
+        self.assertEqual(channel.json_body["event_id"], invite.event_id)
+
 
 class RoomAliasListTestCase(unittest.HomeserverTestCase):
     servlets = [
@@ -4358,6 +4724,37 @@ class ThreepidInviteTestCase(unittest.HomeserverTestCase):
         )
         self.assertEqual(channel.code, 400)
         self.assertEqual(channel.json_body["errcode"], "M_MISSING_PARAM")
+
+    def test_identity_server_error_is_proxied(self) -> None:
+        """
+        Test that an error response from the identity server's `/store-invite`
+        endpoint is returned to the client instead of a 500 error.
+        """
+        identity_handler = self.hs.get_identity_handler()
+        identity_handler.lookup_3pid = AsyncMock(  # type: ignore[method-assign]
+            return_value=None,
+        )
+        identity_handler._http_client.post_json_get_json = AsyncMock(  # type: ignore[method-assign]
+            side_effect=HttpResponseException(
+                400,
+                "Bad Request",
+                b'{"errcode": "M_THREEPID_IN_USE", "error": "Already invited"}',
+            )
+        )
+
+        channel = self.make_request(
+            method="POST",
+            path="/rooms/" + self.room_id + "/invite",
+            content={
+                "id_server": "example.com",
+                "id_access_token": "sometoken",
+                "medium": "email",
+                "address": "teresa@example.com",
+            },
+            access_token=self.tok,
+        )
+        self.assertEqual(channel.code, 400, channel.json_body)
+        self.assertEqual(channel.json_body["errcode"], Codes.THREEPID_IN_USE)
 
 
 class TimestampLookupTestCase(unittest.HomeserverTestCase):

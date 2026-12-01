@@ -66,6 +66,12 @@ MAX_AVATAR_URL_LEN = 1000
 MAX_CUSTOM_FIELD_LEN = 255
 UPDATE_JOIN_STATES_ACTION_NAME = "update_join_states"
 UPDATE_JOIN_STATES_LOCK_NAME = "update_join_states_lock"
+MSC4426_FIELDS = (
+    "m.status",
+    "m.call",
+    "org.matrix.msc4426.status",
+    "org.matrix.msc4426.call",
+)
 
 
 class ProfileHandler:
@@ -118,6 +124,33 @@ class ProfileHandler:
         self._set_profile_field_client = ReplicationProfileSetField.make_client(self.hs)
         self._profile_updates_writer_instance = self.hs.config.worker.writers.events[0]
 
+    async def get_locally_known_profiles(
+        self, *, user_ids: set[str], field_names: set[str] | None = None
+    ) -> dict[str, dict[str, JsonValue | dict[str, JsonValue]]]:
+        """
+        Get locally known profiles as a dictionary.
+
+        Similar to `get_profile`, but for several user IDs. Different to that
+        function in that using this will not trigger a fetch from remote
+        servers. This function will only return profile information on users
+        that we already have locally.
+
+        Basically, until https://github.com/matrix-org/matrix-spec-proposals/pull/4259
+        is implemented, this means local profiles only.
+
+        Args:
+            user_ids: Set of user IDs to fetch profile information for.
+            field_names: Optional set of field names to filter profile
+                information on.
+
+        Returns:
+            A dictionary of JSON dictionaries.
+        """
+        return await self.store.get_profile_data_for_users(
+            user_ids=user_ids,
+            field_names=field_names,
+        )
+
     async def get_profile(self, user_id: str, ignore_backoff: bool = True) -> JsonDict:
         """
         Get a user's profile as a JSON dictionary.
@@ -161,6 +194,17 @@ class ProfileHandler:
                     args={"user_id": user_id},
                     ignore_backoff=ignore_backoff,
                 )
+
+                # Strip out MSC4426 User Status fields as we currently don't have support
+                # for federating these. Without this, clients will cache stale data
+                # of user status fields they may receive through a federated profile
+                # fetch. Until we start delivering profile fields for remote users in
+                # the sync stream, like we do for local users, we should strip these
+                # profile fields away to avoid confusing users.
+                # TODO: remove when profile fields are pushed over federation and the
+                # profile updates stream is adjusted to deliver remote profile fields.
+                for key in MSC4426_FIELDS:
+                    result.pop(key, None)
                 return result
             except RequestSendFailed as e:
                 raise SynapseError(502, "Failed to fetch profile") from e
@@ -613,6 +657,16 @@ class ProfileHandler:
 
             return field_value
         else:
+            # Strip out MSC4426 User Status fields as we currently don't have support
+            # for federating these. Without this, clients will cache stale data
+            # of user status fields they may receive through a federated profile field
+            # fetch. Until we start delivering profile fields for remote users in
+            # the sync stream, like we do for local users, we should strip these
+            # profile fields away to avoid confusing users.
+            # TODO: remove when profile fields are pushed over federation and the
+            # profile updates stream is adjusted to deliver remote profile fields.
+            if field_name in MSC4426_FIELDS:
+                raise SynapseError(404, "Profile was not found", Codes.NOT_FOUND)
             try:
                 result = await self.federation.make_query(
                     destination=target_user.domain,
@@ -1029,3 +1083,37 @@ class ProfileHandler:
                 # so we act as if we couldn't find the profile.
                 raise SynapseError(403, "Profile isn't available", Codes.FORBIDDEN)
             raise
+
+    async def check_profile_query_allowed_for_users(
+        self,
+        target_users: set[str],
+        requester: UserID,
+    ) -> set[str]:
+        """Checks whether a profile query is allowed for a list of users. If the
+        'limit_profile_requests_to_users_who_share_rooms' config flag is set to
+        True, the query is only allowed if the two users share a room.
+
+        Returns a list of users that this requester is allowed to query, dropping
+        any from the passed in list that cannot be queried.
+
+        Args:
+            target_users: The owners of the queried profiles.
+            requester: The user querying for the profile.
+        """
+        if not target_users:
+            return set()
+
+        if not self.hs.config.server.limit_profile_requests_to_users_who_share_rooms:
+            return target_users
+
+        requester_id = requester.to_string()
+        other_user_ids = target_users - {requester_id}
+
+        allowed = await self.store.do_users_share_a_room(
+            user_id=requester_id,
+            other_user_ids=list(other_user_ids),
+        )
+        if requester_id in target_users:
+            # Always allow the user to query their own profile
+            allowed.add(requester_id)
+        return allowed

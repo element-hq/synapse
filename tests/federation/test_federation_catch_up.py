@@ -1,4 +1,3 @@
-import sqlite3
 from typing import Callable, Collection
 from unittest import mock
 from unittest.mock import Mock
@@ -24,7 +23,6 @@ from synapse.util.retryutils import NotRetryingDestination
 
 from tests.test_utils import event_injection
 from tests.unittest import FederatingHomeserverTestCase
-from tests.utils import USE_POSTGRES_FOR_TESTS
 
 
 class _FederationCatchUpTestCaseBase(FederatingHomeserverTestCase):
@@ -610,9 +608,6 @@ class FederationStickyEventCatchUpTestCase(_FederationCatchUpTestCaseBase):
     Tests for the catch-up of backlogged sticky events over federation.
     """
 
-    if not USE_POSTGRES_FOR_TESTS and sqlite3.sqlite_version_info < (3, 40, 0):
-        skip = f"SQLite version is too old to support sticky events: {sqlite3.sqlite_version_info} (See https://github.com/element-hq/synapse/issues/19428)"
-
     def default_config(self) -> JsonDict:
         config = super().default_config()
         config["experimental_features"] = {"msc4354_enabled": True}
@@ -946,3 +941,29 @@ class FederationStickyEventCatchUpTestCase(_FederationCatchUpTestCaseBase):
         transaction = self.run_transaction(per_dest_queue)
         assert transaction is not None
         self.assertEqual([pdu.event_id for pdu in transaction.pdus], [sticky_id])
+
+    def test_historical_sticky_events_sent_to_newly_joined_server(self) -> None:
+        """
+        Tests that historical sticky events are sent (via Federation `/send`) to a newly-joined server.
+        """
+        self.register_user("u1", "you the one")
+        u1_token = self.login("u1", "you the one")
+        room_id = self.helper.create_room_as("u1", tok=u1_token)
+        self._send_sticky(room_id, "sticky before join", u1_token)
+
+        # (Sanity-check) The federation sender does nothing because the server isn't joined the the room
+        # Advance so that the federation sender wakes up and has chance to send something (if it was going to).
+        self.reactor.advance(0)
+        self.assertEqual(self.pdus, [])
+
+        # host2 joins the room
+        self.get_success(
+            event_injection.inject_member_event(self.hs, room_id, "@user:host2", "join")
+        )
+
+        # The event is sent to the newly joined server via /send
+        # (PDUs don't carry an `event_id` in room v3+, so match on content)
+        self.assertEqual(
+            [pdu["content"].get("body") for pdu in self.pdus],
+            ["sticky before join"],
+        )
