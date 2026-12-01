@@ -47,22 +47,21 @@
 //! execution of a new statement. (Generally this is not an issue as Synapse
 //! will read the result set before executing a new statement).
 
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
-
-use futures::StreamExt;
-use pyo3::{
-    exceptions::PyRuntimeError,
-    prelude::*,
-    types::{PyInt, PyTuple},
+use std::{
+    future::Future,
+    sync::{Arc, Mutex, MutexGuard, TryLockError},
 };
+
+use futures::{future::BoxFuture, FutureExt, StreamExt};
+use pyo3::{exceptions::PyRuntimeError, prelude::*, types::PyTuple};
 use tokio::runtime::Handle;
-use tokio_postgres::{error::Severity, Client};
+use tokio_postgres::{error::Severity, Client, Row};
 
 use crate::database::postgres::{
     cursor_state::CursorQueryState,
-    helpers::{BlockingPostgres, BlockingPostgresResult},
+    helpers::BlockingPostgres,
     pg_err_to_py,
-    value::PgValue,
+    value::{pg_row_to_py, PgValue},
 };
 
 /// The state of a Postgres transaction for a connection.
@@ -136,9 +135,15 @@ impl ConnInner {
     /// statement failed on the server, or its remaining rows went unread along
     /// with any error among them. In both cases the transaction isn't safe to
     /// commit.
-    fn on_state<R>(&mut self, f: impl FnOnce(&mut CursorQueryState) -> PyResult<R>) -> PyResult<R> {
+    async fn on_state<'a, R, Fut>(
+        &'a mut self,
+        f: impl FnOnce(&'a mut CursorQueryState) -> Fut,
+    ) -> PyResult<R>
+    where
+        Fut: Future<Output = PyResult<R>>,
+    {
         let was_active = matches!(self.state, CursorQueryState::Active { .. });
-        let result = f(&mut self.state);
+        let result = f(&mut self.state).await;
         if result.is_err() && was_active && self.txn_state == TransactionState::Open {
             self.txn_state = TransactionState::Aborted;
         }
@@ -186,21 +191,90 @@ impl Connection {
         }
     }
 
+    /// End the current transaction. See [`ConnInner::end_txn`].
+    fn end_txn(&self, py: Python<'_>, commit: bool) -> PyResult<()> {
+        let mut inner = self.lock()?;
+        inner.end_txn(commit).block_on(py, &self.handle)
+    }
+}
+
+impl ConnInner {
+    /// Run `query` for cursor `id`, which then owns the result set.
+    async fn execute(&mut self, id: u64, query: &str, params: Vec<PgValue>) -> PyResult<()> {
+        // Clear any current owning cursor as we invalidate the result set.
+        self.owner = None;
+
+        // Drain the previous result set. This may raise an exception if the
+        // previous query failed and the caller dropped the result set without
+        // reading it.
+        self.on_state(|state| state.close()).await?;
+
+        // If the transaction is aborted, no further statements will
+        // successfully execute until the transaction is rolled back.
+        if TransactionState::Aborted == self.txn_state {
+            return Err(PyRuntimeError::new_err("the transaction was aborted"));
+        }
+
+        // Start a transaction if necessary.
+        if !self.autocommit && self.txn_state == TransactionState::Idle {
+            self.client()?
+                .batch_execute("BEGIN")
+                .await
+                .map_err(pg_err_to_py)?;
+            self.txn_state = TransactionState::Open;
+        }
+
+        // Prepare the statement for execution.
+        let statement = self
+            .client()?
+            .prepare(query)
+            .await
+            .map_err(|err| self.statement_err(err))?;
+
+        // Execute the statement with the provided parameters.
+        let stream = self
+            .client()?
+            .query_raw(&statement, params)
+            .await
+            .map_err(|err| self.statement_err(err))?;
+
+        // The column names are kept for PEP-249's `Cursor.description`.
+        let description = statement
+            .columns()
+            .iter()
+            .map(|c| c.name().to_string())
+            .collect::<Vec<_>>();
+        let returns_rows = !description.is_empty();
+
+        self.state
+            .on_query_start(Box::pin(stream.fuse()), description)?;
+
+        // A statement with no result columns has no rows to fetch (e.g. an
+        // INSERT). We close the state immediately so that any errors from the
+        // statement are raised now.
+        if !returns_rows {
+            self.on_state(|state| state.close()).await?;
+        }
+
+        // The result set is ready to be read by this cursor.
+        self.owner = Some(id);
+
+        Ok(())
+    }
+
     /// End the current transaction, if one is open.
     ///
     /// A `commit` of an aborted transaction, or one whose final drain fails,
     /// rolls back and raises instead.
-    fn end_txn(&self, py: Python<'_>, commit: bool) -> PyResult<()> {
-        let mut inner = self.lock()?;
-
+    async fn end_txn(&mut self, commit: bool) -> PyResult<()> {
         // Clear any current owning cursor as we invalidate the result set.
-        inner.owner = None;
+        self.owner = None;
 
         // Always close the cursor, regardless of transaction state.
-        let drained = inner.state.close(py);
+        let drained = self.state.close().await;
 
         // If there is no active transaction, we can return early.
-        if inner.txn_state == TransactionState::Idle {
+        if self.txn_state == TransactionState::Idle {
             // Report any errors from closing the cursor if we're committing.
             // This ensures the caller sees any pending errors rather than
             // thinking the queries succeeded.
@@ -209,7 +283,7 @@ impl Connection {
             }
 
             // This will raise an error if the connection was already closed.
-            inner.client()?;
+            self.client()?;
 
             return Ok(());
         }
@@ -228,7 +302,7 @@ impl Connection {
             // and report the error.
             stmt = "ROLLBACK";
             our_err = Some(drain_err);
-        } else if inner.txn_state == TransactionState::Aborted {
+        } else if self.txn_state == TransactionState::Aborted {
             // The transaction is already aborted, so we can't commit it. The
             // actual error reason should have been previously reported to the
             // caller.
@@ -244,14 +318,11 @@ impl Connection {
         // Use `batch_execute` to run the statement. It uses fewer round trips
         // than `execute`, and immediately returns any errors without requiring
         // reading the result stream.
-        let result = inner
-            .client()?
-            .batch_execute(stmt)
-            .block_on(py, &self.handle);
+        let result = self.client()?.batch_execute(stmt).await;
 
         match result {
             Ok(()) => {
-                inner.txn_state = TransactionState::Idle;
+                self.txn_state = TransactionState::Idle;
                 our_err.map_or(Ok(()), Err)
             }
             Err(err) => {
@@ -262,11 +333,11 @@ impl Connection {
                     .as_db_error()
                     .is_some_and(|e| e.parsed_severity() == Some(Severity::Error));
                 if session_ok {
-                    inner.txn_state = TransactionState::Idle;
+                    self.txn_state = TransactionState::Idle;
                 } else {
                     // Close the connection as the connection is in an unknown
                     // state.
-                    inner.close();
+                    self.close();
                 }
                 // Report the error that turned this into a `ROLLBACK`. A
                 // failed drain, for example from a closed socket, is often why
@@ -351,7 +422,14 @@ impl Cursor {
     /// Run `f` on this cursor's result set, with the connection locked.
     ///
     /// Errors if the current result set isn't this cursor's.
-    fn with_state<R>(&self, f: impl FnOnce(&mut CursorQueryState) -> PyResult<R>) -> PyResult<R> {
+    fn with_state<R>(
+        &self,
+        py: Python<'_>,
+        f: impl FnOnce(&mut CursorQueryState) -> BoxFuture<'_, PyResult<R>> + Send,
+    ) -> PyResult<R>
+    where
+        R: Send,
+    {
         let mut inner = self.connection.lock()?;
         if inner.owner != Some(self.id) {
             // A closed connection has no owner, so report that first.
@@ -361,8 +439,13 @@ impl Cursor {
                  failed, or another cursor's execute has replaced it",
             ));
         }
-        inner.on_state(f)
+        inner.on_state(f).block_on(py, &self.connection.handle)
     }
+}
+
+/// Convert a list of rows to Python tuples.
+fn rows_to_py<'py>(py: Python<'py>, rows: Vec<Row>) -> PyResult<Vec<Bound<'py, PyTuple>>> {
+    rows.iter().map(|row| pg_row_to_py(py, row)).collect()
 }
 
 #[pymethods]
@@ -371,79 +454,23 @@ impl Cursor {
     /// ... placeholders.
     #[pyo3(signature = (query, params = None))]
     fn execute(&self, py: Python<'_>, query: &str, params: Option<Vec<PgValue>>) -> PyResult<()> {
-        let handle = &self.connection.handle;
         let mut inner = self.connection.lock()?;
-
-        // Clear any current owning cursor as we invalidate the result set.
-        inner.owner = None;
-
-        // Drain the previous result set. This may raise an exception if the
-        // previous query failed and the caller dropped the result set without
-        // reading it.
-        inner.on_state(|state| state.close(py))?;
-
-        // If the transaction is aborted, no further statements will
-        // successfully execute until the transaction is rolled back.
-        if TransactionState::Aborted == inner.txn_state {
-            return Err(PyRuntimeError::new_err("the transaction was aborted"));
-        }
-
-        // Start a transaction if necessary.
-        if !inner.autocommit && inner.txn_state == TransactionState::Idle {
-            inner
-                .client()?
-                .batch_execute("BEGIN")
-                .block_on_pg_result(py, handle)?;
-            inner.txn_state = TransactionState::Open;
-        }
-
-        // Prepare the statement for execution.
-        let statement = inner
-            .client()?
-            .prepare(query)
-            .block_on(py, handle)
-            .map_err(|err| inner.statement_err(err))?;
-
-        // Execute the statement with the provided parameters.
-        let stream = inner
-            .client()?
-            .query_raw(&statement, params.unwrap_or_default())
-            .block_on(py, handle)
-            .map_err(|err| inner.statement_err(err))?;
-
-        // The column names are kept for PEP-249's `Cursor.description`.
-        let description = statement
-            .columns()
-            .iter()
-            .map(|c| c.name().to_string())
-            .collect::<Vec<_>>();
-        let returns_rows = !description.is_empty();
-
+        let params = params.unwrap_or_default();
         inner
-            .state
-            .on_query_start(Box::pin(stream.fuse()), description, handle.clone())?;
-
-        // A statement with no result columns has no rows to fetch (e.g. an
-        // INSERT). We close the state immediately so that any errors from the
-        // statement are raised now.
-        if !returns_rows {
-            inner.on_state(|state| state.close(py))?;
-        }
-
-        // The result set is ready to be read by this cursor.
-        inner.owner = Some(self.id);
-
-        Ok(())
+            .execute(self.id, query, params)
+            .block_on(py, &self.connection.handle)
     }
 
     /// Return the next row of the current result set, or `None` if exhausted.
     fn fetch_one<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
-        self.with_state(|state| state.fetch_one(py))
+        let row = self.with_state(py, |state| state.fetch_one().boxed())?;
+        row.map(|row| pg_row_to_py(py, &row)).transpose()
     }
 
     /// Return all remaining rows of the current result set.
     fn fetch_all<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyTuple>>> {
-        self.with_state(|state| state.fetch_all(py))
+        let rows = self.with_state(py, |state| state.fetch_all().boxed())?;
+        rows_to_py(py, rows)
     }
 
     /// Fetch the next batch of rows.
@@ -461,7 +488,8 @@ impl Cursor {
         py: Python<'py>,
         capacity: usize,
     ) -> PyResult<Vec<Bound<'py, PyTuple>>> {
-        self.with_state(|state| state.fetch_next_batch(py, capacity))
+        let rows = self.with_state(py, move |state| state.fetch_next_batch(capacity).boxed())?;
+        rows_to_py(py, rows)
     }
 
     /// Return the affected-row count.
@@ -470,8 +498,8 @@ impl Cursor {
     /// that the caller cannot call the `fetch_*` methods afterwards, and must
     /// only call `rowcount` after fetching any needed rows.
     #[getter]
-    fn rowcount<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyInt>> {
-        self.with_state(|state| state.rowcount(py))
+    fn rowcount(&self, py: Python<'_>) -> PyResult<i64> {
+        self.with_state(py, |state| state.rowcount().boxed())
     }
 
     /// Close the cursor, draining its result set and raising any error the
@@ -479,7 +507,9 @@ impl Cursor {
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         let mut inner = self.connection.lock()?;
         if inner.owner == Some(self.id) {
-            inner.on_state(|state| state.close(py))?;
+            inner
+                .on_state(|state| state.close())
+                .block_on(py, &self.connection.handle)?;
         }
         Ok(())
     }
