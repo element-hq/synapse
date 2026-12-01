@@ -372,6 +372,92 @@ class FilterEventsForServerStickyEventsTestCase(HomeserverTestCase):
         self.reactor.advance(Duration(hours=1).as_secs())
         self.assertEqual(filter_for_remote(), [])
 
+    def test_sticky_events_from_erased_senders_not_visible(self) -> None:
+        """
+        Tests that the sticky event exemption from history visibility does not
+        override the filtering of events whose sender has been erased.
+        """
+        self.register_user("resident", "password")
+        resident_tok = self.login("resident", "password")
+        erased_user_id = self.register_user("erased", "password")
+        erased_tok = self.login("erased", "password")
+
+        room_id = self.helper.create_room_as(
+            "resident", tok=resident_tok, is_public=True
+        )
+        self.helper.join(room_id, erased_user_id, tok=erased_tok)
+        self.helper.send_state(
+            room_id,
+            "m.room.history_visibility",
+            body={"history_visibility": "joined"},
+            tok=resident_tok,
+        )
+
+        # Send a sticky event from each of the two users
+        unerased_sticky_event_id = self.helper.send_sticky_event(
+            room_id,
+            type=EventTypes.Message,
+            content={"body": "unerased sticky", "msgtype": "m.text"},
+            duration=Duration(hours=1),
+            tok=resident_tok,
+        )["event_id"]
+        erased_sticky_event_id = self.helper.send_sticky_event(
+            room_id,
+            type=EventTypes.Message,
+            content={"body": "erased sticky", "msgtype": "m.text"},
+            duration=Duration(hours=1),
+            tok=erased_tok,
+        )["event_id"]
+
+        # One of the users gets erased
+        self.get_success(self.hs.get_datastores().main.mark_user_erased(erased_user_id))
+
+        # Now a user on a remote server joins
+        self.get_success(
+            inject_member_event(self.hs, room_id, "@joiner:remote", "join")
+        )
+
+        events = self.get_success(
+            self.hs.get_datastores().main.get_events_as_list(
+                [unerased_sticky_event_id, erased_sticky_event_id]
+            )
+        )
+
+        # Without redaction, the erased user's sticky event is omitted
+        filtered = self.get_success(
+            filter_events_for_server(
+                self.hs.get_storage_controllers(),
+                self.clock,
+                "remote",
+                "test",
+                events,
+                redact=False,
+                filter_out_erased_senders=True,
+                filter_out_remote_partial_state_events=True,
+            )
+        )
+        self.assertEqual([e.event_id for e in filtered], [unerased_sticky_event_id])
+
+        # With redaction, the erased user's sticky event is pruned
+        filtered = self.get_success(
+            filter_events_for_server(
+                self.hs.get_storage_controllers(),
+                self.clock,
+                "remote",
+                "test",
+                events,
+                redact=True,
+                filter_out_erased_senders=True,
+                filter_out_remote_partial_state_events=True,
+            )
+        )
+        self.assertEqual(
+            [e.event_id for e in filtered],
+            [unerased_sticky_event_id, erased_sticky_event_id],
+        )
+        self.assertEqual(filtered[0].content["body"], "unerased sticky")
+        self.assertNotIn("body", filtered[1].content)
+
 
 class FilterEventsForServerAdminsTestCase(HomeserverTestCase):
     servlets = [
