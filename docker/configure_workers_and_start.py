@@ -184,6 +184,7 @@ WORKERS_CONFIG: dict[str, dict[str, Any]] = {
             "^/_matrix/client/(api/v1|r0|v3|unstable)/devices(/|$)",
             "^/_matrix/client/(r0|v3)/delete_devices$",
             "^/_matrix/client/versions$",
+            "^/_matrix/client/(v1|unstable/org.matrix.msc2965)/auth_metadata$",
             "^/_matrix/client/(api/v1|r0|v3|unstable)/voip/turnServer$",
             "^/_matrix/client/(r0|v3|unstable)/register$",
             "^/_matrix/client/(r0|v3|unstable)/register/available$",
@@ -199,10 +200,14 @@ WORKERS_CONFIG: dict[str, dict[str, Any]] = {
             "^/_matrix/client/(api/v1|r0|v3|unstable)/directory/room/.*$",
             "^/_matrix/client/(r0|v3|unstable)/capabilities$",
             "^/_matrix/client/(r0|v3|unstable)/notifications$",
+            "^/_matrix/client/(v1|unstable/org.matrix.msc4143)/rtc/transports$",
+            "^/_matrix/client/(v1|unstable/io.element.msc4195)/rtc/livekit/(get_token|delegate_delayed_leave)$",
             "^/_matrix/client/(api/v1|r0|v3|unstable)/keys/upload",
             "^/_matrix/client/(api/v1|r0|v3|unstable)/keys/device_signing/upload$",
             "^/_matrix/client/(api/v1|r0|v3|unstable)/keys/signatures/upload$",
-            "^/_matrix/client/unstable/org.matrix.msc4140/delayed_events(/.*/restart)?$",
+            "^/_matrix/client/unstable/org.matrix.msc4140/delayed_events(/[^/]+(/restart)?)?$",
+            "^/_matrix/client/unstable/org.matrix.msc4140/rooms/.*/delayed_event/",
+            "^/_matrix/client/unstable/org.matrix.msc4536/profile/query$",
         ],
         "shared_extra_conf": {},
         "worker_extra_conf": "",
@@ -232,6 +237,7 @@ WORKERS_CONFIG: dict[str, dict[str, Any]] = {
             "^/_matrix/federation/(v1|v2)/exchange_third_party_invite/",
             "^/_matrix/federation/(v1|v2)/user/devices/",
             "^/_matrix/federation/(v1|v2)/get_groups_publicised$",
+            "^/_matrix/federation/(v1|unstable/io.element.msc4195)/rtc/livekit/get_token$",
             "^/_matrix/key/v2/query",
         ],
         "shared_extra_conf": {},
@@ -1080,14 +1086,21 @@ def generate_worker_files(
     # Determine the load-balancing upstreams to configure
     nginx_upstream_config = ""
     for upstream_worker_base_name, upstream_worker_ports in nginx_upstreams.items():
+        # We use `max_fails=0` to prevent nginx from marking an upstream as unavailable
+        # after it fails to contact the Synapse worker. Otherwise, if nginx sees a
+        # Synapse worker as unavailable once, it will be marked as unavailable for 10
+        # seconds (`fail_timeout` default).
+        #
+        # This is necessary because we use `COMPLEMENT_ENABLE_DIRTY_RUNS` (re-uses
+        # deployments/homeservers) and we don't want any cross-test pollution from
+        # stopping/starting homeservers.
         body = ""
         if using_unix_sockets:
             for port in upstream_worker_ports:
-                body += f"    server unix:/run/worker.{port};\n"
-
+                body += f"    server unix:/run/worker.{port}    max_fails=0;\n"
         else:
             for port in upstream_worker_ports:
-                body += f"    server localhost:{port};\n"
+                body += f"    server localhost:{port}           max_fails=0;\n"
 
         # Add to the list of configured upstreams
         nginx_upstream_config += NGINX_UPSTREAM_CONFIG_BLOCK.format(

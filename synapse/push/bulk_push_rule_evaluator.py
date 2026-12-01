@@ -51,7 +51,7 @@ from synapse.storage.databases.main.roommember import EventIdMembership
 from synapse.storage.invite_rule import InviteRule
 from synapse.storage.roommember import ProfileInfo
 from synapse.synapse_rust.push import FilteredPushRules, PushRuleEvaluator
-from synapse.types import JsonValue
+from synapse.types import JsonMapping, JsonValue
 from synapse.types.state import StateFilter
 from synapse.util import unwrapFirstError
 from synapse.util.async_helpers import gather_results
@@ -143,7 +143,7 @@ class BulkPushRuleEvaluator:
             cache_type="cache",
             cache_name="room_push_rule_cache",
             cache=[],  # Meaningless size, as this isn't a cache that stores values,
-            resizable=False,
+            resizable_cache=None,
             server_name=self.server_name,
         )
 
@@ -188,11 +188,13 @@ class BulkPushRuleEvaluator:
 
             local_users = await self.store.get_local_users_in_room(event.room_id)
 
-        # Filter out appservice users.
+        # Filter out the sender, as we never notify a user about their own
+        # actions (see `_action_for_event_by_user`), and appservice users.
         local_users = [
             u
             for u in local_users
-            if not self.store.get_if_app_services_interested_in_user(u)
+            if u != event.sender
+            and not self.store.get_if_app_services_interested_in_user(u)
         ]
 
         # if this event is an invite event, we may need to run rules for the user
@@ -231,7 +233,7 @@ class BulkPushRuleEvaluator:
         event: EventBase,
         context: EventContext,
         event_id_to_event: Mapping[str, EventBase],
-    ) -> tuple[dict, int | None]:
+    ) -> tuple[JsonMapping, int | None]:
         """
         Given an event and an event context, get the power level event relevant to the event
         and the power level of the sender of the event.
@@ -388,6 +390,11 @@ class BulkPushRuleEvaluator:
             count_as_unread = _should_count_as_unread(event, context)
 
         rules_by_user = await self._get_rules_for_event(event)
+        if not rules_by_user:
+            # There are no local users (other than the sender) who could be
+            # notified about this event, so there is nothing to calculate.
+            return
+
         actions_by_user: dict[str, Collection[Mapping | str]] = {}
 
         # Gather a bunch of info in parallel.
@@ -485,9 +492,6 @@ class BulkPushRuleEvaluator:
             )
 
         for uid, rules in rules_by_user.items():
-            if event.sender == uid:
-                continue
-
             display_name = None
             profile = profiles.get(uid)
             if profile:

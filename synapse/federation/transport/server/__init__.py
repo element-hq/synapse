@@ -24,6 +24,7 @@ import logging
 from typing import TYPE_CHECKING, Iterable, Literal
 
 from synapse.api.errors import FederationDeniedError, SynapseError
+from synapse.federation.transport.server import appservice_proxy
 from synapse.federation.transport.server._base import (
     Authenticator,
     BaseFederationServlet,
@@ -31,6 +32,7 @@ from synapse.federation.transport.server._base import (
 from synapse.federation.transport.server.federation import (
     FEDERATION_SERVLET_CLASSES,
     FederationAccountStatusServlet,
+    FederationMatrixRtcLiveKitGetTokenServlet,
     FederationMediaDownloadServlet,
     FederationMediaThumbnailServlet,
     FederationUnstableClientKeysClaimServlet,
@@ -334,9 +336,20 @@ def register_servlets(
             ):
                 continue
 
+            # An application service that proxies the LiveKit endpoints takes
+            # precedence over the default implementation.
+            if (
+                issubclass(servletclass, FederationMatrixRtcLiveKitGetTokenServlet)
+                and hs.config.matrix_rtc.livekit_proxied_to_appservice
+            ):
+                continue
+
             servletclass(
                 hs=hs,
                 authenticator=authenticator,
                 ratelimiter=ratelimiter,
                 server_name=hs.hostname,
             ).register(resource)
+
+    if "federation" in servlet_groups:
+        appservice_proxy.register_servlets(hs, resource, authenticator, ratelimiter)

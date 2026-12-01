@@ -21,7 +21,7 @@ import attr
 from prometheus_client import Histogram
 from typing_extensions import assert_never
 
-from synapse.api.constants import Direction, EventTypes, Membership
+from synapse.api.constants import Direction, EventTypes, Membership, StickyEvent
 from synapse.events import EventBase
 from synapse.events.utils import FilteredEvent, strip_event
 from synapse.handlers.relations import BundledAggregations
@@ -47,6 +47,7 @@ from synapse.storage.roommember import (
     MemberSummary,
 )
 from synapse.types import (
+    Absent,
     JsonDict,
     MutableStateMap,
     PersistedEventPosition,
@@ -57,6 +58,7 @@ from synapse.types import (
     StrCollection,
     StreamKeyType,
     StreamToken,
+    StrictJsonMapping,
 )
 from synapse.types.handlers import SLIDING_SYNC_DEFAULT_BUMP_EVENT_TYPES
 from synapse.types.handlers.sliding_sync import (
@@ -150,6 +152,23 @@ class SlidingSyncHandler:
         # events or future events if the user is nefariously, manually modifying the
         # token.
         if from_token is not None:
+            # Work around a bug where older Synapse versions gave out tokens "from the
+            # future", i.e. that are ahead of the tokens persisted in the DB. This could
+            # also happen if a user is intentionally messing with the token so this also
+            # acts as sanitization/validation.
+            #
+            # If the token has positions ahead of our persisted positions in the
+            # database (invalid), then we simply use our max persisted position (recover
+            # gracefully); instead of waiting for a position that may never come around.
+            #
+            # FIXME: For Sliding Sync, instead of bounding the token, we should detect
+            # the invalid future position and raise a `M_UNKNOWN_POS` error.
+            from_token = SlidingSyncStreamToken(
+                stream_token=await self.event_sources.bound_future_token(
+                    from_token.stream_token
+                ),
+                connection_position=from_token.connection_position,
+            )
             # We need to make sure this worker has caught up with the token. If
             # this returns false, it means we timed out waiting, and we should
             # just return an empty response.
@@ -196,6 +215,13 @@ class SlidingSyncHandler:
             sync_config.user.to_string(),
             timeout_ms,
             current_sync_callback,
+            # We *wait* from `now_token` as we have already computed the sync
+            # response up to `now_token` above, so as a minor optimization, we
+            # can wait for something new to arrive after `now_token`.
+            #
+            # We still generate the sync response using `from_token` in the
+            # callback above though, as to generate the correct response it
+            # needs to know the "real" `from_token`.
             from_token=now_token,
         )
         did_wait = True
@@ -263,11 +289,19 @@ class SlidingSyncHandler:
 
         lists = interested_rooms.lists
         relevant_room_map = interested_rooms.relevant_room_map
-        all_rooms = interested_rooms.all_rooms
         room_membership_for_user_map = interested_rooms.room_membership_for_user_map
         relevant_rooms_to_send_map = interested_rooms.relevant_rooms_to_send_map
 
         # Fetch room data
+        #
+        # This includes the results for all of the rooms we computed, i.e. the rooms
+        # that *probably* have updates (see `_filter_relevant_rooms_to_send(...)`),
+        # including those that turn out not to have any. Whether a room is actually
+        # returned in the response is up to `bool(room_result)`.
+        #
+        # Rooms in scope for the sticky events extension (MSC4480) are among them,
+        # as we fetch their sticky events alongside the rest of the room data. Those
+        # are surfaced via the extension even if the room itself has no updates.
         rooms: dict[str, SlidingSyncResult.RoomResult] = {}
 
         new_connection_state = previous_connection_state.get_mutable()
@@ -291,9 +325,7 @@ class SlidingSyncHandler:
                 is_dm=room_id in interested_rooms.dm_room_ids,
             )
 
-            # Filter out empty room results during incremental sync
-            if room_sync_result or not from_token:
-                rooms[room_id] = room_sync_result
+            rooms[room_id] = room_sync_result
 
         if relevant_rooms_to_send_map:
             with start_active_span("sliding_sync.generate_room_entries"):
@@ -326,7 +358,7 @@ class SlidingSyncHandler:
             if from_token:
                 # The set of rooms that the client (may) care about, but aren't
                 # in any list range (or subscribed to).
-                missing_rooms = all_rooms - relevant_room_map.keys()
+                missing_rooms = interested_rooms.all_rooms - relevant_room_map.keys()
 
                 # We now just go and try fetching any events in the above rooms
                 # to see if anything has happened since the `from_token`.
@@ -820,6 +852,21 @@ class SlidingSyncHandler:
                 StreamKeyType.ROOM, new_room_key
             )
 
+        # Fetch the sticky events for the sticky events extension here, alongside the
+        # timeline, as their senders count as timeline senders when lazy-loading room
+        # members (MSC4480).
+        sticky_events: list[FilteredEvent] | None = None
+        if room_sync_config.sticky_events:
+            sticky_events = await self._get_sticky_events_for_room(
+                sync_config=sync_config,
+                previous_connection_state=previous_connection_state,
+                new_connection_state=new_connection_state,
+                room_id=room_id,
+                initial=initial,
+                from_token=from_token,
+                to_token=to_token,
+            )
+
         # Figure out any stripped state events for invite/knocks. This allows the
         # potential joiner to identify the room.
         stripped_state: list[JsonDict] = []
@@ -859,20 +906,10 @@ class SlidingSyncHandler:
         # For incremental syncs, we can do this first to determine if something relevant
         # has changed and strategically avoid fetching other costly things.
         room_state_delta_id_map: MutableStateMap[str] = {}
-        name_event_id: str | None = None
         membership_changed = False
         name_changed = False
         avatar_changed = False
-        if initial:
-            # Check whether the room has a name set
-            name_state_ids = await self.get_current_state_ids_at(
-                room_id=room_id,
-                room_membership_for_user_at_to_token=room_membership_for_user_at_to_token,
-                state_filter=StateFilter.from_types([(EventTypes.Name, "")]),
-                to_token=to_token,
-            )
-            name_event_id = name_state_ids.get((EventTypes.Name, ""))
-        else:
+        if not initial:
             assert from_bound is not None
 
             # TODO: Limit the number of state events we're about to send down
@@ -920,6 +957,30 @@ class SlidingSyncHandler:
                 ):
                     avatar_changed = True
 
+        # If a room has an m.room.name event with an absent, null, or empty
+        # name field, it should be treated the same as a room with no
+        # m.room.name event.
+        # https://spec.matrix.org/v1.17/client-server-api/#mroomname
+        #
+        # TODO: Should we also check for `EventTypes.CanonicalAlias`
+        # (`m.room.canonical_alias`) as a fallback for the room name? see
+        # https://github.com/matrix-org/matrix-spec-proposals/pull/4186/changes#r2860107511
+        room_name: str | None = None
+        if initial or name_changed:
+            # Check whether the room has a name set
+            name_states = await self.get_current_state_at(
+                room_id=room_id,
+                room_membership_for_user_at_to_token=room_membership_for_user_at_to_token,
+                state_filter=StateFilter.from_types([(EventTypes.Name, "")]),
+                to_token=to_token,
+            )
+            name_event = name_states.get((EventTypes.Name, ""))
+            if name_event is not None:
+                name_event_content: StrictJsonMapping = name_event.content
+                unchecked_room_name = name_event_content.get("name")
+                if isinstance(unchecked_room_name, str):
+                    room_name = unchecked_room_name
+
         # We only need the room summary for calculating heroes, however if we do
         # fetch it then we can use it to calculate `joined_count` and
         # `invited_count`.
@@ -936,12 +997,13 @@ class SlidingSyncHandler:
         hero_user_ids: list[str] = []
         # TODO: Should we also check for `EventTypes.CanonicalAlias`
         # (`m.room.canonical_alias`) as a fallback for the room name? see
-        # https://github.com/matrix-org/matrix-spec-proposals/pull/3575#discussion_r1671260153
+        # https://github.com/matrix-org/matrix-spec-proposals/pull/4186/changes#r2860107511
         #
-        # We need to fetch the `heroes` if the room name is not set. But we only need to
-        # get them on initial syncs (or the first time we send down the room) or if the
+        # We need to fetch the `heroes` if the room name is not set (taking
+        # care to treat an empty string as unset). But we only need to get them
+        # on initial syncs (or the first time we send down the room) or if the
         # membership has changed which may change the heroes.
-        if name_event_id is None and (initial or (not initial and membership_changed)):
+        if not room_name and (initial or membership_changed):
             # We need the room summary to extract the heroes from
             if room_membership_for_user_at_to_token.membership != Membership.JOIN:
                 # TODO: Figure out how to get the membership summary for left/banned rooms
@@ -1079,6 +1141,13 @@ class SlidingSyncHandler:
                                             timeline_event.event.state_key
                                         )
 
+                            # Sticky event senders also count as timeline
+                            # senders (MSC4480).
+                            timeline_membership.update(
+                                sticky_event.event.sender
+                                for sticky_event in sticky_events or ()
+                            )
+
                             # The client needs to know the membership of everyone in
                             # the timeline we're returning.
                             lazy_load_user_ids.update(timeline_membership)
@@ -1160,8 +1229,6 @@ class SlidingSyncHandler:
             (EventTypes.Member, hero_user_id) for hero_user_id in hero_user_ids
         ]
         meta_room_state = list(hero_room_state)
-        if initial or name_changed:
-            meta_room_state.append((EventTypes.Name, ""))
         if initial or avatar_changed:
             meta_room_state.append((EventTypes.RoomAvatar, ""))
 
@@ -1319,30 +1386,31 @@ class SlidingSyncHandler:
         if required_state_filter != StateFilter.none():
             required_room_state = required_state_filter.filter_state(room_state)
 
-        # Find the room name and avatar from the state
-        room_name: str | None = None
-        # TODO: Should we also check for `EventTypes.CanonicalAlias`
-        # (`m.room.canonical_alias`) as a fallback for the room name? see
-        # https://github.com/matrix-org/matrix-spec-proposals/pull/3575#discussion_r1671260153
-        name_event = room_state.get((EventTypes.Name, ""))
-        if name_event is not None:
-            room_name = name_event.content.get("name")
-
         room_avatar: str | None = None
         avatar_event = room_state.get((EventTypes.RoomAvatar, ""))
         if avatar_event is not None:
-            room_avatar = avatar_event.content.get("url")
+            room_avatar_content: StrictJsonMapping = avatar_event.content
+            unchecked_room_avatar = room_avatar_content.get("url")
+            if isinstance(unchecked_room_avatar, str):
+                room_avatar = unchecked_room_avatar
 
         # Assemble heroes: extract the info from the state we just fetched
         heroes: list[SlidingSyncResult.RoomResult.StrippedHero] = []
         for hero_user_id in hero_user_ids:
             member_event = hero_membership_state.get((EventTypes.Member, hero_user_id))
             if member_event is not None:
+                member_event_content: StrictJsonMapping = member_event.content
+                unchecked_display_name = member_event_content.get("displayname")
+                unchecked_avatar_url = member_event_content.get("avatar_url")
                 heroes.append(
                     SlidingSyncResult.RoomResult.StrippedHero(
                         user_id=hero_user_id,
-                        display_name=member_event.content.get("displayname"),
-                        avatar_url=member_event.content.get("avatar_url"),
+                        display_name=unchecked_display_name
+                        if isinstance(unchecked_display_name, str)
+                        else None,
+                        avatar_url=unchecked_avatar_url
+                        if isinstance(unchecked_avatar_url, str)
+                        else None,
                     )
                 )
 
@@ -1469,6 +1537,7 @@ class SlidingSyncHandler:
             required_state=list(required_room_state.values()),
             timeline_events=timeline_events,
             bundled_aggregations=bundled_aggregations,
+            sticky_events=sticky_events,
             stripped_state=stripped_state,
             prev_batch=prev_batch_token,
             limited=limited,
@@ -1482,6 +1551,100 @@ class SlidingSyncHandler:
             # (encrypted rooms).
             notification_count=0,
             highlight_count=0,
+        )
+
+    @trace
+    async def _get_sticky_events_for_room(
+        self,
+        sync_config: SlidingSyncConfig,
+        previous_connection_state: "PerConnectionState",
+        new_connection_state: "MutablePerConnectionState",
+        room_id: str,
+        initial: bool,
+        from_token: SlidingSyncStreamToken | None,
+        to_token: StreamToken,
+    ) -> list[FilteredEvent]:
+        """Fetch the sticky events (MSC4354) to return for a room that is in scope
+        for the sticky events extension (MSC4480), and record how far we got in the
+        per-connection state.
+
+        The `limit` of the extension request applies per-room (like `timeline_limit`).
+        If we hit it, the remaining sticky events for the room follow on subsequent
+        requests.
+
+        Args:
+            sync_config: Sync configuration
+            previous_connection_state: The current per-connection state
+            new_connection_state: A mutable copy of the per-connection
+                state, used to record updates to the state.
+            room_id: The room ID to fetch sticky events for. The user must be
+                joined to the room.
+            initial: Whether this is the first time the server is sending down
+                this room on this connection.
+            from_token: The point in the stream to sync from.
+            to_token: The point in the stream to sync up to.
+
+        Returns:
+            The sticky events to return, ordered by the sticky events stream.
+        """
+
+        # The room is only in scope when the extension is enabled with a
+        # non-zero `limit`.
+        assert sync_config.extensions is not None
+        sticky_events_request = sync_config.extensions.sticky_events
+        assert sticky_events_request is not Absent
+
+        if initial:
+            # We're sending down the room from scratch, so we should also send all
+            # of its unexpired sticky events.
+            sticky_from_token = StreamToken.START.sticky_events_key
+        else:
+            assert from_token is not None
+            room_status = previous_connection_state.sticky_events.have_sent_room(
+                room_id
+            )
+            if room_status.status == HaveSentRoomFlag.LIVE:
+                sticky_from_token = from_token.stream_token.sticky_events_key
+            elif room_status.status == HaveSentRoomFlag.PREVIOUSLY:
+                assert room_status.last_token is not None
+                sticky_from_token = room_status.last_token
+            elif room_status.status == HaveSentRoomFlag.NEVER:
+                sticky_from_token = StreamToken.START.sticky_events_key
+            else:
+                assert_never(room_status.status)
+
+        limit = min(
+            sticky_events_request.limit,
+            StickyEvent.MAX_EVENTS_PER_ROOM_IN_SLIDING_SYNC,
+        )
+        read_to_token, room_to_event_ids = await self.store.get_sticky_events_in_rooms(
+            [room_id],
+            from_token=sticky_from_token,
+            to_token=to_token.sticky_events_key,
+            now=self.clock.time_msec(),
+            limit=limit,
+        )
+        sticky_event_ids = room_to_event_ids.get(room_id, [])
+
+        if len(sticky_event_ids) >= limit:
+            # We hit the limit, so there may be more sticky events to send. Record
+            # where we got up to so that the next request continues from there.
+            new_connection_state.sticky_events.record_partially_sent_rooms(
+                [room_id], read_to_token
+            )
+        else:
+            # We read everything up to `to_token`.
+            new_connection_state.sticky_events.record_sent_rooms([room_id])
+
+        if not sticky_event_ids:
+            return []
+
+        # `get_events_as_list` preserves the order (by the sticky events stream).
+        unfiltered_events = await self.store.get_events_as_list(sticky_event_ids)
+        return await filter_and_transform_events_for_client(
+            self.storage_controllers,
+            sync_config.user.to_string(),
+            unfiltered_events,
         )
 
     @trace

@@ -33,10 +33,9 @@ from twisted.internet.testing import MemoryReactor
 
 from synapse.api.constants import EventTypes, JoinRules, RoomEncryptionAlgorithms
 from synapse.api.errors import NotFoundError, SynapseError
-from synapse.api.room_versions import RoomVersions
 from synapse.appservice import ApplicationService
 from synapse.crypto.event_signing import add_hashes_and_signatures
-from synapse.events import EventBase, FrozenEventV3
+from synapse.events import EventBase
 from synapse.federation.federation_client import SendJoinResult
 from synapse.federation.transport.client import (
     StateRequestResponse,
@@ -60,6 +59,7 @@ from synapse.util.duration import Duration
 from synapse.util.task_scheduler import TaskScheduler
 
 from tests import unittest
+from tests.test_utils.event_builders import make_test_pdu_event
 from tests.unittest import override_config
 
 user1 = "@boris:aaa"
@@ -566,17 +566,20 @@ class DehydrationTestCase(unittest.HomeserverTestCase):
             SynapseError,
         )
 
-        # Send a message to the dehydrated device
-        ensureDeferred(
-            self.message_handler.send_device_message(
-                requester=requester,
-                message_type="test.message",
-                messages={user_id: {stored_dehydrated_device_id: {"body": "foo"}}},
+        # Send some messages to the dehydrated device
+        for i in range(12):
+            ensureDeferred(
+                self.message_handler.send_device_message(
+                    requester=requester,
+                    message_type="test.message",
+                    messages={
+                        user_id: {stored_dehydrated_device_id: {"body": f"foo_{i}"}}
+                    },
+                )
             )
-        )
         self.pump()
 
-        # Fetch the message of the dehydrated device
+        # Fetch the first batch of messages from the dehydrated device
         res = self.get_success(
             self.message_handler.get_events_for_dehydrated_device(
                 requester=requester,
@@ -586,12 +589,14 @@ class DehydrationTestCase(unittest.HomeserverTestCase):
             )
         )
 
-        self.assertTrue(len(res["next_batch"]) > 1)
-        self.assertEqual(len(res["events"]), 1)
-        self.assertEqual(res["events"][0]["content"]["body"], "foo")
+        self.assertTrue(res.limited)
+        # This batch contains the first 10 events
+        self.assertEqual(len(res.events), 10)
+        self.assertEqual(res.events[0]["content"]["body"], "foo_0")
+        self.assertEqual(res.events[1]["content"]["body"], "foo_1")
 
-        # Fetch the message of the dehydrated device again, which should return
-        # the same message as it has not been deleted
+        # Fetch the first batch again, which should return the same messages as they
+        # have not been deleted
         res = self.get_success(
             self.message_handler.get_events_for_dehydrated_device(
                 requester=requester,
@@ -600,9 +605,26 @@ class DehydrationTestCase(unittest.HomeserverTestCase):
                 limit=10,
             )
         )
-        self.assertTrue(len(res["next_batch"]) > 1)
-        self.assertEqual(len(res["events"]), 1)
-        self.assertEqual(res["events"][0]["content"]["body"], "foo")
+        self.assertTrue(res.limited)
+        self.assertEqual(len(res.events), 10)
+        self.assertEqual(res.events[0]["content"]["body"], "foo_0")
+        self.assertEqual(res.events[7]["content"]["body"], "foo_7")
+
+        # Fetch the next batch
+        res = self.get_success(
+            self.message_handler.get_events_for_dehydrated_device(
+                requester=requester,
+                device_id=stored_dehydrated_device_id,
+                since_token=res.stream_id,
+                limit=10,
+            )
+        )
+        # This is the last batch
+        self.assertFalse(res.limited)
+        # This batch contains the last 2 events
+        self.assertEqual(len(res.events), 2)
+        self.assertEqual(res.events[0]["content"]["body"], "foo_10")
+        self.assertEqual(res.events[1]["content"]["body"], "foo_11")
 
 
 @patch("synapse.crypto.keyring.Keyring.process_request", AsyncMock(return_value=None))
@@ -649,8 +671,7 @@ class DeviceUnPartialStateTestCase(unittest.HomeserverTestCase):
     def _build_public_room(self) -> StateMap[EventBase]:
         """Build a public room DAG that has REMOTE1 in it"""
 
-        room_id = f"!room:{self.REMOTE1_SERVER_NAME}"
-        room_version = RoomVersions.V10
+        room_version = self.hs.config.server.default_room_version
 
         events: list[EventBase] = []
 
@@ -658,13 +679,11 @@ class DeviceUnPartialStateTestCase(unittest.HomeserverTestCase):
         create_event_dict: JsonDict = {
             "auth_events": [],
             "content": {
-                "creator": self.REMOTE1_USER,
                 "room_version": room_version.identifier,
             },
-            "depth": 0,
+            "depth": 1,
             "origin_server_ts": 0,
             "prev_events": [],
-            "room_id": room_id,
             "sender": self.REMOTE1_USER,
             "state_key": "",
             "type": EventTypes.Create,
@@ -677,16 +696,15 @@ class DeviceUnPartialStateTestCase(unittest.HomeserverTestCase):
             self.REMOTE1_SERVER_SIGNATURE_KEY,
         )
 
-        create_event = FrozenEventV3(create_event_dict, room_version, {}, None)
+        create_event = make_test_pdu_event(create_event_dict, room_version)
+        # This will always be the correct room_id
+        room_id = create_event.room_id
         events.append(create_event)
 
-        room_version = self.hs.config.server.default_room_version
         join_event_dict: JsonDict = {
-            "auth_events": [
-                create_event.event_id,
-            ],
+            "auth_events": [],
             "content": {"membership": "join"},
-            "depth": 1,
+            "depth": 2,
             "origin_server_ts": 100,
             "prev_events": [create_event.event_id],
             "sender": self.REMOTE1_USER,
@@ -694,20 +712,21 @@ class DeviceUnPartialStateTestCase(unittest.HomeserverTestCase):
             "room_id": room_id,
             "type": EventTypes.Member,
         }
+
         add_hashes_and_signatures(
             room_version,
             join_event_dict,
             self.hs.hostname,
             self.hs.signing_key,
         )
-        join_event = FrozenEventV3(join_event_dict, room_version, {}, None)
+        join_event = make_test_pdu_event(join_event_dict, room_version)
         events.append(join_event)
 
         # Then set the join rules to public
         join_rules_event_dict: JsonDict = {
-            "auth_events": [create_event.event_id, join_event.event_id],
+            "auth_events": [join_event.event_id],
             "content": {"join_rule": JoinRules.PUBLIC},
-            "depth": 2,
+            "depth": 3,
             "origin_server_ts": 200,
             "prev_events": [join_event.event_id],
             "room_id": room_id,
@@ -722,7 +741,7 @@ class DeviceUnPartialStateTestCase(unittest.HomeserverTestCase):
             self.REMOTE1_SERVER_NAME,
             self.REMOTE1_SERVER_SIGNATURE_KEY,
         )
-        join_rules_event = FrozenEventV3(join_rules_event_dict, room_version, {}, None)
+        join_rules_event = make_test_pdu_event(join_rules_event_dict, room_version)
         events.append(join_rules_event)
 
         return {(event.type, event.state_key): event for event in events}
@@ -733,7 +752,7 @@ class DeviceUnPartialStateTestCase(unittest.HomeserverTestCase):
         user: str,
         signing_key: SigningKey,
         state: StateMap[EventBase],
-    ) -> FrozenEventV3:
+    ) -> EventBase:
         """Build a join event for the local user, signed by the local server."""
 
         latest_event = max(state.values(), key=lambda e: e.depth)
@@ -741,7 +760,6 @@ class DeviceUnPartialStateTestCase(unittest.HomeserverTestCase):
         room_version = self.hs.config.server.default_room_version
         join_event_dict: JsonDict = {
             "auth_events": [
-                state[(EventTypes.Create, "")].event_id,
                 state[(EventTypes.JoinRules, "")].event_id,
             ],
             "content": {"membership": "join"},
@@ -759,7 +777,7 @@ class DeviceUnPartialStateTestCase(unittest.HomeserverTestCase):
             get_domain_from_id(user),
             signing_key,
         )
-        return FrozenEventV3(join_event_dict, room_version, {}, None)
+        return make_test_pdu_event(join_event_dict, room_version)
 
     @parameterized.expand([("not_pruned", False), ("pruned", True)])
     @patch(
@@ -773,7 +791,7 @@ class DeviceUnPartialStateTestCase(unittest.HomeserverTestCase):
         partial state period should be sent to remote servers that were NOT
         known at the time of the partial join.
 
-        We do this by creating a room with one remote server, partialling
+        We do this by creating a room with one remote server, partially
         joining it, then receiving a join event from a second remote server. The
         second remote server should receive a device list update EDU for any
         local device changes that happened during the partial state period.
@@ -822,6 +840,7 @@ class DeviceUnPartialStateTestCase(unittest.HomeserverTestCase):
                 partial_state=True,
                 # Only REMOTE1_SERVER_NAME is known at join time.
                 servers_in_room={self.REMOTE1_SERVER_NAME},
+                state_dag=None,
             )
         )
 

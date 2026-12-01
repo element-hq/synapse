@@ -7,6 +7,9 @@ on:
     paths:
       - poetry.lock
 
+env:
+  LATEST_SUPPORTED_PYTHON_VERSION: "3.14"
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -16,9 +19,8 @@ jobs:
     name: "Check locked dependencies have sdists"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.x'
-      - run: pip install tomli
+          python-version: ${{ env.LATEST_SUPPORTED_PYTHON_VERSION }}
       - run: ./scripts-dev/check_locked_deps_have_sdists.py

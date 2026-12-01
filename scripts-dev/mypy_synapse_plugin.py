@@ -45,6 +45,7 @@ from mypy.types import (
     AnyType,
     CallableType,
     Instance,
+    LiteralType,
     NoneType,
     Options,
     TupleType,
@@ -146,6 +147,7 @@ prometheus_metric_fullname_to_label_arg_map: Mapping[str, ArgLocation | None] = 
     "synapse.metrics._gc.PyPyGCStats": None,
     "synapse.metrics._reactor_metrics.ReactorLastSeenMetric": None,
     "synapse.metrics.CPUMetrics": None,
+    "synapse.metrics.thread_cpu.ThreadCPUMetrics": None,
     "synapse.metrics.jemalloc.JemallocCollector": None,
     "synapse.util.metrics.DynamicCollectorRegistry": None,
     "synapse.metrics.background_process_metrics._Collector": None,
@@ -812,6 +814,10 @@ def is_cacheable(
     # This should probably be done via a TypeVisitor. Apologies to the reader!
     if isinstance(rt, AnyType):
         return True, ("may be mutable" if verbose else None)
+
+    elif isinstance(rt, LiteralType):
+        # Literal[True] etc
+        return True, None
 
     elif isinstance(rt, Instance):
         if (

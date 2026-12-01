@@ -37,10 +37,11 @@ from typing import (
 
 import attr
 from prometheus_client import Gauge
+from typing_extensions import assert_never
 
 from twisted.internet import defer
 
-from synapse.api.constants import Direction, EventTypes
+from synapse.api.constants import Direction, EventTypes, Membership
 from synapse.api.errors import NotFoundError, SynapseError
 from synapse.api.room_versions import (
     KNOWN_ROOM_VERSIONS,
@@ -67,7 +68,12 @@ from synapse.metrics import SERVER_NAME_LABEL
 from synapse.metrics.background_process_metrics import (
     wrap_as_background_process,
 )
-from synapse.replication.tcp.streams import BackfillStream, UnPartialStatedEventStream
+from synapse.replication.tcp.streams import (
+    BackfillStream,
+    StickyEventsStream,
+    UnPartialStatedEventStream,
+)
+from synapse.replication.tcp.streams._base import StickyEventsStreamRow
 from synapse.replication.tcp.streams.events import EventsStream
 from synapse.replication.tcp.streams.partial_state import UnPartialStatedEventStreamRow
 from synapse.storage._base import SQLBaseStore, db_to_json, make_in_list_sql_clause
@@ -164,6 +170,8 @@ class _EventRow:
 
         stream_ordering: stream ordering for this event
 
+        received_ts: timestamp of receipt of this event on this server, in milliseconds since the Unix epoch.
+
         json: json-encoded event structure
 
         internal_metadata: json-encoded internal metadata dict
@@ -190,6 +198,7 @@ class _EventRow:
 
     event_id: str
     stream_ordering: int
+    received_ts: int | None
     instance_name: str
     json: str
     internal_metadata: str
@@ -384,6 +393,8 @@ class EventsWorkerStore(SQLBaseStore):
         finished (so we don't have to keep querying it every time)
         """
 
+        self._room_prejoin_state_types = hs.config.api.room_prejoin_state
+
     def get_un_partial_stated_events_token(self, instance_name: str) -> int:
         return (
             self._un_partial_stated_events_stream_id_gen.get_current_token_for_writer(
@@ -469,6 +480,15 @@ class EventsWorkerStore(SQLBaseStore):
                     # If the partial-stated event became rejected or unrejected
                     # when it wasn't before, we need to invalidate this cache.
                     self._invalidate_local_get_event_cache(row.event_id)
+        elif stream_name == StickyEventsStream.NAME:
+            for row in rows:
+                assert isinstance(row, StickyEventsStreamRow)
+
+                # A sticky event only gets a new row on this stream when it is first
+                # persisted (in which case there's nothing cached to invalidate) or when
+                # its soft-failure status changed, which is stored in the event's
+                # internal metadata, so invalidate the cached event.
+                self._invalidate_local_get_event_cache(row.event_id)
 
         super().process_replication_rows(stream_name, instance_name, token, rows)
 
@@ -591,6 +611,7 @@ class EventsWorkerStore(SQLBaseStore):
         redact_behaviour: EventRedactBehaviour = EventRedactBehaviour.redact,
         get_prev_content: bool = False,
         allow_rejected: bool = False,
+        check_room_id: str | None = None,
     ) -> dict[str, EventBase]:
         """Get events from the database
 
@@ -613,6 +634,9 @@ class EventsWorkerStore(SQLBaseStore):
             allow_rejected: If True, return rejected events. Otherwise,
                 omits rejected events from the response.
 
+            check_room_id: if not None, check the room ID of the events in `event_ids`.
+                If there is a mismatch, drop that event.
+
         Returns:
             A mapping from event_id to event.
         """
@@ -626,6 +650,7 @@ class EventsWorkerStore(SQLBaseStore):
             redact_behaviour=redact_behaviour,
             get_prev_content=get_prev_content,
             allow_rejected=allow_rejected,
+            check_room_id=check_room_id,
         )
 
         return {e.event_id: e for e in events}
@@ -639,6 +664,7 @@ class EventsWorkerStore(SQLBaseStore):
         redact_behaviour: EventRedactBehaviour = EventRedactBehaviour.redact,
         get_prev_content: bool = False,
         allow_rejected: bool = False,
+        check_room_id: str | None = None,
     ) -> list[EventBase]:
         """Get events from the database and return in a list in the same order
         as given by `event_ids` arg.
@@ -660,6 +686,9 @@ class EventsWorkerStore(SQLBaseStore):
 
             allow_rejected: If True, return rejected events. Otherwise,
                 omits rejected events from the response.
+
+            check_room_id: if not None, check the room ID of the events in `event_ids`.
+                If there is a mismatch, drop that event.
 
         Returns:
             List of events fetched from the database. The events are in the same
@@ -685,6 +714,9 @@ class EventsWorkerStore(SQLBaseStore):
         for event_id in event_ids:
             entry = event_entry_map.get(event_id, None)
             if not entry:
+                continue
+
+            if check_room_id is not None and entry.event.room_id != check_room_id:
                 continue
 
             if not allow_rejected:
@@ -775,18 +807,38 @@ class EventsWorkerStore(SQLBaseStore):
                     continue
                 elif redact_behaviour == EventRedactBehaviour.redact:
                     event = entry.redacted_event
+                elif redact_behaviour == EventRedactBehaviour.as_is:
+                    # Allow event through as is
+                    pass
+                else:
+                    # We (should) have covered all possible values of
+                    # redact_behaviour, so this is unreachable.
+                    assert_never(redact_behaviour)
+                    raise ValueError(f"Unknown redact_behaviour {redact_behaviour}")
 
             events.append(event)
 
             if get_prev_content:
-                if "replaces_state" in event.unsigned:
+                # The `event` here might be in the cache, and so might have
+                # already had the `prev_content` and `prev_sender` fields added
+                # to its unsigned.
+                #
+                # We check if a) we should add the previous content, and b) if
+                # we have already added it.
+                replaces_state = "replaces_state" in event.unsigned
+                has_prev = (
+                    "prev_content" in event.unsigned and "prev_sender" in event.unsigned
+                )
+                if replaces_state and not has_prev:
                     prev = await self.get_event(
                         event.unsigned["replaces_state"],
                         get_prev_content=False,
                         allow_none=True,
                     )
                     if prev:
-                        event.unsigned = dict(event.unsigned)
+                        # This mutates the cached event, but that's fine as the
+                        # previous content/sender will be the same for all
+                        # requests for this event.
                         event.unsigned["prev_content"] = prev.content
                         event.unsigned["prev_sender"] = prev.sender
 
@@ -1106,14 +1158,12 @@ class EventsWorkerStore(SQLBaseStore):
 
     async def get_stripped_room_state_from_event_context(
         self,
+        event: EventBase,
         context: EventContext,
-        state_keys_to_include: StateFilter,
-        membership_user_id: str | None = None,
     ) -> list[JsonDict]:
         """
         Retrieve the stripped state from a room, given an event context to retrieve state
-        from as well as the state types to include. Optionally, include the membership
-        events from a specific user.
+        from as well as the state types to include.
 
         "Stripped" state means that only the `type`, `state_key`, `content` and `sender` keys
         are included from each state event.
@@ -1121,35 +1171,60 @@ class EventsWorkerStore(SQLBaseStore):
         Args:
             context: The event context to retrieve state of the room from.
             state_keys_to_include: The state events to include, for each event type.
-            membership_user_id: An optional user ID to include the stripped membership state
-                events of. This is useful when generating the stripped state of a room for
-                invites. We want to send membership events of the inviter, so that the
-                invitee can display the inviter's profile information if the room lacks any.
 
         Returns:
             A list of dictionaries, each representing a stripped state event from the room.
         """
-        if membership_user_id:
+        selected_state_ids = await self.get_stripped_room_state_ids_from_event_context(
+            event, context
+        )
+
+        state_to_include = await self.get_events(selected_state_ids)
+
+        return [strip_event(e) for e in state_to_include.values()]
+
+    async def get_stripped_room_state_ids_from_event_context(
+        self,
+        event: EventBase,
+        context: EventContext,
+    ) -> list[str]:
+        """
+        Retrieve the stripped state IDs for an event, given an event context to retrieve state
+        from as well as the state types to include.
+
+        Args:
+            context: The event context to retrieve state of the room from.
+
+        Returns:
+            A list of event_ids, each representing the stripped state event to include for this event
+        """
+        # Start with the configured default set of stripped state to include
+        state_filter = self._room_prejoin_state_types
+
+        # MSC4319: We want to send membership events of the inviter, so that the invitee
+        # can display the inviter's profile information if the room lacks any.
+        is_invite_event = (
+            event.type == EventTypes.Member and event.membership == Membership.INVITE
+        )
+        if is_invite_event:
             types = chain(
-                state_keys_to_include.to_types(),
-                [(EventTypes.Member, membership_user_id)],
+                self._room_prejoin_state_types.to_types(),
+                [(EventTypes.Member, event.sender)],
             )
-            filter = StateFilter.from_types(types)
-        else:
-            filter = state_keys_to_include
-        selected_state_ids = await context.get_current_state_ids(filter)
+            state_filter = StateFilter.from_types(types)
+
+        # Get the relevant state
+        selected_state_ids = await context.get_current_state_ids(state_filter)
 
         # We know this event is not an outlier, so this must be
         # non-None.
         assert selected_state_ids is not None
 
-        # Confusingly, get_current_state_events may return events that are discarded by
-        # the filter, if they're in context._state_delta_due_to_event. Strip these away.
-        selected_state_ids = filter.filter_state(selected_state_ids)
+        # Confusingly, `get_current_state_ids` may return events that are discarded by
+        # the filter, if they're in `context._state_delta_due_to_event`. Strip these away.
+        selected_state_ids = state_filter.filter_state(selected_state_ids)
 
-        state_to_include = await self.get_events(selected_state_ids.values())
-
-        return [strip_event(e) for e in state_to_include.values()]
+        return list(selected_state_ids.values())
 
     def _maybe_start_fetch_thread(self) -> None:
         """Starts an event fetch thread if we are not yet at the maximum number."""
@@ -1447,7 +1522,7 @@ class EventsWorkerStore(SQLBaseStore):
                 #
                 if d["type"] != EventTypes.Member:
                     raise InvalidEventError(
-                        "Room %s for event %s is unknown" % (d["room_id"], event_id)
+                        "Room %s for event %s is unknown" % (d.get("room_id"), event_id)
                     )
 
                 # so, assuming this is an out-of-band-invite that arrived before
@@ -1478,7 +1553,7 @@ class EventsWorkerStore(SQLBaseStore):
                     logger.warning(
                         "Event %s in room %s has unknown room version %s",
                         event_id,
-                        d["room_id"],
+                        d.get("room_id"),
                         room_version_id,
                     )
                     continue
@@ -1488,20 +1563,26 @@ class EventsWorkerStore(SQLBaseStore):
                         "Event %s in room %s with version %s has wrong format: "
                         "expected %s, was %s",
                         event_id,
-                        d["room_id"],
+                        d.get("room_id"),
                         room_version_id,
                         room_version.event_format,
                         format_version,
                     )
                     continue
 
-            original_ev = make_event_from_dict(
-                event_dict=d,
-                room_version=room_version,
-                internal_metadata_dict=internal_metadata,
-                rejected_reason=rejected_reason,
-            )
+            try:
+                original_ev = make_event_from_dict(
+                    event_dict=d,
+                    room_version=room_version,
+                    internal_metadata_dict=internal_metadata,
+                    rejected_reason=rejected_reason,
+                )
+            except SynapseError as e:
+                logger.error("Unable to parse event from database %s: %s", event_id, e)
+                continue
+
             original_ev.internal_metadata.stream_ordering = row.stream_ordering
+            original_ev.internal_metadata.received_ts = row.received_ts
             original_ev.internal_metadata.instance_name = row.instance_name
             original_ev.internal_metadata.outlier = row.outlier
 
@@ -1512,7 +1593,7 @@ class EventsWorkerStore(SQLBaseStore):
                 # it's difficult to see what to do here. Pretty much all bets are off
                 # if Synapse cannot rely on the consistency of its database.
                 raise DatabaseCorruptionError(
-                    d["room_id"], event_id, original_ev.event_id
+                    d.get("room_id"), event_id, original_ev.event_id
                 )
 
             event_map[event_id] = original_ev
@@ -1589,6 +1670,7 @@ class EventsWorkerStore(SQLBaseStore):
                 SELECT
                   e.event_id,
                   e.stream_ordering,
+                  e.received_ts,
                   e.instance_name,
                   ej.internal_metadata,
                   ej.json,
@@ -1613,16 +1695,17 @@ class EventsWorkerStore(SQLBaseStore):
                 event_dict[event_id] = _EventRow(
                     event_id=event_id,
                     stream_ordering=row[1],
+                    received_ts=row[2],
                     # If instance_name is null we default to "master"
-                    instance_name=row[2] or "master",
-                    internal_metadata=row[3],
-                    json=row[4],
-                    format_version=row[5],
-                    room_version_id=row[6],
-                    rejected_reason=row[7],
+                    instance_name=row[3] or "master",
+                    internal_metadata=row[4],
+                    json=row[5],
+                    format_version=row[6],
+                    room_version_id=row[7],
+                    rejected_reason=row[8],
                     unconfirmed_redactions=[],
                     confirmed_redactions=[],
-                    outlier=bool(row[8]),  # This is an int in SQLite3
+                    outlier=bool(row[9]),  # This is an int in SQLite3
                 )
 
             # check for redactions
@@ -1745,13 +1828,18 @@ class EventsWorkerStore(SQLBaseStore):
             # Starting in room version v3, some redactions need to be
             # rechecked if we didn't have the redacted event at the
             # time, so we recheck on read instead.
+            # NOTE: If this logic changes, need to update:
+            # - `_apply_existing_redaction_txn` (persistence of an event that is already redacted)
+            # - `_compute_newly_redacted_event_ids_txn` (persistence of a new redaction)
+            # - `persist_and_notify_client_events` (sort of; applies quality-of-life errors to clients sending
+            #   redactions that wouldn't be valid if they were sent.)
             if redaction_event.internal_metadata.need_to_check_redaction():
                 expected_domain = get_domain_from_id(original_ev.sender)
                 if get_domain_from_id(redaction_event.sender) == expected_domain:
                     # This redaction event is allowed. Mark as not needing a recheck.
                     redaction_event.internal_metadata.recheck_redaction = False
                 else:
-                    # Senders don't match, so the event isn't actually redacted
+                    # Sender servers don't match, so the event isn't actually redacted
                     logger.debug(
                         "%s was redacted by %s but the senders don't match",
                         original_ev.event_id,
@@ -2676,7 +2764,10 @@ class EventsWorkerStore(SQLBaseStore):
                 keyvalues={"event_id": event_id},
                 values={
                     "reason": rejection_reason,
-                    "last_check": self.clock.time_msec(),
+                    # `last_check` is a TEXT column, so store the timestamp as a
+                    # string rather than relying on the driver to coerce an int.
+                    # (Ideally we'd fix the schema, but that is non-trivial)
+                    "last_check": str(self.clock.time_msec()),
                 },
             )
         self.db_pool.simple_update_txn(
@@ -2689,15 +2780,23 @@ class EventsWorkerStore(SQLBaseStore):
         self.invalidate_get_event_cache_after_txn(txn, event_id)
 
     async def get_events_sent_by_user_in_room(
-        self, user_id: str, room_id: str, limit: int, filter: list[str] | None = None
+        self,
+        user_id: str,
+        room_id: str,
+        limit: int,
+        filter: list[str] | None = None,
+        before_ts: int | None = None,
+        after_ts: int | None = None,
     ) -> list[str] | None:
         """
-        Get a list of event ids of events sent by the user in the specified room
+        Get a list of event ids of events sent by the user in the specified room in the specified time period
 
         Args:
             user_id: user ID to search against
             room_id: room ID of the room to search for events in
             filter: type of events to filter for
+            before_ts: filter for events that happened before this time (optional)
+            after_ts: filter for events that happened after this time (optional)
             limit: maximum number of event ids to return
         """
 
@@ -2708,16 +2807,32 @@ class EventsWorkerStore(SQLBaseStore):
             filter: list[str] | None,
             batch_size: int,
             offset: int,
+            before_ts: int | None = None,
+            after_ts: int | None = None,
         ) -> tuple[list[str] | None, int]:
+            clause = ""
             if filter:
                 base_clause, args = make_in_list_sql_clause(
                     txn.database_engine, "type", filter
                 )
                 clause = f"AND {base_clause}"
-                parameters = (user_id, room_id, *args, batch_size, offset)
+                parameters = (user_id, room_id, *args)
             else:
-                clause = ""
-                parameters = (user_id, room_id, batch_size, offset)
+                parameters = (user_id, room_id)
+
+            if before_ts:
+                if clause:
+                    clause += " AND "
+                clause += "origin_server_ts <= ?"
+                parameters += (before_ts,)
+
+            if after_ts:
+                if clause:
+                    clause += " AND "
+                clause += "origin_server_ts >= ?"
+                parameters += (after_ts,)
+
+            parameters += (batch_size, offset)
 
             sql = f"""
                     SELECT event_id FROM events
@@ -2751,6 +2866,8 @@ class EventsWorkerStore(SQLBaseStore):
                 filter,
                 batch_size,
                 offset,
+                before_ts,
+                after_ts,
             )
             if res:
                 selected_ids = selected_ids + res

@@ -834,6 +834,10 @@ class Porter:
                 [("un_partial_stated_event_stream", "stream_id")],
             )
             await self._setup_sequence(
+                "un_partial_stated_room_stream_sequence",
+                [("un_partial_stated_room_stream", "stream_id")],
+            )
+            await self._setup_sequence(
                 "device_inbox_sequence",
                 [
                     ("device_inbox", "stream_id"),
@@ -916,6 +920,10 @@ class Porter:
             await self._setup_sequence(
                 "quarantined_media_id_seq",
                 [("quarantined_media_changes", "stream_id")],
+            )
+            await self._setup_sequence(
+                "profile_updates_sequence",
+                [("profile_updates", "stream_id")],
             )
 
             # Step 3. Get tables.

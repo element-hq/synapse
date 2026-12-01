@@ -21,6 +21,7 @@
 
 """Contains functions for performing actions on rooms."""
 
+import copy
 import itertools
 import logging
 import math
@@ -165,7 +166,7 @@ class RoomCreationHandler:
                 "history_visibility": HistoryVisibility.SHARED,
                 "original_invitees_have_ops": False,
                 "guest_can_join": False,
-                "power_level_content_override": {EventTypes.CallInvite: 50},
+                "power_level_content_override": {"events": {EventTypes.CallInvite: 50}},
             },
         }
 
@@ -614,6 +615,7 @@ class RoomCreationHandler:
             (EventTypes.RoomEncryption, ""),
             (EventTypes.ServerACL, ""),
             (EventTypes.PowerLevels, ""),
+            (EventTypes.RtcSlot, None),
         ]
 
         room_type = old_room_create_event.content.get(EventContentFields.ROOM_TYPE)
@@ -706,12 +708,12 @@ class RoomCreationHandler:
         spam_check = await self._spam_checker_module_callbacks.user_may_create_room(
             user_id,
             {
-                "creation_content": creation_content,
+                "creation_content": dict(creation_content),
                 "initial_state": [
                     {
                         "type": state_key[0],
                         "state_key": state_key[1],
-                        "content": event_content,
+                        "content": dict(event_content),
                     }
                     for state_key, event_content in initial_state.items()
                 ],
@@ -1107,8 +1109,11 @@ class RoomCreationHandler:
         if (
             self._server_notices_mxid is not None
             and user_id == self._server_notices_mxid
+        ) or (
+            user_id == self.config.serverannouncements.room_management_mxid
+            and requester.authenticated_entity == self.hs.hostname
         ):
-            # allow the server notices mxid to create rooms
+            # Allow internal server identities to create their managed rooms.
             is_requester_admin = True
         else:
             is_requester_admin = await self.auth.is_server_admin(requester)
@@ -1243,10 +1248,6 @@ class RoomCreationHandler:
         creation_content = config.get("creation_content", {})
         # override any attempt to set room versions via the creation_content
         creation_content["room_version"] = room_version.identifier
-        # We do not currently support federating state DAG rooms.
-        # See related restriction in /send_join requests in federation_client.py.
-        if room_version.msc4242_state_dags:
-            creation_content[EventContentFields.FEDERATE] = False
 
         # trusted private chats have the invited users marked as additional creators
         if (
@@ -1345,6 +1346,11 @@ class RoomCreationHandler:
             if is_direct:
                 content["is_direct"] = is_direct
 
+            if self.config.experimental.msc4491_enabled:
+                reason = config.get("uk.timedout.msc4491.invite_reason")
+                if reason and isinstance(reason, str):
+                    content["reason"] = reason
+
             for invitee in invite_list:
                 (
                     member_event_id,
@@ -1404,30 +1410,77 @@ class RoomCreationHandler:
         is_public: bool,
         room_version: RoomVersion,
     ) -> tuple[EventBase, synapse.events.snapshot.EventContext]:
-        (
-            creation_event,
-            new_unpersisted_context,
-        ) = await self.event_creation_handler.create_event(
-            creator,
-            {
+        """Create and store the create event for a v12+ room, retrying on room ID collision.
+
+        In v12+ rooms the room ID is derived from the create event, so this
+        builds the create event, stores the room under the resulting ID, and
+        retries with a slightly older `origin_server_ts` if that ID is already taken.
+
+        Args:
+            creator: The user creating the room.
+            creation_content: The content for the create event.
+            is_public: Whether the room is published to the room directory.
+            room_version: The version of the room being created.
+
+        Returns:
+            A tuple of the create event and its event context.
+
+        Raises:
+            StoreError: if a unique room ID could not be generated after several
+                attempts.
+        """
+        # In v12+ rooms, the room ID is the reference hash of the create event,
+        # so two rooms whose create events have identical content collide on the
+        # same room ID. This happens in practice when the same user creates
+        # several rooms at once (e.g. concurrent /createRoom requests with the
+        # same config), as the only entropy in the create event is
+        # `origin_server_ts`, which has millisecond resolution.
+        #
+        # Retry a few times on collision, perturbing `origin_server_ts`
+        # so the create event hashes to a fresh room ID. This mirrors the
+        # collision handling in `_generate_and_create_room_id` used for
+        # older room versions.
+        attempts = 0
+        while attempts < 5:
+            event_dict: JsonDict = {
                 "content": creation_content,
                 "sender": creator.user.to_string(),
                 "type": EventTypes.Create,
                 "state_key": "",
-            },
-            prev_event_ids=[],
-            depth=1,
-            state_map={},
-            for_batch=False,
-        )
-        await self.store.store_room(
-            room_id=creation_event.room_id,
-            room_creator_user_id=creator.user.to_string(),
-            is_public=is_public,
-            room_version=room_version,
-        )
-        creation_context = await new_unpersisted_context.persist(creation_event)
-        return (creation_event, creation_context)
+            }
+            if attempts > 0:
+                # Bump the timestamp to give the create event (and hence the
+                # room ID it hashes to) different content from the colliding one.
+                event_dict["origin_server_ts"] = (
+                    self.clock.time_msec() + random.randint(1, 10)
+                )
+
+            (
+                creation_event,
+                new_unpersisted_context,
+            ) = await self.event_creation_handler.create_event(
+                creator,
+                event_dict,
+                prev_event_ids=[],
+                depth=1,
+                state_map={},
+                for_batch=False,
+            )
+            try:
+                await self.store.store_room(
+                    room_id=creation_event.room_id,
+                    room_creator_user_id=creator.user.to_string(),
+                    is_public=is_public,
+                    room_version=room_version,
+                )
+            except StoreError:
+                attempts += 1
+                continue
+
+            creation_context = await new_unpersisted_context.persist(creation_event)
+            return (creation_event, creation_context)
+
+        raise StoreError(500, "Couldn't generate a unique room ID.")
 
     async def _send_events_for_new_room(
         self,
@@ -1437,7 +1490,7 @@ class RoomCreationHandler:
         room_config: JsonDict,
         invite_list: list[str],
         initial_state: MutableStateMap,
-        creation_content: JsonDict,
+        creation_content: JsonMapping,
         room_alias: RoomAlias | None = None,
         power_level_content_override: JsonDict | None = None,
         creator_join_profile: JsonDict | None = None,
@@ -1477,6 +1530,8 @@ class RoomCreationHandler:
                 alias for the room
             power_level_content_override:
                 The power level content to override in the default power level event.
+                `power_level_content_override` doesn't apply when `initial_state` has
+                a power level state event content (i.e. `EventTypes.PowerLevels`).
             creator_join_profile:
                 Set to override the displayname and avatar for the creating
                 user in this room.
@@ -1508,7 +1563,7 @@ class RoomCreationHandler:
 
         async def create_event(
             etype: str,
-            content: JsonDict,
+            content: JsonMapping,
             for_batch: bool,
             **kwargs: Any,
         ) -> tuple[EventBase, synapse.events.snapshot.UnpersistedEventContextBase]:
@@ -1556,11 +1611,12 @@ class RoomCreationHandler:
                 prev_state_events = [new_event.event_id]
             return new_event, new_unpersisted_context
 
-        preset_config, config = self._room_preset_config(room_config)
+        preset_name, preset_config = self._room_preset_config(room_config)
 
         if creation_event_with_context is None:
             # MSC2175 removes the creator field from the create event.
             if not room_version.implicit_room_creator:
+                creation_content = dict(creation_content)
                 creation_content["creator"] = creator_id
             creation_event, unpersisted_creation_context = await create_event(
                 EventTypes.Create, creation_content, False
@@ -1621,6 +1677,7 @@ class RoomCreationHandler:
         events_to_send = []
         # We treat the power levels override specially as this needs to be one
         # of the first events that get sent into a room.
+        # If the `initial_state` has `EventTypes.PowerLevels` content, use it.
         pl_content = initial_state.pop((EventTypes.PowerLevels, ""), None)
         if pl_content is not None:
             power_event, power_context = await create_event(
@@ -1628,6 +1685,8 @@ class RoomCreationHandler:
             )
             events_to_send.append((power_event, power_context))
         else:
+            # If the `initial_state` does not have `EventTypes.PowerLevels` content,
+            # use the default power level content.
             # Please update the docs for `default_power_level_content_override` when
             # updating the `events` dict below
             power_level_content: JsonDict = {
@@ -1660,25 +1719,27 @@ class RoomCreationHandler:
             # have set these users as additional_creators, hence don't set the PL for creators as
             # that is invalid.
             if (
-                config["original_invitees_have_ops"]
+                preset_config["original_invitees_have_ops"]
                 and not room_version.msc4289_creator_power_enabled
             ):
                 for invitee in invite_list:
                     power_level_content["users"][invitee] = 100
 
-            # If the user supplied a preset name e.g. "private_chat",
-            # we apply that preset
-            power_level_content.update(config["power_level_content_override"])
+            # If the user supplied a preset name e.g. "private_chat", apply that
+            # preset's power level content.
+            power_level_content = self._deepmerge_power_level_content(
+                power_level_content, preset_config["power_level_content_override"]
+            )
 
             # If the server config contains default_power_level_content_override,
             # and that contains information for this room preset, apply it.
             if self._default_power_level_content_override:
-                override = self._default_power_level_content_override.get(preset_config)
+                override = self._default_power_level_content_override.get(preset_name)
                 if override is not None:
                     power_level_content.update(override)
 
             # Finally, if the user supplied specific permissions for this room,
-            # apply those.
+            # apply those. Supplied room override wins over server config.
             if power_level_content_override:
                 power_level_content.update(power_level_content_override)
             pl_event, pl_context = await create_event(
@@ -1697,7 +1758,7 @@ class RoomCreationHandler:
         if (EventTypes.JoinRules, "") not in initial_state:
             join_rules_event, join_rules_context = await create_event(
                 EventTypes.JoinRules,
-                {"join_rule": config["join_rules"]},
+                {"join_rule": preset_config["join_rules"]},
                 True,
             )
             events_to_send.append((join_rules_event, join_rules_context))
@@ -1705,12 +1766,12 @@ class RoomCreationHandler:
         if (EventTypes.RoomHistoryVisibility, "") not in initial_state:
             visibility_event, visibility_context = await create_event(
                 EventTypes.RoomHistoryVisibility,
-                {"history_visibility": config["history_visibility"]},
+                {"history_visibility": preset_config["history_visibility"]},
                 True,
             )
             events_to_send.append((visibility_event, visibility_context))
 
-        if config["guest_can_join"]:
+        if preset_config["guest_can_join"]:
             if (EventTypes.GuestAccess, "") not in initial_state:
                 guest_access_event, guest_access_context = await create_event(
                     EventTypes.GuestAccess,
@@ -1725,7 +1786,21 @@ class RoomCreationHandler:
             )
             events_to_send.append((event, context))
 
-        if config["encrypted"] and not ignore_forced_encryption:
+        # If the client supplied its own `m.room.encryption` event in the
+        # initial state, only let it take precedence over the forced default
+        # if it is valid (i.e. specifies an `algorithm` as a string, as
+        # required by the spec). This prevents a client from bypassing forced
+        # encryption entirely by supplying an empty or malformed event.
+        supplied_encryption = initial_state.get((EventTypes.RoomEncryption, ""))
+        supplied_encryption_is_valid = isinstance(supplied_encryption, dict) and (
+            isinstance(supplied_encryption.get("algorithm"), str)
+        )
+
+        if (
+            preset_config["encrypted"]
+            and not ignore_forced_encryption
+            and not supplied_encryption_is_valid
+        ):
             encryption_event, encryption_context = await create_event(
                 EventTypes.RoomEncryption,
                 {"algorithm": RoomEncryptionAlgorithms.DEFAULT},
@@ -1803,6 +1878,15 @@ class RoomCreationHandler:
         )
 
         if preset_config["encrypted"] or room_encryption_event:
+            if self.config.room.prevent_room_encryption_setup:
+                # This check also exists in `EventValidator` but raising it here prevents
+                # rooms being half-created.
+                raise SynapseError(
+                    HTTPStatus.FORBIDDEN,
+                    "Enabling end-to-end encryption is not allowed on this homeserver",
+                    errcode=Codes.FORBIDDEN,
+                )
+
             if self._default_power_level_content_override:
                 override = self._default_power_level_content_override.get(preset_name)
                 if override is not None:
@@ -1814,6 +1898,32 @@ class RoomCreationHandler:
                             403,
                             f"You cannot create an encrypted room. user_level ({room_admin_level}) < send_level ({encryption_level})",
                         )
+
+    def _deepmerge_power_level_content(
+        self, power_level_content: JsonDict, override: JsonDict
+    ) -> JsonDict:
+        """Deep-merge `override` into `power_level_content`.
+
+        Nested dicts (e.g. events, users) are merged recursively. All other values from
+        `override` replace those in `power_level_content`.
+
+        Args:
+            power_level_content: The base power level content to update.
+            override: Values to merge on top of `power_level_content`.
+
+        Returns:
+            The updated power level content.
+        """
+        for key, value in override.items():
+            existing = power_level_content.get(key)
+            if isinstance(existing, dict) and isinstance(value, dict):
+                power_level_content[key] = self._deepmerge_power_level_content(
+                    dict(existing), value
+                )
+            else:
+                # Copy so we don't accidentally modify the preset config.
+                power_level_content[key] = copy.deepcopy(value)
+        return power_level_content
 
     def _room_preset_config(self, room_config: JsonDict) -> tuple[str, dict]:
         # The spec says rooms should default to private visibility if
@@ -1968,6 +2078,16 @@ class RoomContextHandler:
         filtered = await filter_evts([event])
         if not filtered:
             raise AuthError(403, "You don't have permission to access that event.")
+
+        if (
+            event.internal_metadata.outlier
+            and event.type == EventTypes.Member
+            and event.state_key == user.to_string()
+        ):
+            # An out-of-band membership (a remote invite, a knock, or a leave that
+            # rejects either) has no state or neighbouring events on this server.
+            # The event itself is served by `/rooms/{roomId}/event/{eventId}`.
+            raise NotFoundError("No context is available for this event")
 
         results = await self.store.get_events_around(
             room_id, event_id, before_limit, after_limit, event_filter
@@ -2403,9 +2523,26 @@ class RoomShutdownHandler:
             logger.info("Kicking %r from %r...", user_id, room_id)
 
             try:
-                # Kick users from room
+                # Whether the user is the fake one that manages server announcement
+                # rooms. Despite the user not existing, they're still joined in the
+                # room's state. So we need to generate a leave membership event for them
+                # before purging the room.
+                #
+                # But this user should not be moved to the new room.
+                is_announcement_manager = (
+                    user_id == self.hs.config.serverannouncements.room_management_mxid
+                    and await self.store.get_server_announcement_id(room_id) is not None
+                    and await self.store.get_user_by_id(user_id) is None
+                )
+
+                # Remove the local user from the room being shut down.
                 target_requester = create_requester(
-                    user_id, authenticated_entity=requester_user_id
+                    user_id,
+                    authenticated_entity=(
+                        self.hs.hostname
+                        if is_announcement_manager
+                        else requester_user_id
+                    ),
                 )
                 _, stream_id = await self.room_member_handler.update_membership(
                     requester=target_requester,
@@ -2417,7 +2554,7 @@ class RoomShutdownHandler:
                     require_consent=False,
                 )
 
-                # Wait for leave to come in over replication before trying to forget.
+                # Wait for the leave to come in over replication before trying to forget.
                 await self._replication.wait_for_stream_position(
                     self.hs.config.worker.events_shard_config.get_instance(room_id),
                     "events",
@@ -2428,8 +2565,8 @@ class RoomShutdownHandler:
                     target_requester.user, room_id, do_not_schedule_purge=True
                 )
 
-                # Join users to new room
-                if new_room_user_id:
+                # Join users to the new room
+                if new_room_user_id and not is_announcement_manager:
                     if membership == Membership.JOIN:
                         assert new_room_id is not None
                         await self.room_member_handler.update_membership(
@@ -2445,10 +2582,19 @@ class RoomShutdownHandler:
                 result["kicked_users"].append(user_id)
                 if update_result_fct:
                     await update_result_fct(result)
-            except Exception:
-                logger.exception(
-                    "Failed to leave old room and join new room for %r", user_id
-                )
+            except Exception as exc:
+                if (
+                    isinstance(exc, SynapseError)
+                    and exc.errcode == Codes.USER_ACCOUNT_SUSPENDED
+                ):
+                    logger.warning(
+                        "Failed to leave old room and join new room for suspended user (probably expected) %r",
+                        user_id,
+                    )
+                else:
+                    logger.exception(
+                        "Failed to leave old room and join new room for %r", user_id
+                    )
                 result["failed_to_kick_users"].append(user_id)
                 if update_result_fct:
                     await update_result_fct(result)

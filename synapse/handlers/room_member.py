@@ -40,6 +40,7 @@ from synapse.api.errors import (
     PartialStateConflictError,
     ShadowBanError,
     SynapseError,
+    UnstableSpecAuthError,
     UnsupportedRoomVersionError,
 )
 from synapse.api.ratelimiting import Ratelimiter
@@ -320,21 +321,21 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
     ) -> None:
         user_id = user.to_string()
 
-        member = await self._storage_controllers.state.get_current_state_event(
-            room_id=room_id, event_type=EventTypes.Member, state_key=user_id
+        # Out-of-band invites and knocks are outliers, absent from the room state,
+        # so the membership is read from `local_current_membership`.
+        (
+            membership,
+            _,
+        ) = await self.store.get_local_current_membership_for_user_in_room(
+            user_id, room_id
         )
-        membership = member.membership if member else None
 
-        if membership is not None and membership not in [
+        if membership is not None and membership not in (
             Membership.LEAVE,
             Membership.BAN,
-        ]:
+        ):
             raise SynapseError(400, "User %s in room %s" % (user_id, room_id))
 
-        # In normal case this call is only required if `membership` is not `None`.
-        # But: After the last member had left the room, the background update
-        # `_background_remove_left_rooms` is deleting rows related to this room from
-        # the table `current_state_events` and `get_current_state_events` is `None`.
         await self.store.forget(user_id, room_id)
 
         # If everyone locally has left the room, then there is no reason for us to keep the
@@ -661,8 +662,8 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
         key = (room_id,)
 
         as_id = object()
-        if requester.app_service:
-            as_id = requester.app_service.id
+        if requester.app_service_id:
+            as_id = requester.app_service_id
 
         # We first linearise by the application service (to try to limit concurrent joins
         # by application services), and then by room ID.
@@ -887,8 +888,11 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
         if effective_membership_state == Membership.INVITE:
             target_id = target.to_string()
 
-            # block any attempts to invite the server notices mxid
-            if target_id == self._server_notices_mxid:
+            # block any attempts to invite server identities.
+            if target_id in (
+                self._server_notices_mxid,
+                self.config.serverannouncements.room_management_mxid,
+            ):
                 raise SynapseError(HTTPStatus.FORBIDDEN, "Cannot invite this user")
 
             block_invite_result: tuple[Codes, dict] | None = None
@@ -896,8 +900,12 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
             if (
                 self._server_notices_mxid is not None
                 and requester.user.to_string() == self._server_notices_mxid
+            ) or (
+                requester.user.to_string()
+                == self.config.serverannouncements.room_management_mxid
+                and request_by_server
             ):
-                # allow the server notices mxid to send invites
+                # Allow internal server identities to manage their room invites.
                 is_requester_admin = True
 
             else:
@@ -1044,6 +1052,8 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
                 if action == "kick":
                     raise AuthError(403, "The target user is not in the room")
 
+        rejecting_local_invite = False
+
         if effective_membership_state == Membership.JOIN:
             if requester.is_guest:
                 guest_can_join = await self._can_guest_join(partial_state_before_join)
@@ -1174,6 +1184,7 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
                     # the inviter was on our server, but has now left. Carry on
                     # with the normal rejection codepath, which will also send the
                     # rejection out to any other servers we believe are still in the room.
+                    rejecting_local_invite = True
 
                     # thanks to overzealous cleaning up of event_forward_extremities in
                     # `delete_old_current_state_events`, it's possible to end up with no
@@ -1192,6 +1203,19 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
                     return await self.remote_rescind_knock(
                         knock.event_id, txn_id, requester, content
                     )
+
+                # An identical leave by the same sender returns the existing event,
+                # as `deduplicate_state_event` does in rooms we are in.
+                elif current_membership_type == Membership.LEAVE:
+                    leave = await self.store.get_event(current_membership_event_id)
+                    expected_content = {**content, "membership": Membership.LEAVE}
+                    if (
+                        leave.sender == requester.user.to_string()
+                        and leave.content == expected_content
+                    ):
+                        # we know it was persisted, so must have a stream ordering.
+                        assert leave.internal_metadata.stream_ordering
+                        return leave.event_id, leave.internal_metadata.stream_ordering
 
         elif effective_membership_state == Membership.KNOCK:
             if not is_host_in_room:
@@ -1216,6 +1240,16 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
                     requester, remote_room_hosts, room_id, target, content
                 )
 
+        # We can only build an event in a room we are in, or on top of an invite
+        # sent by one of our users. Refuse as the auth rules refuse a sender who is
+        # not in the room.
+        if not is_host_in_room and not rejecting_local_invite:
+            raise UnstableSpecAuthError(
+                403,
+                "%s not in room %s." % (requester.user, room_id),
+                errcode=Codes.NOT_JOINED,
+            )
+
         return await self._local_membership_update(
             requester=requester,
             target=target,
@@ -1239,6 +1273,8 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
     ) -> None:
         """
         Check if the user has any membership in the room and raise error if not.
+        This includes the synthetic membership users have in the server
+        announcement rooms delivered to them.
 
         Args:
             user_id: The user to check.
@@ -1247,6 +1283,11 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
         Raises:
             AuthError if the user doesn't have any membership in the room.
         """
+        if room_id in await self.store.get_server_announcement_room_ids_for_user(
+            user_id
+        ):
+            return
+
         result = await self.store.get_local_current_membership_for_user_in_room(
             user_id=user_id, room_id=room_id
         )
@@ -1355,7 +1396,15 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
         current_state = {
             state_key: event_map[event_id]
             for state_key, event_id in state_before_join.items()
+            # TODO figure out why events present in state_before_join are sometimes not found in event_map
+            #  See https://github.com/element-hq/synapse/issues/19465
+            if event_id in event_map
         }
+        if len(current_state) < len(state_before_join):
+            logger.warning(
+                "Some events from state_before_join were not found in event_map: %s",
+                set(state_before_join.values()) - set(event_map.keys()),
+            )
         servers_that_can_issue_invite = get_servers_from_users(
             get_users_which_can_issue_invite(current_state)
         )
@@ -1371,9 +1420,15 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
             return True, list(servers_that_can_issue_invite)
 
         # Ensure the member should be allowed access via membership in a room.
-        await self.event_auth_handler.check_restricted_join_rules(
-            state_before_join, room_version, user_id, previous_membership
-        )
+        try:
+            await self.event_auth_handler.check_restricted_join_rules(
+                state_before_join, room_version, user_id, previous_membership
+            )
+        except SynapseError as e:
+            if e.errcode == Codes.UNABLE_AUTHORISE_JOIN:
+                servers_that_can_issue_invite.discard(self.hs.hostname)
+                return True, list(servers_that_can_issue_invite)
+            raise
 
         # If this is going to be a local join, additional information must
         # be included in the event content in order to efficiently validate
@@ -1528,7 +1583,6 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
             prev_member_event_id = prev_state_ids.get(
                 (EventTypes.Member, event.state_key), None
             )
-
             if prev_member_event_id:
                 prev_member_event = await self.store.get_event(prev_member_event_id)
                 if prev_member_event.membership == Membership.JOIN:

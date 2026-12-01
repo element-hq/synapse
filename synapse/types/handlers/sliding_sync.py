@@ -111,7 +111,10 @@ class SlidingSyncResult:
     Attributes:
         next_pos: The next position token in the sliding window to request (next_batch).
         lists: Sliding window API. A map of list key to list results.
-        rooms: Room subscription API. A map of room ID to room results.
+        rooms: Room subscription API. A map of room ID to room results for the rooms we
+            fetched data for. Since this may include rooms with no actual updates, when
+            serializing rooms for the client, we filter this down with
+            `RoomResult.__bool__`.
         extensions: Extensions API. A map of extension key to extension results.
     """
 
@@ -139,6 +142,9 @@ class SlidingSyncResult:
                 the timeline events above. This allows clients to show accurate reaction
                 counts (or edits, threads), even if some of the reaction events were skipped
                 over in a gappy sync.
+            sticky_events: The sticky events (MSC4354) to return in the sticky events
+                extension (MSC4480), in stream order, or `None` if the room is not in
+                scope for the extension.
             stripped_state: Stripped state events (for rooms where the usre is
                 invited/knocked). Same as `rooms.invite.$room_id.invite_state` in sync v2,
                 absent on joined/left rooms
@@ -188,6 +194,7 @@ class SlidingSyncResult:
         # Should be empty for invite/knock rooms with `stripped_state`
         timeline_events: list[FilteredEvent]
         bundled_aggregations: dict[str, "BundledAggregations"] | None
+        sticky_events: list[FilteredEvent] | None
         # Optional because it's only relevant to invite/knock rooms
         stripped_state: list[JsonDict]
         # Only optional because it won't be included for invite/knock rooms with `stripped_state`
@@ -203,6 +210,16 @@ class SlidingSyncResult:
         highlight_count: int
 
         def __bool__(self) -> bool:
+            """Are there any updates that should be returned immediately to
+            the client?
+
+            `sticky_events` is deliberately not considered. Sticky events are
+            returned in the sticky events extension (MSC4480) rather than as part
+            of the room, so they alone shouldn't cause the room to be sent down.
+            The extension collects them from the room results regardless of
+            whether the room itself is returned (see
+            `SlidingSyncExtensionHandler.get_sticky_events_extension_response(...)`).
+            """
             return (
                 # If this is the first time the client is seeing the room, we should not filter it out
                 # under any circumstance.
@@ -270,6 +287,8 @@ class SlidingSyncResult:
             events: Sequence[JsonMapping]
 
             def __bool__(self) -> bool:
+                """Are there any updates that should be returned immediately to
+                the client?"""
                 return bool(self.events)
 
         @attr.s(slots=True, frozen=True, auto_attribs=True)
@@ -294,23 +313,37 @@ class SlidingSyncResult:
             device_unused_fallback_key_types: Sequence[str]
 
             def __bool__(self) -> bool:
-                # Note that "signed_curve25519" is always returned in key count responses
-                # regardless of whether we uploaded any keys for it. This is necessary until
+                """Are there any updates that should be returned immediately to
+                the client?"""
+                # Note that "signed_curve25519" is always returned in key count
+                # responses regardless of whether we uploaded any keys for it.
+                # This is necessary until
                 # https://github.com/matrix-org/matrix-doc/issues/3298 is fixed.
                 #
                 # Also related:
                 # https://github.com/element-hq/element-android/issues/3725 and
                 # https://github.com/matrix-org/synapse/issues/10456
-                default_otk = self.device_one_time_keys_count.get("signed_curve25519")
-                more_than_default_otk = len(self.device_one_time_keys_count) > 1 or (
-                    default_otk is not None and default_otk > 0
-                )
+                #
+                # This is why we don't incorporate `device_one_time_keys_count`
+                # (or `device_unused_fallback_key_types`) into the `__bool__`
+                # check.
+                #
+                # FIXME: Ideally we'd detect if either of those fields have
+                # changed since the last sync, but we do not currently track
+                # such state.
+                #
+                # Note that the client will receive these fields eventually when
+                # we respond to the sync request (usually sync timeouts are set
+                # to ~30s), we just won't immediately respond (even if there are
+                # changes). This delay is acceptable for clients, as a) these
+                # fields do not trigger UI (and so don't affect user perceivable
+                # latency) and b) are handled in the background by the clients
+                # anyway. The only risk being that one-time keys could be exhausted
+                # before the client knows about adding some more. But for example,
+                # if the client is syncing with a timeout of 30s, the window of
+                # staleness is so small for this not to matter.
 
-                return bool(
-                    more_than_default_otk
-                    or self.device_list_updates
-                    or self.device_unused_fallback_key_types
-                )
+                return bool(self.device_list_updates)
 
         @attr.s(slots=True, frozen=True, auto_attribs=True)
         class AccountDataExtension:
@@ -327,6 +360,8 @@ class SlidingSyncResult:
             account_data_by_room_map: Mapping[str, Mapping[str, JsonMapping]]
 
             def __bool__(self) -> bool:
+                """Are there any updates that should be returned immediately to
+                the client?"""
                 return bool(
                     self.global_account_data_map or self.account_data_by_room_map
                 )
@@ -343,6 +378,8 @@ class SlidingSyncResult:
             room_id_to_receipt_map: Mapping[str, JsonMapping]
 
             def __bool__(self) -> bool:
+                """Are there any updates that should be returned immediately to
+                the client?"""
                 return bool(self.room_id_to_receipt_map)
 
         @attr.s(slots=True, frozen=True, auto_attribs=True)
@@ -357,6 +394,8 @@ class SlidingSyncResult:
             room_id_to_typing_map: Mapping[str, JsonMapping]
 
             def __bool__(self) -> bool:
+                """Are there any updates that should be returned immediately to
+                the client?"""
                 return bool(self.room_id_to_typing_map)
 
         @attr.s(slots=True, frozen=True, auto_attribs=True)
@@ -391,11 +430,43 @@ class SlidingSyncResult:
             prev_batch: ThreadSubscriptionsToken | None
 
             def __bool__(self) -> bool:
+                """Are there any updates that should be returned immediately to
+                the client?"""
                 return (
                     bool(self.subscribed)
                     or bool(self.unsubscribed)
                     or bool(self.prev_batch)
                 )
+
+        @attr.s(slots=True, frozen=True, auto_attribs=True)
+        class StickyEventsExtension:
+            """The Sticky Events extension (MSC4354 / MSC4480)
+
+            Attributes:
+                room_id_to_sticky_events: map (room_id -> [unexpired_sticky_events])
+                    The events are ordered by the sticky events stream.
+
+                    The events haven't yet been deduplicated to remove
+                    events that also appear in the timeline.
+            """
+
+            room_id_to_sticky_events: Mapping[str, list[FilteredEvent]]
+
+            def __bool__(self) -> bool:
+                return bool(self.room_id_to_sticky_events)
+
+        @attr.s(slots=True, frozen=True, auto_attribs=True)
+        class ProfilesExtension:
+            """The Profile Updates extension (MSC4262)
+
+            Attributes:
+                users: map (user_id -> [profile_updates])
+            """
+
+            users: Mapping[str, JsonMapping | None]
+
+            def __bool__(self) -> bool:
+                return bool(self.users)
 
         to_device: ToDeviceExtension | None = None
         e2ee: E2eeExtension | None = None
@@ -403,8 +474,12 @@ class SlidingSyncResult:
         receipts: ReceiptsExtension | None = None
         typing: TypingExtension | None = None
         thread_subscriptions: ThreadSubscriptionsExtension | None = None
+        sticky_events: StickyEventsExtension | None = None
+        profiles: ProfilesExtension | None = None
 
         def __bool__(self) -> bool:
+            """Are there any updates that should be returned immediately to
+            the client?"""
             return bool(
                 self.to_device
                 or self.e2ee
@@ -412,6 +487,8 @@ class SlidingSyncResult:
                 or self.receipts
                 or self.typing
                 or self.thread_subscriptions
+                or self.sticky_events
+                or self.profiles
             )
 
     next_pos: SlidingSyncStreamToken
@@ -420,15 +497,20 @@ class SlidingSyncResult:
     extensions: Extensions
 
     def __bool__(self) -> bool:
-        """Make the result appear empty if there are no updates. This is used
-        to tell if the notifier needs to wait for more events when polling for
-        events.
+        """Are there any updates that should be returned immediately to
+        the client?
+
+        This is used to determine if a sliding sync response should be returned
+        immediately or if the notifier needs to wait for further updates, and
+        thus MUST return false if there is no new data since the last sync. This
+        is subtly different than just checking if any of the fields are set,
+        since some fields are always included (like `bump_stamp`).
         """
         # We don't include `self.lists` here, as a) `lists` is always non-empty even if
         # there are no changes, and b) since we're sorting rooms by `stream_ordering` of
         # the latest activity, anything that would cause the order to change would end
         # up in `self.rooms` and cause us to send down the change.
-        return bool(self.rooms or self.extensions)
+        return any(self.rooms.values()) or bool(self.extensions)
 
     @staticmethod
     def empty(next_pos: SlidingSyncStreamToken) -> "SlidingSyncResult":
@@ -470,21 +552,47 @@ class RoomSyncConfig:
         required_state_map: Map from state event type to state_keys requested for the
             room. The values are close to `StateKey` but actually use a syntax where you
             can provide `*` wildcard and `$LAZY` for lazy-loading room members.
+
+        sticky_events: Whether to fetch sticky events for the room, i.e. the room is
+            in scope for the sticky events extension (MSC4480), as per its
+            `lists`/`rooms` for this request, and the user is joined to it. As with
+            sync v2, we only send sticky events for rooms the user is joined to. If
+            they (re)join, the room will be `initial` and we'll send all of the
+            unexpired sticky events then.
+
+            Should not be persisted in the per-connection state or considered in
+            comparisons to check whether the config was expanded (see
+            `RoomSyncConfig.requests_more_than(...)`).
+
+            We shouldn't consider `sticky_events` in expanded comparison checks because
+            "expanded" means the client is asking for more timeline or state than it has
+            received. Whether this request asked for sticky events for a particular room
+            says nothing about what the client has already received. That is already
+            tracked separately via `PerConnectionState.sticky_events`.
+
+            For the same reason, we don't persist it. This only says what the request
+            asks for, and provides no information on what the client previously
+            received.
     """
 
     timeline_limit: int
     required_state_map: Mapping[str, AbstractSet[str]]
+    sticky_events: bool = False
 
     @classmethod
     def from_room_config(
         cls,
         room_params: SlidingSyncConfig.CommonRoomParameters,
+        *,
+        sticky_events: bool = False,
     ) -> "RoomSyncConfig":
         """
         Create a `RoomSyncConfig` from a `SlidingSyncList`/`RoomSubscription` config.
 
         Args:
             room_params: `SlidingSyncConfig.SlidingSyncList` or `SlidingSyncConfig.RoomSubscription`
+            sticky_events: Whether to fetch sticky events for the room (see
+                `RoomSyncConfig.sticky_events`).
         """
         required_state_map: dict[str, set[str]] = {}
         for (
@@ -543,6 +651,7 @@ class RoomSyncConfig:
         return cls(
             timeline_limit=room_params.timeline_limit,
             required_state_map=required_state_map,
+            sticky_events=sticky_events,
         )
 
     def combine_room_sync_config(
@@ -627,7 +736,31 @@ class RoomSyncConfig:
                     else:
                         required_state_map[state_type].add(state_key)
 
-        return RoomSyncConfig(timeline_limit, required_state_map)
+        return RoomSyncConfig(
+            timeline_limit,
+            required_state_map,
+            sticky_events=self.sticky_events or other_room_sync_config.sticky_events,
+        )
+
+    def requests_more_than(self, other_room_sync_config: "RoomSyncConfig") -> bool:
+        """
+        Check whether this config asks for anything more than `other_room_sync_config`
+        already covered, i.e. whether this config is a "superset" of `other_room_sync_config`.
+
+        For example, we check for a higher `timeline_limit`, or `required_state`
+        additions which would return `True`.
+
+        `sticky_events` is deliberately not considered because this check is about
+        whether the client is asking for more timeline or state than it has already
+        received. Whether this request asked for sticky events for a particular room
+        says nothing about what the client has already received. That is tracked
+        separately via `PerConnectionState.sticky_events`.
+        """
+        combined = other_room_sync_config.combine_room_sync_config(self)
+        return (
+            combined.timeline_limit != other_room_sync_config.timeline_limit
+            or combined.required_state_map != other_room_sync_config.required_state_map
+        )
 
     def must_await_full_state(
         self,
@@ -703,8 +836,10 @@ class HaveSentRoomFlag(Enum):
 
     The valid state changes here are:
         NEVER -> LIVE
+        NEVER -> PREVIOUSLY (when only part of the room's data was sent, e.g. due to a limit)
         LIVE -> PREVIOUSLY
         PREVIOUSLY -> LIVE
+        PREVIOUSLY -> PREVIOUSLY (with a later token, when more of the data was sent)
     """
 
     # The room has never been sent down (or we have forgotten we have sent it
@@ -820,6 +955,20 @@ class MutableRoomStatusMap(RoomStatusMap[T]):
 
             self._statuses[room_id] = HaveSentRoom.live()
 
+    def record_partially_sent_rooms(
+        self, room_ids: StrCollection, last_token: T
+    ) -> None:
+        """Record that we have sent these rooms in the response, but only up to
+        `last_token` (exclusive of anything after it).
+
+        Used for Sticky Events, which are implicitly paginated by the server.
+        But this is not necessarily a good pattern to follow for future work,
+        so consider alternatives.
+        See: https://github.com/matrix-org/matrix-spec-proposals/pull/4480#discussion_r4165887827
+        """
+        for room_id in room_ids:
+            self._statuses[room_id] = HaveSentRoom.previously(last_token)
+
     def record_unsent_rooms(self, room_ids: StrCollection, from_token: T) -> None:
         """Record that we have not sent these rooms in the response, but there
         have been updates.
@@ -865,6 +1014,8 @@ class PerConnectionState:
         receipts: The status of each room for the receipts stream.
         room_configs: Map from room_id to the `RoomSyncConfig` of all
             rooms that we have previously sent down.
+        account_data: The status of each room for the account_data stream.
+        sticky_events: The status of each room for the sticky events stream.
     """
 
     last_used_ts: int | None = None
@@ -872,6 +1023,7 @@ class PerConnectionState:
     rooms: RoomStatusMap[RoomStreamToken] = attr.Factory(RoomStatusMap)
     receipts: RoomStatusMap[MultiWriterStreamToken] = attr.Factory(RoomStatusMap)
     account_data: RoomStatusMap[int] = attr.Factory(RoomStatusMap)
+    sticky_events: RoomStatusMap[MultiWriterStreamToken] = attr.Factory(RoomStatusMap)
 
     room_configs: Mapping[str, RoomSyncConfig] = attr.Factory(dict)
 
@@ -884,6 +1036,7 @@ class PerConnectionState:
             rooms=self.rooms.get_mutable(),
             receipts=self.receipts.get_mutable(),
             account_data=self.account_data.get_mutable(),
+            sticky_events=self.sticky_events.get_mutable(),
             room_configs=ChainMap({}, room_configs),
         )
 
@@ -893,11 +1046,18 @@ class PerConnectionState:
             rooms=self.rooms.copy(),
             receipts=self.receipts.copy(),
             account_data=self.account_data.copy(),
+            sticky_events=self.sticky_events.copy(),
             room_configs=dict(self.room_configs),
         )
 
     def __len__(self) -> int:
-        return len(self.rooms) + len(self.receipts) + len(self.room_configs)
+        return (
+            len(self.account_data)
+            + len(self.rooms)
+            + len(self.receipts)
+            + len(self.sticky_events)
+            + len(self.room_configs)
+        )
 
 
 @attr.s(auto_attribs=True)
@@ -972,6 +1132,7 @@ class MutablePerConnectionState(PerConnectionState):
     rooms: MutableRoomStatusMap[RoomStreamToken]
     receipts: MutableRoomStatusMap[MultiWriterStreamToken]
     account_data: MutableRoomStatusMap[int]
+    sticky_events: MutableRoomStatusMap[MultiWriterStreamToken]
 
     room_configs: ChainMap[str, RoomSyncConfig]
 
@@ -992,6 +1153,7 @@ class MutablePerConnectionState(PerConnectionState):
             bool(self.rooms.get_updates())
             or bool(self.receipts.get_updates())
             or bool(self.account_data.get_updates())
+            or bool(self.sticky_events.get_updates())
             or bool(self.get_room_config_updates())
             or any(
                 change.has_updates(clock)

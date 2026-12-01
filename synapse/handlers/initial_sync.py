@@ -30,7 +30,7 @@ from synapse.api.constants import (
     Membership,
 )
 from synapse.api.errors import SynapseError
-from synapse.events.utils import FilteredEvent, SerializeEventConfig
+from synapse.events.utils import FilteredEvent
 from synapse.events.validator import EventValidator
 from synapse.handlers.presence import format_user_presence_state
 from synapse.handlers.receipts import ReceiptEventSource
@@ -160,7 +160,9 @@ class InitialSyncHandler:
             to_key=now_token.receipt_key,
         )
 
-        receipt = ReceiptEventSource.filter_out_private_receipts(receipt, user_id)
+        receipt = ReceiptEventSource.filter_out_private_receipts(
+            receipt, user_id, await self.store.get_server_announcement_room_ids()
+        )
 
         tags_by_room = await self.store.get_tags_for_user(user_id)
 
@@ -169,7 +171,9 @@ class InitialSyncHandler:
 
         public_room_ids = await self.store.get_public_room_ids()
 
-        serializer_options = SerializeEventConfig(as_client_event=as_client_event)
+        serializer_options = await self._event_serializer.create_config(
+            as_client_event=as_client_event
+        )
 
         async def handle_room(event: RoomsForUser) -> None:
             d: JsonDict = {
@@ -395,7 +399,9 @@ class InitialSyncHandler:
         end_token = StreamToken.START.copy_and_replace(StreamKeyType.ROOM, stream_token)
 
         time_now = self.clock.time_msec()
-        serialize_options = SerializeEventConfig(requester=requester)
+        serialize_options = await self._event_serializer.create_config(
+            requester=requester
+        )
 
         return {
             "membership": membership,
@@ -436,7 +442,9 @@ class InitialSyncHandler:
 
         # TODO: These concurrently
         time_now = self.clock.time_msec()
-        serialize_options = SerializeEventConfig(requester=requester)
+        serialize_options = await self._event_serializer.create_config(
+            requester=requester
+        )
         # Don't bundle aggregations as this is a deprecated API.
         state = await self._event_serializer.serialize_events(
             [FilteredEvent.state(e) for e in current_state.values()],
@@ -480,6 +488,7 @@ class InitialSyncHandler:
             return ReceiptEventSource.filter_out_private_receipts(
                 receipts,
                 requester.user.to_string(),
+                await self.store.get_server_announcement_room_ids(),
             )
 
         presence, receipts, (messages, token) = await make_deferred_yieldable(

@@ -64,7 +64,7 @@ class ReplicationSendEventsRestServlet(ReplicationEndpoint):
 
         200 OK
 
-        { "stream_id": 12345, "event_id": "$abcdef..." }
+        { "stream_id": 12345, "event_id": "$abcdef...", "received_ts": 424242 }
 
     Responds with a 409 when a `PartialStateConflictError` is raised due to an event
     context that needs to be recomputed due to the un-partial stating of a room.
@@ -141,9 +141,7 @@ class ReplicationSendEventsRestServlet(ReplicationEndpoint):
                 )
                 event.internal_metadata.outlier = event_payload["outlier"]
 
-                requester = Requester.deserialize(
-                    self.store, event_payload["requester"]
-                )
+                requester = Requester.deserialize(event_payload["requester"])
                 context = EventContext.deserialize(
                     self._storage_controllers, event_payload["context"]
                 )
@@ -173,6 +171,7 @@ class ReplicationSendEventsRestServlet(ReplicationEndpoint):
             200,
             {
                 "stream_id": last_event.internal_metadata.stream_ordering,
+                "received_ts": last_event.internal_metadata.received_ts,
                 "event_id": last_event.event_id,
             },
         )

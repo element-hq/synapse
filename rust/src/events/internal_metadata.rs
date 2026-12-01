@@ -21,8 +21,8 @@
 //! Implements the internal metadata class attached to events.
 //!
 //! The internal metadata is a bit like a `TypedDict`, in that most of
-//! it is stored as a JSON dict in the DB (the exceptions being `outlier`
-//! and `stream_ordering` which have their own columns in the database).
+//! it is stored as a JSON dict in the DB (the exceptions being `outlier`,
+//! `received_ts` and `stream_ordering` which have their own columns in the database).
 //! Most events have zero, or only a few, of these keys
 //! set. Therefore, since we care more about memory size than performance here,
 //! we store these fields in a mapping.
@@ -272,6 +272,14 @@ struct EventInternalMetadataInner {
 
     /// The stream ordering of this event. None, until it has been persisted.
     pub stream_ordering: Option<NonZeroI64>,
+
+    /// The timestamp of receipt on this server (in milliseconds since the epoch) of this event.
+    ///
+    /// None in two cases:
+    /// - before the event has been persisted
+    /// - events before Synapse v0.16.0 do not have this available
+    pub received_ts: Option<i64>,
+
     pub instance_name: Option<String>,
 
     /// The event ID of the redaction event, if this event has been redacted.
@@ -476,7 +484,7 @@ impl EventInternalMetadataInner {
     }
 }
 
-#[pyclass(frozen)]
+#[pyclass(frozen, skip_from_py_object)]
 #[derive(Clone)]
 pub struct EventInternalMetadata {
     inner: Arc<RwLock<EventInternalMetadataInner>>,
@@ -498,6 +506,49 @@ impl EventInternalMetadata {
             .write()
             .map_err(|_| PyRuntimeError::new_err("EventInternalMetadata lock poisoned"))
     }
+
+    /// The event ID of the redaction event, if this event has been redacted.
+    pub fn redacted_by(&self) -> PyResult<Option<String>> {
+        Ok(self.read_inner()?.redacted_by.clone())
+    }
+
+    /// The transaction ID, if set when the event was created.
+    ///
+    /// The transaction ID comes from the `txn_id` path parameter of the
+    /// client-server API request used to send the event.
+    pub fn txn_id(&self) -> PyResult<Option<String>> {
+        Ok(self.read_inner()?.get_txn_id().map(|s| s.to_owned()))
+    }
+
+    /// The device ID of the sender, if set.
+    pub fn device_id(&self) -> PyResult<Option<String>> {
+        Ok(self.read_inner()?.get_device_id().map(|s| s.to_owned()))
+    }
+
+    /// The access token ID of the sender, if set.
+    pub fn token_id(&self) -> PyResult<Option<i64>> {
+        Ok(self.read_inner()?.get_token_id())
+    }
+
+    /// The delay ID, set only if the event was a delayed event.
+    pub fn delay_id(&self) -> PyResult<Option<String>> {
+        Ok(self.read_inner()?.get_delay_id().map(|s| s.to_owned()))
+    }
+
+    /// Whether the event has been soft failed.
+    pub fn soft_failed(&self) -> PyResult<bool> {
+        Ok(self.read_inner()?.is_soft_failed())
+    }
+
+    /// Whether the policy server marked this event as spammy.
+    pub fn policy_server_spammy(&self) -> PyResult<bool> {
+        Ok(self.read_inner()?.get_policy_server_spammy())
+    }
+
+    /// Whether a spam checker marked this event as spammy.
+    pub fn spam_checker_spammy(&self) -> PyResult<bool> {
+        Ok(self.read_inner()?.get_spam_checker_spammy())
+    }
 }
 
 /// Helper to convert `None` to an `AttributeError` for a property getter.
@@ -510,7 +561,7 @@ fn attr_err<T>(val: Option<T>, name: &str) -> PyResult<T> {
 #[pymethods]
 impl EventInternalMetadata {
     #[new]
-    fn new(dict: &Bound<'_, PyDict>) -> PyResult<Self> {
+    pub fn new(dict: &Bound<'_, PyDict>) -> PyResult<Self> {
         let mut data = Vec::with_capacity(dict.len());
 
         for (key, value) in dict.iter() {
@@ -529,6 +580,7 @@ impl EventInternalMetadata {
             inner: Arc::new(RwLock::new(EventInternalMetadataInner {
                 data,
                 stream_ordering: None,
+                received_ts: None,
                 instance_name: None,
                 redacted_by: None,
                 outlier: false,
@@ -536,7 +588,10 @@ impl EventInternalMetadata {
         })
     }
 
-    fn copy(&self) -> PyResult<Self> {
+    /// Create a deep copy of this `EventInternalMetadata` to allow modification
+    /// without affecting other references to the same metadata. This is needed
+    /// when we clone an event.
+    pub fn deep_copy(&self) -> PyResult<Self> {
         let guard = self.read_inner()?;
         Ok(EventInternalMetadata {
             inner: Arc::new(RwLock::new(guard.clone())),
@@ -560,7 +615,7 @@ impl EventInternalMetadata {
         Ok(dict.into())
     }
 
-    fn is_outlier(&self) -> PyResult<bool> {
+    pub fn is_outlier(&self) -> PyResult<bool> {
         Ok(self.read_inner()?.is_outlier())
     }
 
@@ -602,6 +657,16 @@ impl EventInternalMetadata {
     #[setter]
     fn set_stream_ordering(&self, val: Option<NonZeroI64>) -> PyResult<()> {
         self.write_inner()?.stream_ordering = val;
+        Ok(())
+    }
+
+    #[getter]
+    pub fn get_received_ts(&self) -> PyResult<Option<i64>> {
+        Ok(self.read_inner()?.received_ts)
+    }
+    #[setter]
+    fn set_received_ts(&self, val: Option<i64>) -> PyResult<()> {
+        self.write_inner()?.received_ts = val;
         Ok(())
     }
 
@@ -723,7 +788,7 @@ impl EventInternalMetadata {
         attr_err(self.read_inner()?.get_redacted(), "redacted")
     }
     #[setter]
-    fn set_redacted(&self, obj: bool) -> PyResult<()> {
+    pub fn set_redacted(&self, obj: bool) -> PyResult<()> {
         self.write_inner()?.set_redacted(obj);
         Ok(())
     }
@@ -742,7 +807,7 @@ impl EventInternalMetadata {
 
     /// The calculated auth event IDs, if it was set when the event was created.
     #[getter]
-    fn get_calculated_auth_event_ids(&self) -> PyResult<Vec<String>> {
+    pub fn get_calculated_auth_event_ids(&self) -> PyResult<Vec<String>> {
         let guard = self.read_inner()?;
         attr_err(
             guard.get_calculated_auth_event_ids().cloned(),

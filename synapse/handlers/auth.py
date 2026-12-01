@@ -277,9 +277,7 @@ class AuthHandler:
         # response.
         self._extra_attributes: dict[str, SsoLoginExtraAttributes] = {}
 
-        self._auth_delegation_enabled = (
-            hs.config.mas.enabled or hs.config.experimental.msc3861.enabled
-        )
+        self._auth_delegation_enabled = hs.config.mas.enabled
 
     async def validate_user_via_ui_auth(
         self,
@@ -332,7 +330,8 @@ class AuthHandler:
         """
         if self._auth_delegation_enabled:
             raise SynapseError(
-                HTTPStatus.INTERNAL_SERVER_ERROR, "UIA shouldn't be used with MSC3861"
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "UIA shouldn't be used when auth is delegated",
             )
 
         if not requester.access_token_id:
@@ -487,7 +486,11 @@ class AuthHandler:
         """
 
         sid: str | None = None
-        authdict = clientdict.pop("auth", {})
+        # `auth` is optional, so an explicit `null` means the same as `{}`, ie. no
+        # auth stage attempted yet.
+        authdict = clientdict.pop("auth", None)
+        if authdict is None:
+            authdict = {}
         if "session" in authdict:
             sid = authdict["session"]
 
@@ -648,7 +651,7 @@ class AuthHandler:
                 not send a session ID, returns None.
         """
         sid = None
-        if clientdict and "auth" in clientdict:
+        if clientdict and clientdict.get("auth") is not None:
             authdict = clientdict["auth"]
             if "session" in authdict:
                 sid = authdict["session"]

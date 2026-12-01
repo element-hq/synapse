@@ -38,7 +38,6 @@ from synapse.crypto.event_signing import (
     resign_event,
 )
 from synapse.events import EventBase, make_event_from_dict
-from synapse.events.utils import prune_event_dict
 from synapse.storage._base import SQLBaseStore, db_to_json, make_in_list_sql_clause
 from synapse.storage.database import (
     DatabasePool,
@@ -63,6 +62,7 @@ from synapse.storage.databases.main.state_deltas import StateDeltasStore
 from synapse.storage.databases.main.stream import StreamWorkerStore
 from synapse.storage.engines import PostgresEngine
 from synapse.storage.types import Cursor
+from synapse.synapse_rust.events import redact_event
 from synapse.types import JsonDict, RoomStreamToken, StateMap, StrCollection
 from synapse.types.handlers import SLIDING_SYNC_DEFAULT_BUMP_EVENT_TYPES
 from synapse.types.state import StateFilter
@@ -279,11 +279,6 @@ class EventsBackgroundUpdatesStore(
         )
 
         ################################################################################
-
-        self.db_pool.updates.register_background_update_handler(
-            _BackgroundUpdates.EVENT_EDGES_DROP_INVALID_ROWS,
-            self._background_drop_invalid_event_edges_rows,
-        )
 
         self.db_pool.updates.register_background_index_update(
             _BackgroundUpdates.EVENT_EDGES_REPLACE_INDEX,
@@ -1445,10 +1440,11 @@ class EventsBackgroundUpdatesStore(
                 """,
                 (last_stream, batch_size),
             )
-            row_count = txn.rowcount
-            if row_count == 0:
+            # We need to read the rows before calling `rowcount`.
+            last_stream = max((row[0] for row in txn), default=None)
+            if last_stream is None:
                 return 0
-            last_stream = max(row[0] for row in txn)
+            row_count = txn.rowcount
             logger.info("populated stream_ordering2 up to %i", last_stream)
 
             self.db_pool.updates._background_update_progress_txn(
@@ -1496,102 +1492,6 @@ class EventsBackgroundUpdatesStore(
         )
 
         return 0
-
-    async def _background_drop_invalid_event_edges_rows(
-        self, progress: JsonDict, batch_size: int
-    ) -> int:
-        """Drop invalid rows from event_edges
-
-        This only runs for postgres. For SQLite, it all happens synchronously.
-
-        Firstly, drop any rows with is_state=True. These may have been added a long time
-        ago, but they are no longer used.
-
-        We also drop rows that do not correspond to entries in `events`, and add a
-        foreign key.
-        """
-
-        last_event_id = progress.get("last_event_id", "")
-
-        def drop_invalid_event_edges_txn(txn: LoggingTransaction) -> bool:
-            """Returns True if we're done."""
-
-            # first we need to find an endpoint.
-            txn.execute(
-                """
-                SELECT event_id FROM event_edges
-                WHERE event_id > ?
-                ORDER BY event_id
-                LIMIT 1 OFFSET ?
-                """,
-                (last_event_id, batch_size),
-            )
-
-            endpoint = None
-            row = txn.fetchone()
-
-            if row:
-                endpoint = row[0]
-
-            where_clause = "ee.event_id > ?"
-            args = [last_event_id]
-            if endpoint:
-                where_clause += " AND ee.event_id <= ?"
-                args.append(endpoint)
-
-            # now delete any that:
-            #   - have is_state=TRUE, or
-            #   - do not correspond to a row in `events`
-            txn.execute(
-                f"""
-                DELETE FROM event_edges
-                WHERE event_id IN (
-                   SELECT ee.event_id
-                   FROM event_edges ee
-                     LEFT JOIN events ev USING (event_id)
-                   WHERE ({where_clause}) AND
-                     (is_state OR ev.event_id IS NULL)
-                )""",
-                args,
-            )
-
-            logger.info(
-                "cleaned up event_edges up to %s: removed %i/%i rows",
-                endpoint,
-                txn.rowcount,
-                batch_size,
-            )
-
-            if endpoint is not None:
-                self.db_pool.updates._background_update_progress_txn(
-                    txn,
-                    _BackgroundUpdates.EVENT_EDGES_DROP_INVALID_ROWS,
-                    {"last_event_id": endpoint},
-                )
-                return False
-
-            # if that was the final batch, we validate the foreign key.
-            #
-            # The constraint should have been in place and enforced for new rows since
-            # before we started deleting invalid rows, so there's no chance for any
-            # invalid rows to have snuck in the meantime. In other words, this really
-            # ought to succeed.
-            logger.info("cleaned up event_edges; enabling foreign key")
-            txn.execute(
-                "ALTER TABLE event_edges VALIDATE CONSTRAINT event_edges_event_id_fkey"
-            )
-            return True
-
-        done = await self.db_pool.runInteraction(
-            desc="drop_invalid_event_edges", func=drop_invalid_event_edges_txn
-        )
-
-        if done:
-            await self.db_pool.updates._end_background_update(
-                _BackgroundUpdates.EVENT_EDGES_DROP_INVALID_ROWS
-            )
-
-        return batch_size
 
     async def _background_events_populate_state_key_rejections(
         self, progress: JsonDict, batch_size: int
@@ -2824,14 +2724,14 @@ class EventsBackgroundUpdatesStore(
             # with the provided old key.
             if old_verify_key is not None:
                 old_key_id = f"{old_verify_key.alg}:{old_verify_key.version}"
-                server_sigs = event.signatures.get(self.hs.hostname, {})
-                if old_key_id not in server_sigs:
+                old_sig = event.signatures.get_signature(self.hs.hostname, old_key_id)
+                if old_sig is None:
                     # Event wasn't signed with this key ID at all, skip.
                     continue
 
                 # Verify the signature is genuinely from this key. We prune
                 # first since signatures are computed over the redacted form.
-                pruned = prune_event_dict(event.room_version, event.get_pdu_json())
+                pruned = redact_event(event).get_pdu_json()
                 try:
                     verify_signed_json(pruned, self.hs.hostname, old_verify_key)
                 except SignatureVerifyException:

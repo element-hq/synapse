@@ -12,7 +12,7 @@
 # There is an optional PYTHON_VERSION build argument which sets the
 # version of python to build against: for example:
 #
-#    DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile --build-arg PYTHON_VERSION=3.10 .
+#    DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile --build-arg PYTHON_VERSION=3.11 .
 #
 
 # Irritatingly, there is no blessed guide on how to distribute an application with its
@@ -22,7 +22,7 @@
 
 ARG DEBIAN_VERSION=trixie
 ARG PYTHON_VERSION=3.13
-ARG POETRY_VERSION=2.2.1
+ARG POETRY_VERSION=2.4.1
 
 ###
 ### Stage 0: generate requirements.txt
@@ -130,6 +130,8 @@ RUN dpkg --add-architecture amd64
 # Fetch the runtime dependencies debs for both architectures
 # We do that by building a recursive list of packages we need to download with `apt-cache depends`
 # and then downloading them with `apt-get download`.
+# Strip any `:arch` qualifier `apt-cache depends` emits: an explicit qualifier wins
+# over APT::Architecture, which would fetch that package for the wrong arch.
 RUN \
   --mount=type=cache,target=/var/cache/apt,sharing=locked \
   --mount=type=cache,target=/var/lib/apt,sharing=locked \
@@ -142,7 +144,7 @@ RUN \
       libwebp7 \
       xmlsec1 \
       libjemalloc2 \
-    | grep '^\w' > /tmp/pkg-list && \
+    | grep '^\w' | sed 's/:.*//' | sort -u > /tmp/pkg-list && \
   for arch in arm64 amd64; do \
     mkdir -p /tmp/debs-${arch} && \
     chown _apt:root /tmp/debs-${arch} && \
@@ -202,6 +204,9 @@ EXPOSE 8008/tcp 8448/tcp
 # 19090: Metrics listener port for the main process (metrics must be enabled with
 # SYNAPSE_ENABLE_METRICS=1).
 EXPOSE 19090/tcp
+
+# Python's `print()` buffers output by default, this tells Python to disable buffering.
+ENV PYTHONUNBUFFERED=1
 
 ENTRYPOINT ["/start.py"]
 
