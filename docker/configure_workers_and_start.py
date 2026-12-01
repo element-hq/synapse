@@ -66,6 +66,7 @@ import subprocess
 import sys
 from argparse import ArgumentParser
 from collections import defaultdict
+from enum import StrEnum
 from itertools import chain
 from pathlib import Path
 from typing import (
@@ -92,21 +93,47 @@ MAIN_PROCESS_UNIX_SOCKET_PRIVATE_PATH = "/run/main_private.sock"
 # during processing with the name of the worker.
 WORKER_PLACEHOLDER_NAME = "placeholder_name"
 
+
+class WorkerType(StrEnum):
+    """Represents the type of the worker (as requested in `SYNAPSE_WORKER_TYPES`)."""
+
+    PUSHER = "pusher"
+    USER_DIR = "user_dir"
+    MEDIA_REPOSITORY = "media_repository"
+    APPSERVICE = "appservice"
+    FEDERATION_SENDER = "federation_sender"
+    SYNCHROTRON = "synchrotron"
+    CLIENT_READER = "client_reader"
+    FEDERATION_READER = "federation_reader"
+    FEDERATION_INBOUND = "federation_inbound"
+    EVENT_PERSISTER = "event_persister"
+    BACKGROUND_WORKER = "background_worker"
+    EVENT_CREATOR = "event_creator"
+    ACCOUNT_DATA = "account_data"
+    PRESENCE = "presence"
+    RECEIPTS = "receipts"
+    TO_DEVICE = "to_device"
+    DEVICE_LISTS = "device_lists"
+    TYPING = "typing"
+    PUSH_RULES = "push_rules"
+    THREAD_SUBSCRIPTIONS = "thread_subscriptions"
+
+
 # Workers with exposed endpoints needs either "client", "federation", or "media" listener_resources
 # Watching /_matrix/client needs a "client" listener
 # Watching /_matrix/federation needs a "federation" listener
 # Watching /_matrix/media and related needs a "media" listener
 # Stream Writers require "client" and "replication" listeners because they
 #   have to attach by instance_map to the master process and have client endpoints.
-WORKERS_CONFIG: dict[str, dict[str, Any]] = {
-    "pusher": {
+WORKERS_CONFIG: dict[WorkerType, dict[str, Any]] = {
+    WorkerType.PUSHER: {
         "app": "synapse.app.generic_worker",
         "listener_resources": [],
         "endpoint_patterns": [],
         "shared_extra_conf": {},
         "worker_extra_conf": "",
     },
-    "user_dir": {
+    WorkerType.USER_DIR: {
         "app": "synapse.app.generic_worker",
         "listener_resources": ["client"],
         "endpoint_patterns": [
@@ -117,7 +144,7 @@ WORKERS_CONFIG: dict[str, dict[str, Any]] = {
         },
         "worker_extra_conf": "",
     },
-    "media_repository": {
+    WorkerType.MEDIA_REPOSITORY: {
         "app": "synapse.app.generic_worker",
         "listener_resources": ["media", "client", "replication"],
         "endpoint_patterns": [
@@ -137,7 +164,7 @@ WORKERS_CONFIG: dict[str, dict[str, Any]] = {
         },
         "worker_extra_conf": "enable_media_repo: true",
     },
-    "appservice": {
+    WorkerType.APPSERVICE: {
         "app": "synapse.app.generic_worker",
         "listener_resources": [],
         "endpoint_patterns": [],
@@ -146,14 +173,14 @@ WORKERS_CONFIG: dict[str, dict[str, Any]] = {
         },
         "worker_extra_conf": "",
     },
-    "federation_sender": {
+    WorkerType.FEDERATION_SENDER: {
         "app": "synapse.app.generic_worker",
         "listener_resources": [],
         "endpoint_patterns": [],
         "shared_extra_conf": {},
         "worker_extra_conf": "",
     },
-    "synchrotron": {
+    WorkerType.SYNCHROTRON: {
         "app": "synapse.app.generic_worker",
         "listener_resources": ["client"],
         "endpoint_patterns": [
@@ -165,7 +192,7 @@ WORKERS_CONFIG: dict[str, dict[str, Any]] = {
         "shared_extra_conf": {},
         "worker_extra_conf": "",
     },
-    "client_reader": {
+    WorkerType.CLIENT_READER: {
         "app": "synapse.app.generic_worker",
         "listener_resources": ["client"],
         "endpoint_patterns": [
@@ -212,7 +239,7 @@ WORKERS_CONFIG: dict[str, dict[str, Any]] = {
         "shared_extra_conf": {},
         "worker_extra_conf": "",
     },
-    "federation_reader": {
+    WorkerType.FEDERATION_READER: {
         "app": "synapse.app.generic_worker",
         "listener_resources": ["federation"],
         "endpoint_patterns": [
@@ -243,21 +270,21 @@ WORKERS_CONFIG: dict[str, dict[str, Any]] = {
         "shared_extra_conf": {},
         "worker_extra_conf": "",
     },
-    "federation_inbound": {
+    WorkerType.FEDERATION_INBOUND: {
         "app": "synapse.app.generic_worker",
         "listener_resources": ["federation"],
         "endpoint_patterns": ["/_matrix/federation/(v1|v2)/send/"],
         "shared_extra_conf": {},
         "worker_extra_conf": "",
     },
-    "event_persister": {
+    WorkerType.EVENT_PERSISTER: {
         "app": "synapse.app.generic_worker",
         "listener_resources": ["replication"],
         "endpoint_patterns": [],
         "shared_extra_conf": {},
         "worker_extra_conf": "",
     },
-    "background_worker": {
+    WorkerType.BACKGROUND_WORKER: {
         "app": "synapse.app.generic_worker",
         "listener_resources": [],
         "endpoint_patterns": [],
@@ -266,7 +293,7 @@ WORKERS_CONFIG: dict[str, dict[str, Any]] = {
         "shared_extra_conf": {"run_background_tasks_on": WORKER_PLACEHOLDER_NAME},
         "worker_extra_conf": "",
     },
-    "event_creator": {
+    WorkerType.EVENT_CREATOR: {
         "app": "synapse.app.generic_worker",
         "listener_resources": ["client"],
         "endpoint_patterns": [
@@ -280,7 +307,7 @@ WORKERS_CONFIG: dict[str, dict[str, Any]] = {
         "shared_extra_conf": {},
         "worker_extra_conf": "",
     },
-    "account_data": {
+    WorkerType.ACCOUNT_DATA: {
         "app": "synapse.app.generic_worker",
         "listener_resources": ["client", "replication"],
         "endpoint_patterns": [
@@ -290,14 +317,14 @@ WORKERS_CONFIG: dict[str, dict[str, Any]] = {
         "shared_extra_conf": {},
         "worker_extra_conf": "",
     },
-    "presence": {
+    WorkerType.PRESENCE: {
         "app": "synapse.app.generic_worker",
         "listener_resources": ["client", "replication"],
         "endpoint_patterns": ["^/_matrix/client/(api/v1|r0|v3|unstable)/presence/"],
         "shared_extra_conf": {},
         "worker_extra_conf": "",
     },
-    "receipts": {
+    WorkerType.RECEIPTS: {
         "app": "synapse.app.generic_worker",
         "listener_resources": ["client", "replication"],
         "endpoint_patterns": [
@@ -307,21 +334,21 @@ WORKERS_CONFIG: dict[str, dict[str, Any]] = {
         "shared_extra_conf": {},
         "worker_extra_conf": "",
     },
-    "to_device": {
+    WorkerType.TO_DEVICE: {
         "app": "synapse.app.generic_worker",
         "listener_resources": ["client", "replication"],
         "endpoint_patterns": ["^/_matrix/client/(r0|v3|unstable)/sendToDevice/"],
         "shared_extra_conf": {},
         "worker_extra_conf": "",
     },
-    "device_lists": {
+    WorkerType.DEVICE_LISTS: {
         "app": "synapse.app.generic_worker",
         "listener_resources": ["client", "replication"],
         "endpoint_patterns": [],
         "shared_extra_conf": {},
         "worker_extra_conf": "",
     },
-    "typing": {
+    WorkerType.TYPING: {
         "app": "synapse.app.generic_worker",
         "listener_resources": ["client", "replication"],
         "endpoint_patterns": [
@@ -330,14 +357,14 @@ WORKERS_CONFIG: dict[str, dict[str, Any]] = {
         "shared_extra_conf": {},
         "worker_extra_conf": "",
     },
-    "push_rules": {
+    WorkerType.PUSH_RULES: {
         "app": "synapse.app.generic_worker",
         "listener_resources": ["client", "replication"],
         "endpoint_patterns": ["^/_matrix/client/(api/v1|r0|v3|unstable)/pushrules/"],
         "shared_extra_conf": {},
         "worker_extra_conf": "",
     },
-    "thread_subscriptions": {
+    WorkerType.THREAD_SUBSCRIPTIONS: {
         "app": "synapse.app.generic_worker",
         "listener_resources": ["client", "replication"],
         "endpoint_patterns": [
@@ -493,7 +520,7 @@ def convert(src: str, dst: str, **template_vars: object) -> None:
 
 def add_worker_roles_to_shared_config(
     shared_config: dict,
-    worker_types_set: set[str],
+    worker_types_set: set[WorkerType],
     worker_name: str,
     worker_port: int,
 ) -> None:
@@ -503,8 +530,8 @@ def add_worker_roles_to_shared_config(
     Args:
         shared_config: The config dict that all worker instances share (after being
             converted to YAML)
-        worker_types_set: The type of worker (one of those defined in WORKERS_CONFIG).
-            This list can be a single worker type or multiple.
+        worker_types_set: The type of worker. This set can be a single worker type or
+            multiple.
         worker_name: The name of the worker instance.
         worker_port: The HTTP replication port that the worker instance is listening on.
     """
@@ -512,44 +539,42 @@ def add_worker_roles_to_shared_config(
     # streams
     instance_map = shared_config.setdefault("instance_map", {})
 
-    # This is a list of the stream_writers.
-    stream_writers = {
-        "account_data",
-        "events",
-        "device_lists",
-        "presence",
-        "receipts",
-        "to_device",
-        "typing",
-        "push_rules",
-        "thread_subscriptions",
-        # We can't include `quarantined_media_changes` here
-        # because the worker type is actually called `media_repository`
-        # "quarantined_media_changes",
+    # Map from worker type to the name of the stream it writes to.
+    stream_writers: dict[WorkerType, str] = {
+        WorkerType.ACCOUNT_DATA: "account_data",
+        WorkerType.EVENT_PERSISTER: "events",
+        WorkerType.DEVICE_LISTS: "device_lists",
+        WorkerType.PRESENCE: "presence",
+        WorkerType.RECEIPTS: "receipts",
+        WorkerType.TO_DEVICE: "to_device",
+        WorkerType.TYPING: "typing",
+        WorkerType.PUSH_RULES: "push_rules",
+        WorkerType.THREAD_SUBSCRIPTIONS: "thread_subscriptions",
+        # FIXME: `media_repository` -> `quarantined_media_changes`
     }
 
     # Worker-type specific sharding config. Now a single worker can fulfill multiple
     # roles, check each.
-    if "pusher" in worker_types_set:
+    if WorkerType.PUSHER in worker_types_set:
         shared_config.setdefault("pusher_instances", []).append(worker_name)
 
-    if "federation_sender" in worker_types_set:
+    if WorkerType.FEDERATION_SENDER in worker_types_set:
         shared_config.setdefault("federation_sender_instances", []).append(worker_name)
 
-    if "media_repository" in worker_types_set:
+    if WorkerType.MEDIA_REPOSITORY in worker_types_set:
         # Handle media_repository being the writer for quarantined_media_changes
         # as a special-case
         shared_config.setdefault("stream_writers", {}).setdefault(
             "quarantined_media_changes", []
         ).append(worker_name)
 
-    # Update the list of stream writers. It's convenient that the name of the worker
-    # type is the same as the stream to write. Iterate over the whole list in case there
-    # is more than one.
-    for worker in worker_types_set:
-        if worker in stream_writers:
+    # Update the list of stream writers. Iterate over the whole list in case there is
+    # more than one.
+    for worker_type in worker_types_set:
+        stream_name = stream_writers.get(worker_type)
+        if stream_name is not None:
             shared_config.setdefault("stream_writers", {}).setdefault(
-                worker, []
+                stream_name, []
             ).append(worker_name)
 
             # Map of stream writer instance names to host/ports combos
@@ -663,7 +688,7 @@ def apply_requested_multiplier_for_worker(worker_types: list[str]) -> list[str]:
     return new_worker_types
 
 
-def is_sharding_allowed_for_worker_type(worker_type: str) -> bool:
+def is_sharding_allowed_for_worker_type(worker_type: WorkerType) -> bool:
     """Helper to check to make sure worker types that cannot have multiples do not.
 
     Args:
@@ -671,12 +696,12 @@ def is_sharding_allowed_for_worker_type(worker_type: str) -> bool:
     Returns: True if allowed, False if not
     """
     return worker_type not in [
-        "background_worker",
-        "account_data",
-        "presence",
-        "receipts",
-        "typing",
-        "to_device",
+        WorkerType.BACKGROUND_WORKER,
+        WorkerType.ACCOUNT_DATA,
+        WorkerType.PRESENCE,
+        WorkerType.RECEIPTS,
+        WorkerType.TYPING,
+        WorkerType.TO_DEVICE,
     ]
 
 
@@ -735,11 +760,11 @@ class Worker:
     `stream_writers=account_data+presence+receipts+to_device+typing"` -> `1`
     """
 
-    worker_types: set[str]
+    worker_types: set[WorkerType]
     """
     ex.
-    `event_persister:2` -> `{"event_persister"}`
-    `stream_writers=account_data+presence+receipts+to_device+typing"` -> `{"account_data", "presence", "receipts","to_device", "typing"}
+    `event_persister:2` -> `{WorkerType.EVENT_PERSISTER}`
+    `stream_writers=account_data+presence+receipts+to_device+typing"` -> `{WorkerType.ACCOUNT_DATA, WorkerType.PRESENCE, WorkerType.RECEIPTS, WorkerType.TO_DEVICE, WorkerType.TYPING}`
     """
 
 
@@ -762,7 +787,7 @@ def parse_worker_types(
 
     # Similar to above, but more finely grained. This is used to determine we don't have
     # more than a single worker for cases where multiples would be bad(e.g. presence).
-    worker_type_shard_counter: dict[str, int] = defaultdict(int)
+    worker_type_shard_counter: dict[WorkerType, int] = defaultdict(int)
 
     # Map from worker name to `Worker`
     worker_dict: dict[str, Worker] = {}
@@ -809,9 +834,17 @@ def parse_worker_types(
 
         # Split the worker_type_string on "+", remove whitespace from ends then make
         # the list a set so it's deduplicated.
-        worker_types_set: set[str] = set(
-            split_and_strip_string(worker_type_string, "+")
-        )
+        worker_types_set: set[WorkerType] = set()
+        for worker_type_str in split_and_strip_string(worker_type_string, "+"):
+            # Verify this is a real defined worker type. If it's not, stop everything so
+            # it can be fixed.
+            try:
+                worker_types_set.add(WorkerType(worker_type_str))
+            except ValueError:
+                error(
+                    f"{worker_type_str} is an unknown worker type! Was found in "
+                    f"'{worker_type_string}'. Please fix!"
+                )
 
         if not worker_base_name:
             # No base name specified: generate one deterministically from set of
@@ -822,18 +855,9 @@ def parse_worker_types(
         #   worker_base_name which is the name for the worker, without counter.
         #   worker_types_set which is the set of worker types for this worker.
 
-        # Validate worker_type and make sure we don't allow sharding for a worker type
-        # that doesn't support it. Will error and stop if it is a problem,
-        # e.g. 'background_worker'.
+        # Make sure we don't allow sharding for a worker type that doesn't support it.
+        # Will error and stop if it is a problem, e.g. 'background_worker'.
         for worker_type in worker_types_set:
-            # Verify this is a real defined worker type. If it's not, stop everything so
-            # it can be fixed.
-            if worker_type not in WORKERS_CONFIG:
-                error(
-                    f"{worker_type} is an unknown worker type! Was found in "
-                    f"'{worker_type_string}'. Please fix!"
-                )
-
             if worker_type in worker_type_shard_counter:
                 if not is_sharding_allowed_for_worker_type(worker_type):
                     error(
@@ -943,7 +967,7 @@ def generate_worker_files(
     #   worker_type: {1234, 1235, ...}}
     # }
     # and will be used to construct 'upstream' nginx directives.
-    nginx_upstreams: dict[str, set[int]] = {}
+    nginx_upstreams: dict[WorkerType, set[int]] = {}
 
     # A map of: {"endpoint": "upstream"}, where "upstream" is a str representing what
     # will be placed after the proxy_pass directive. The main benefit to representing
@@ -1029,13 +1053,6 @@ def generate_worker_files(
             )
         else:
             healthcheck_urls.append("http://localhost:%d/health" % (worker_port,))
-
-        # Special case for event_persister: those are just workers that write to
-        # the `events` stream. For other workers, the worker name is the same
-        # name of the stream they write to, but for some reason it is not the
-        # case for event_persister.
-        if "event_persister" in worker.worker_types:
-            worker.worker_types.add("events")
 
         # Update the shared config with sharding-related options if necessary
         add_worker_roles_to_shared_config(
