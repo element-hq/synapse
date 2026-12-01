@@ -454,22 +454,22 @@ class SlidingSyncBody(RequestBodyModel):
             Absent, alias="org.matrix.msc4262.profiles"
         )
 
-    conn_id: StrictStr | None = None
+    conn_id: StrictStr | AbsentType = Absent
     lists: (
         dict[
             Annotated[str, StringConstraints(max_length=64, strict=True)],
             SlidingSyncList,
         ]
-        | None
-    ) = None
-    room_subscriptions: dict[StrictStr, RoomSubscription] | None = None
-    extensions: Extensions | None = None
+        | AbsentType
+    ) = Absent
+    room_subscriptions: dict[StrictStr, RoomSubscription] | AbsentType = Absent
+    extensions: Extensions | AbsentType = Absent
 
     @field_validator("lists")
     @classmethod
     def lists_length_check(
-        cls, value: dict[str, SlidingSyncList] | None
-    ) -> dict[str, SlidingSyncList] | None:
-        if value is not None:
+        cls, value: dict[str, SlidingSyncList] | AbsentType
+    ) -> dict[str, SlidingSyncList] | AbsentType:
+        if value is not Absent:
             assert len(value) <= 100, f"Max lists: 100 but saw {len(value)}"
         return value

@@ -255,9 +255,9 @@ class SlidingSyncRoomLists:
         from_token: StreamToken | None,
     ) -> SlidingSyncInterestedRooms:
         """Fetch the set of rooms that match the request"""
-        has_lists = sync_config.lists is not None and len(sync_config.lists) > 0
+        has_lists = sync_config.lists is not Absent and len(sync_config.lists) > 0
         has_room_subscriptions = (
-            sync_config.room_subscriptions is not None
+            sync_config.room_subscriptions is not Absent
             and len(sync_config.room_subscriptions) > 0
         )
 
@@ -920,7 +920,7 @@ class SlidingSyncRoomLists:
         """Get the lists/room subscriptions in scope for the sticky events extension
         (see `RoomSyncConfig.sticky_events`).
         """
-        if not self._enable_sticky_events or sync_config.extensions is None:
+        if not self._enable_sticky_events or sync_config.extensions is Absent:
             return _EMPTY_STICKY_EVENTS_SCOPE
 
         sticky_events_request = sync_config.extensions.sticky_events

@@ -274,9 +274,9 @@ class SlidingSyncHandler:
 
         # Get all of the room IDs that the user should be able to see in the sync
         # response
-        has_lists = sync_config.lists is not None and len(sync_config.lists) > 0
+        has_lists = sync_config.lists is not Absent and len(sync_config.lists) > 0
         has_room_subscriptions = (
-            sync_config.room_subscriptions is not None
+            sync_config.room_subscriptions is not Absent
             and len(sync_config.room_subscriptions) > 0
         )
 
@@ -1590,7 +1590,7 @@ class SlidingSyncHandler:
 
         # The room is only in scope when the extension is enabled with a
         # non-zero `limit`.
-        assert sync_config.extensions is not None
+        assert sync_config.extensions is not Absent
         sticky_events_request = sync_config.extensions.sticky_events
         assert sticky_events_request is not Absent
 
