@@ -798,3 +798,21 @@ class OutOfBandMembershipStateAfterTests(unittest.FederatingHomeserverTestCase):
         state_after = self._sync_state_after(room_id)
         self.assertEqual(state_after[(EventTypes.Name, "")], name_event_id)
         self.assertEqual(state_after[(EventTypes.Member, self.user_id)], leave_event_id)
+
+    def test_rejected_invite_excluded_room(self) -> None:
+        """An initial sync does not return a rejected remote invite in a room
+        excluded by the sync filter."""
+        room_id = f"!remote-room:{self.OTHER_SERVER_NAME}"
+        invite_event_id = self._receive_invite(room_id)
+        self._reject_invite(invite_event_id)
+
+        sync_filter = json.dumps(
+            {"room": {"include_leave": True, "not_rooms": [room_id]}}
+        )
+        channel = self.make_request(
+            "GET",
+            f"/_matrix/client/v3/sync?use_state_after=true&filter={sync_filter}",
+            access_token=self.user_tok,
+        )
+        self.assertEqual(channel.code, HTTPStatus.OK, channel.json_body)
+        self.assertNotIn(room_id, channel.json_body.get("rooms", {}).get("leave", {}))
