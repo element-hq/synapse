@@ -83,10 +83,6 @@ pre, code {
     padding-bottom: 16px;
 }
 
-.historical_message .sender_avatar {
-    opacity: 0.3;
-}
-
 /* spell out opacity and historical_message class names for Outlook aka Word */
 .historical_message .sender_name {
     color: #e3e3e3;
@@ -103,19 +99,6 @@ pre, code {
 .historical_message td,
 .message td {
     padding-top: 10px;
-}
-
-.sender_avatar {
-    width: 56px;
-    text-align: center;
-    vertical-align: top;
-}
-
-.sender_avatar img {
-    margin-top: -2px;
-    width: 32px;
-    height: 32px;
-    border-radius: 16px;
 }
 
 .sender_name  {

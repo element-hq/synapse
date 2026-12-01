@@ -1,7 +1,5 @@
 {%- for message in notif.messages %}
     <tr class="{{ "historical_message" if message.is_historical else "message" }}">
-        <td class="sender_avatar">
-        </td>
         <td class="message_contents">
             {%- if loop.index0 == 0 or notif.messages[loop.index0 - 1].sender_name != notif.messages[loop.index0].sender_name %}
                 <div class="sender_name">{%- if message.msgtype == "m.emote" %}*{%- endif %} {{ message.sender_name }}</div>
@@ -30,7 +28,6 @@
     </tr>
 {%- endfor %}
 <tr class="notif_link">
-    <td></td>
     <td>
         <a href="{{ notif.link }}">View {{ room.title }}</a>
     </td>
