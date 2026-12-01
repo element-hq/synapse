@@ -113,8 +113,8 @@ MAXINT = sys.maxsize
 
 def _parse_destination_strict(destination: str) -> tuple[str, int | None]:
     """`parse_and_validate_server_name`, except that a port must be 1-5 ASCII
-    digits up to 65535, as https://spec.matrix.org/latest/appendices/#server-name
-    requires.
+    digits, as https://spec.matrix.org/latest/appendices/#server-name requires,
+    and no bigger than 65535, as TCP/UDP ports allow.
 
     Raises:
         ValueError if the destination is invalid.
