@@ -286,10 +286,10 @@ class SlidingSyncBody(RequestBodyModel):
                     Field(strict=False),
                 ]
             ]
-            | None
-        ) = None
-        slow_get_all_rooms: StrictBool | None = False
-        filters: Filters | None = None
+            | AbsentType
+        ) = Absent
+        slow_get_all_rooms: StrictBool = False
+        filters: Filters | AbsentType = Absent
 
     class RoomSubscription(CommonRoomParameters):
         pass

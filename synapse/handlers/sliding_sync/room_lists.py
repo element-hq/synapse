@@ -508,7 +508,7 @@ class SlidingSyncRoomLists:
                 for list_key, list_config in sync_config.lists.items():
                     # Apply filters
                     filtered_sync_room_map = sync_room_map
-                    if list_config.filters is not None:
+                    if list_config.filters is not Absent:
                         filtered_sync_room_map = await self.filter_rooms_using_tables(
                             user_id,
                             sync_room_map,
@@ -743,7 +743,7 @@ class SlidingSyncRoomLists:
                 for list_key, list_config in sync_config.lists.items():
                     # Apply filters
                     filtered_sync_room_map = sync_room_map
-                    if list_config.filters is not None:
+                    if list_config.filters is not Absent:
                         filtered_sync_room_map = await self.filter_rooms(
                             sync_config.user,
                             sync_room_map,
