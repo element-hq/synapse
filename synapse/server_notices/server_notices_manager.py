@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 from synapse.api.constants import EventTypes, Membership, RoomCreationPreset
 from synapse.events import EventBase
 from synapse.types import JsonDict, Requester, StreamKeyType, UserID, create_requester
+from synapse.util.caches.descriptors import _CacheContext, cached
 
 if TYPE_CHECKING:
     from synapse.server import HomeServer
@@ -97,7 +98,10 @@ class ServerNoticesManager:
         )
         return event
 
-    async def maybe_get_notice_room_for_user(self, user_id: str) -> str | None:
+    @cached(cache_context=True)
+    async def maybe_get_notice_room_for_user(
+        self, user_id: str, cache_context: _CacheContext
+    ) -> str | None:
         """Try to look up the server notice room for this user if it exists.
 
         Does not create one if none can be found.
@@ -112,8 +116,12 @@ class ServerNoticesManager:
         if self.server_notices_mxid is None:
             return None
 
-        rooms = await self._store.get_rooms_for_local_user_where_membership_is(
-            user_id, [Membership.INVITE, Membership.JOIN]
+        # Use the cached inner lookup so that any membership change for this
+        # user (leave, kick, room deletion) also invalidates this cache.
+        rooms = await self._store._get_rooms_for_local_user_where_membership_is_inner(
+            user_id,
+            frozenset((Membership.INVITE, Membership.JOIN)),
+            on_invalidate=cache_context.invalidate,
         )
         for room in rooms:
             # it's worth noting that there is an asymmetry here in that we
