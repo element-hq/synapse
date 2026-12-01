@@ -512,20 +512,18 @@ def add_worker_roles_to_shared_config(
     # streams
     instance_map = shared_config.setdefault("instance_map", {})
 
-    # This is a list of the stream_writers.
-    stream_writers = {
-        "account_data",
-        "events",
-        "device_lists",
-        "presence",
-        "receipts",
-        "to_device",
-        "typing",
-        "push_rules",
-        "thread_subscriptions",
-        # We can't include `quarantined_media_changes` here
-        # because the worker type is actually called `media_repository`
-        # "quarantined_media_changes",
+    # Map from worker type to the name of the stream it writes to.
+    worker_type_to_stream_writer_map = {
+        "account_data": "account_data",
+        "event_persister": "events",
+        "device_lists": "device_lists",
+        "presence": "presence",
+        "receipts": "receipts",
+        "to_device": "to_device",
+        "typing": "typing",
+        "push_rules": "push_rules",
+        "thread_subscriptions": "thread_subscriptions",
+        "media_repository": "quarantined_media_changes",
     }
 
     # Worker-type specific sharding config. Now a single worker can fulfill multiple
@@ -536,20 +534,13 @@ def add_worker_roles_to_shared_config(
     if "federation_sender" in worker_types_set:
         shared_config.setdefault("federation_sender_instances", []).append(worker_name)
 
-    if "media_repository" in worker_types_set:
-        # Handle media_repository being the writer for quarantined_media_changes
-        # as a special-case
-        shared_config.setdefault("stream_writers", {}).setdefault(
-            "quarantined_media_changes", []
-        ).append(worker_name)
-
-    # Update the list of stream writers. It's convenient that the name of the worker
-    # type is the same as the stream to write. Iterate over the whole list in case there
-    # is more than one.
-    for worker in worker_types_set:
-        if worker in stream_writers:
+    # Update the list of stream writers. Iterate over the whole list in case there is
+    # more than one.
+    for worker_type in worker_types_set:
+        stream_name = worker_type_to_stream_writer_map.get(worker_type)
+        if stream_name is not None:
             shared_config.setdefault("stream_writers", {}).setdefault(
-                worker, []
+                stream_name, []
             ).append(worker_name)
 
             # Map of stream writer instance names to host/ports combos
@@ -1029,13 +1020,6 @@ def generate_worker_files(
             )
         else:
             healthcheck_urls.append("http://localhost:%d/health" % (worker_port,))
-
-        # Special case for event_persister: those are just workers that write to
-        # the `events` stream. For other workers, the worker name is the same
-        # name of the stream they write to, but for some reason it is not the
-        # case for event_persister.
-        if "event_persister" in worker.worker_types:
-            worker.worker_types.add("events")
 
         # Update the shared config with sharding-related options if necessary
         add_worker_roles_to_shared_config(
