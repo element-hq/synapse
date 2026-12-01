@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-cd31ce82.js";
+            window.path_to_searchindex_js = "searchindex-62a6018b.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-8fc16911.js"></script>
@@ -723,11 +723,20 @@ configured as stream writer for the <code>device_lists</code> stream:</p>
 ^/_matrix/client/(api/v1|r0|v3|unstable)/keys/device_signing/upload$
 ^/_matrix/client/(api/v1|r0|v3|unstable)/keys/signatures/upload$
 </code></pre>
+<h5 id="the-thread_subscriptions-stream"><a class="header" href="#the-thread_subscriptions-stream">The <code>thread_subscriptions</code> stream</a></h5>
+<p>This stream is only used for <a href="https://github.com/matrix-org/matrix-spec-proposals/pull/4306">MSC4306</a> (experimental).
+It is not used when the <code>msc4306_enabled</code> experimental feature is disabled.</p>
+<p>The <code>thread_subscriptions</code> stream supports multiple writers.
+The following endpoints should be routed directly to one of the workers
+configured as stream writer for the <code>thread_subscriptions</code> stream:</p>
+<pre><code>^/_matrix/client/unstable/io.element.msc4306/.*
+</code></pre>
 <h5 id="the-quarantined_media_changes-stream"><a class="header" href="#the-quarantined_media_changes-stream">The <code>quarantined_media_changes</code> stream</a></h5>
-<p>The <code>quarantined_media_changes</code> stream supports multiple writers. The following endpoints
-must be routed directly to one of the workers configured as stream writer for the
-<code>quarantined_media_changes</code> stream (which must also be able to run the media
-repository, as these endpoints are only registered on media-capable workers):</p>
+<p>The <code>quarantined_media_changes</code> stream supports multiple writers.</p>
+<p>The following endpoints must be routed directly to one of the workers configured as
+the stream writer for the <code>quarantined_media_changes</code> stream (which must also be able
+to run the media repository, as these endpoints are only registered on media-capable
+workers):</p>
 <pre><code>^/_synapse/admin/v1/quarantine_media/.*$
 ^/_synapse/admin/v1/room/.*/media/quarantine$
 ^/_synapse/admin/v1/user/.*/media/quarantine$
