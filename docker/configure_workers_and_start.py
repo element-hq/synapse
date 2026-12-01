@@ -145,7 +145,7 @@ WORKER_TYPE_TO_STREAM_WRITERS: dict[WorkerType, StreamName] = {
     WorkerType.TYPING: StreamName.TYPING,
     WorkerType.PUSH_RULES: StreamName.PUSH_RULES,
     WorkerType.THREAD_SUBSCRIPTIONS: StreamName.THREAD_SUBSCRIPTIONS,
-    # FIXME: `media_repository` -> `quarantined_media_changes`
+    WorkerType.MEDIA_REPOSITORY: StreamName.QUARANTINED_MEDIA_CHANGES,
 }
 """
 Map from worker type to the stream it writes to.
@@ -579,13 +579,6 @@ def add_worker_roles_to_shared_config(
 
     if WorkerType.FEDERATION_SENDER in worker_types_set:
         shared_config.setdefault("federation_sender_instances", []).append(worker_name)
-
-    if WorkerType.MEDIA_REPOSITORY in worker_types_set:
-        # Handle media_repository being the writer for quarantined_media_changes
-        # as a special-case
-        shared_config.setdefault("stream_writers", {}).setdefault(
-            StreamName.QUARANTINED_MEDIA_CHANGES.value, []
-        ).append(worker_name)
 
     # Update the list of stream writers. Iterate over the whole list in case there is
     # more than one.
