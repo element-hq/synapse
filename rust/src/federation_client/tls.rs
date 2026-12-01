@@ -220,7 +220,7 @@ impl ServerCertVerifier for NoVerifier {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum TlsError {
     Setup(String),
     /// Includes a certificate that doesn't verify.
@@ -244,8 +244,16 @@ impl fmt::Display for TlsError {
 
 impl std::error::Error for TlsError {}
 
+/// Certificates and settings for other modules' TLS tests.
+#[cfg(test)]
+pub(crate) mod testing {
+    pub(crate) use super::tests::{config, server_for};
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::OnceLock;
+
     use futures::executor::block_on;
     use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, SanType};
     use rustls::{
@@ -258,6 +266,26 @@ mod tests {
 
     use super::*;
 
+    /// The CA `config` trusts.
+    fn shared_ca() -> &'static CertifiedIssuer<'static, KeyPair> {
+        static CA: OnceLock<CertifiedIssuer<'static, KeyPair>> = OnceLock::new();
+        CA.get_or_init(test_ca)
+    }
+
+    pub(crate) fn config() -> TlsConfig {
+        trusting(shared_ca())
+    }
+
+    /// A server presenting a certificate for `names`, signed by the CA `config`
+    /// trusts.
+    pub(crate) fn server_for(names: &[&str]) -> Arc<ServerConfig> {
+        server(
+            &leaf(names, Some(shared_ca())),
+            aws_lc_rs::default_provider(),
+            &[&TLS13, &TLS12],
+        )
+    }
+
     struct Leaf {
         cert: CertificateDer<'static>,
         key: PrivateKeyDer<'static>,
@@ -266,7 +294,10 @@ mod tests {
     fn sans(names: &[&str]) -> Vec<SanType> {
         names
             .iter()
-            .map(|name| SanType::DnsName(name.to_string().try_into().unwrap()))
+            .map(|name| match name.parse() {
+                Ok(ip) => SanType::IpAddress(ip),
+                Err(_) => SanType::DnsName(name.to_string().try_into().unwrap()),
+            })
             .collect()
     }
 
