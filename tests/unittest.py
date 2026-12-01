@@ -550,9 +550,13 @@ class TestCase(unittest.TestCase):
                 exact=True,
             )
 
+        # Strings and bytes are sequences too, but rendering them item-by-item
+        # would be unhelpful; the default diff is better for those.
         if (
             isinstance(first, Sequence)
             and isinstance(second, Sequence)
+            and not isinstance(first, (str, bytes))
+            and not isinstance(second, (str, bytes))
             and all(_is_hashable(item) for item in first)
             and all(_is_hashable(item) for item in second)
         ):
