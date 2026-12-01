@@ -1,0 +1,1 @@
+Fix `media_repository` worker missing from `instance_map` in workerized Docker setup.
