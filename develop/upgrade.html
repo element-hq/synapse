@@ -37,10 +37,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-62a6018b.js";
+            window.path_to_searchindex_js = "searchindex-570d51aa.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-8fc16911.js"></script>
+        <script src="toc-a6e4adb1.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -330,6 +330,17 @@ database migrations are complete. You should wait until background updates from
 each upgrade are complete before moving on to the next upgrade, to avoid
 stacking them up. You can monitor the currently running background updates with
 <a href="usage/administration/admin_api/background_updates.html#status">the Admin API</a>.</p>
+<h2 id="compatibility-during-rolling-upgrades-of-workers"><a class="header" href="#compatibility-during-rolling-upgrades-of-workers">Compatibility during rolling upgrades of workers</a></h2>
+<p>In short: We don’t guarantee or support replication compatibility during rolling upgrades.</p>
+<p>(A ‘rolling upgrade’, sometimes called a ‘rolling redeploy’, is an upgrade where Synapse workers are gradually restarted,
+such that during the upgrade process, some workers of the old Synapse version are running whilst other workers are running with the new version.
+This is in contrast with a ‘big bang’ or ‘stop the world’ restart, where all Synapse workers on the old version are stopped
+before any Synapse workers are started on the new version.)</p>
+<p>When workers are running a mixture of versions, there can be disruption to availability (such as endpoints failing with
+500 Internal Server Errors) and we accept that, so long as no lasting damage is done (such as database corruption)
+and it self-heals after the upgrade completes.</p>
+<p>Where it’s easy to do so, we may make a best-effort attempt at keeping replication compatible
+between adjacent Synapse versions, but administrators should not rely on this.</p>
 <h1 id="upgrading-to-v11670"><a class="header" href="#upgrading-to-v11670">Upgrading to v1.167.0</a></h1>
 <h2 id="default-matrixrtc-livekit-endpoints-and-orgmatrixmsc4195stable"><a class="header" href="#default-matrixrtc-livekit-endpoints-and-orgmatrixmsc4195stable">Default MatrixRTC LiveKit endpoints and <code>org.matrix.msc4195.stable</code></a></h2>
 <p>Synapse now serves the LiveKit endpoints from
