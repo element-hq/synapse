@@ -20,12 +20,14 @@
 #
 
 import logging
-from typing import TYPE_CHECKING, Tuple
+from http import HTTPStatus
+from typing import TYPE_CHECKING
 
-from synapse.api.errors import AuthError
+from synapse.api.errors import AuthError, Codes, SynapseError
 from synapse.http.server import HttpServer
 from synapse.http.servlet import RestServlet, parse_json_object_from_request
 from synapse.http.site import SynapseRequest
+from synapse.server_notices.server_notices_manager import SERVER_NOTICE_ROOM_TAG
 from synapse.types import JsonDict
 
 from ._base import client_patterns
@@ -34,6 +36,8 @@ if TYPE_CHECKING:
     from synapse.server import HomeServer
 
 logger = logging.getLogger(__name__)
+
+MAX_TAG_LENGTH = 255
 
 
 class TagListServlet(RestServlet):
@@ -53,7 +57,7 @@ class TagListServlet(RestServlet):
 
     async def on_GET(
         self, request: SynapseRequest, user_id: str, room_id: str
-    ) -> Tuple[int, JsonDict]:
+    ) -> tuple[int, JsonDict]:
         requester = await self.auth.get_user_by_req(request)
         if user_id != requester.user.to_string():
             raise AuthError(403, "Cannot get tags for other users.")
@@ -70,7 +74,7 @@ class TagServlet(RestServlet):
     """
 
     PATTERNS = client_patterns(
-        "/user/(?P<user_id>[^/]*)/rooms/(?P<room_id>[^/]*)/tags/(?P<tag>[^/]*)"
+        "/user/(?P<user_id>[^/]*)/rooms/(?P<room_id>[^/]*)/tags/(?P<tag>[^/]*)$"
     )
     CATEGORY = "Account data requests"
 
@@ -78,13 +82,31 @@ class TagServlet(RestServlet):
         super().__init__()
         self.auth = hs.get_auth()
         self.handler = hs.get_account_data_handler()
+        self.room_member_handler = hs.get_room_member_handler()
+        self.store = hs.get_datastores().main
 
     async def on_PUT(
         self, request: SynapseRequest, user_id: str, room_id: str, tag: str
-    ) -> Tuple[int, JsonDict]:
+    ) -> tuple[int, JsonDict]:
         requester = await self.auth.get_user_by_req(request)
         if user_id != requester.user.to_string():
             raise AuthError(403, "Cannot add tags for other users.")
+
+        # check if the tag exceeds the length allowed by the matrix-specification
+        # as defined in: https://spec.matrix.org/v1.15/client-server-api/#events-14
+        if len(tag.encode("utf-8")) > MAX_TAG_LENGTH:
+            raise SynapseError(
+                HTTPStatus.BAD_REQUEST,
+                "tag parameter's length is over 255 bytes",
+                errcode=Codes.INVALID_PARAM,
+            )
+
+        # Check if the user has any membership in the room and raise error if not.
+        # Although it's not harmful for users to tag random rooms, it's just superfluous
+        # data we don't need to track or allow.
+        await self.room_member_handler.check_for_any_membership_in_room(
+            user_id=user_id, room_id=room_id
+        )
 
         body = parse_json_object_from_request(request)
 
@@ -94,10 +116,20 @@ class TagServlet(RestServlet):
 
     async def on_DELETE(
         self, request: SynapseRequest, user_id: str, room_id: str, tag: str
-    ) -> Tuple[int, JsonDict]:
+    ) -> tuple[int, JsonDict]:
         requester = await self.auth.get_user_by_req(request)
         if user_id != requester.user.to_string():
             raise AuthError(403, "Cannot add tags for other users.")
+
+        if (
+            tag == SERVER_NOTICE_ROOM_TAG
+            and room_id
+            in await self.store.get_server_announcement_room_ids_for_user(user_id)
+        ):
+            raise AuthError(
+                403,
+                f"Cannot remove the {SERVER_NOTICE_ROOM_TAG} tag from a server announcement room.",
+            )
 
         await self.handler.remove_tag_from_room(user_id, room_id, tag)
 

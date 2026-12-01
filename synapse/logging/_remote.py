@@ -25,7 +25,7 @@ import traceback
 from collections import deque
 from ipaddress import IPv4Address, IPv6Address, ip_address
 from math import floor
-from typing import Callable, Deque, Optional
+from typing import Callable, Optional
 
 import attr
 from zope.interface import implementer
@@ -39,7 +39,7 @@ from twisted.internet.endpoints import (
 )
 from twisted.internet.interfaces import (
     IPushProducer,
-    IReactorTCP,
+    IReactorTime,
     IStreamClientEndpoint,
 )
 from twisted.internet.protocol import Factory, Protocol
@@ -66,7 +66,7 @@ class LogProducer:
     # (connected and registerProducer) which are part of the implementation.
     transport: Connection
     _format: Callable[[logging.LogRecord], str]
-    _buffer: Deque[logging.LogRecord]
+    _buffer: deque[logging.LogRecord]
     _paused: bool = attr.ib(default=False, init=False)
 
     def pauseProducing(self) -> None:
@@ -113,22 +113,22 @@ class RemoteHandler(logging.Handler):
         port: int,
         maximum_buffer: int = 1000,
         level: int = logging.NOTSET,
-        _reactor: Optional[IReactorTCP] = None,
+        _reactor: Optional[IReactorTime] = None,
     ):
         super().__init__(level=level)
         self.host = host
         self.port = port
         self.maximum_buffer = maximum_buffer
 
-        self._buffer: Deque[logging.LogRecord] = deque()
-        self._connection_waiter: Optional[Deferred] = None
-        self._producer: Optional[LogProducer] = None
+        self._buffer: deque[logging.LogRecord] = deque()
+        self._connection_waiter: Deferred | None = None
+        self._producer: LogProducer | None = None
 
         # Connect without DNS lookups if it's a direct IP.
         if _reactor is None:
             from twisted.internet import reactor
 
-            _reactor = reactor  # type: ignore[assignment]
+            _reactor = reactor
 
         try:
             ip = ip_address(self.host)
@@ -198,9 +198,11 @@ class RemoteHandler(logging.Handler):
             self._producer.resumeProducing()
             self._connection_waiter = None
 
+        # Set the waiter before adding callbacks: if we are already connected
+        # they run synchronously and clear it again.
         deferred: Deferred = self._service.whenConnected(failAfterFailures=1)
-        deferred.addCallbacks(writer, fail)
         self._connection_waiter = deferred
+        deferred.addCallbacks(writer, fail)
 
     def _handle_pressure(self) -> None:
         """

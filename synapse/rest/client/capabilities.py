@@ -19,9 +19,9 @@
 #
 import logging
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Tuple
+from typing import TYPE_CHECKING
 
-from synapse.api.room_versions import KNOWN_ROOM_VERSIONS, MSC3244_CAPABILITIES
+from synapse.api.room_versions import KNOWN_ROOM_VERSIONS
 from synapse.http.server import HttpServer
 from synapse.http.servlet import RestServlet
 from synapse.http.site import SynapseRequest
@@ -48,7 +48,7 @@ class CapabilitiesRestServlet(RestServlet):
         self.auth = hs.get_auth()
         self.auth_handler = hs.get_auth_handler()
 
-    async def on_GET(self, request: SynapseRequest) -> Tuple[int, JsonDict]:
+    async def on_GET(self, request: SynapseRequest) -> tuple[int, JsonDict]:
         await self.auth.get_user_by_req(request, allow_guest=True)
         change_password = self.auth_handler.can_change_password()
 
@@ -74,13 +74,16 @@ class CapabilitiesRestServlet(RestServlet):
                 "m.get_login_token": {
                     "enabled": self.config.auth.login_via_existing_enabled,
                 },
+                "m.preview_url": {
+                    "enabled": self.config.media.url_preview_enabled,
+                },
             }
         }
-
-        if self.config.experimental.msc3244_enabled:
-            response["capabilities"]["m.room_versions"][
-                "org.matrix.msc3244.room_capabilities"
-            ] = MSC3244_CAPABILITIES
+        # Keep around while clients migrate away from MSC4452
+        if self.config.experimental.msc4452_enabled:
+            response["capabilities"]["io.element.msc4452.preview_url"] = {
+                "enabled": self.config.media.url_preview_enabled,
+            }
 
         if self.config.experimental.msc3720_enabled:
             response["capabilities"]["org.matrix.msc3720.account_status"] = {
@@ -90,6 +93,33 @@ class CapabilitiesRestServlet(RestServlet):
         if self.config.experimental.msc3664_enabled:
             response["capabilities"]["im.nheko.msc3664.related_event_match"] = {
                 "enabled": self.config.experimental.msc3664_enabled,
+            }
+
+        disallowed_profile_fields = []
+        response["capabilities"]["m.profile_fields"] = {"enabled": True}
+        if not self.config.registration.enable_set_displayname:
+            disallowed_profile_fields.append("displayname")
+        if not self.config.registration.enable_set_avatar_url:
+            disallowed_profile_fields.append("avatar_url")
+        if disallowed_profile_fields:
+            response["capabilities"]["m.profile_fields"]["disallowed"] = (
+                disallowed_profile_fields
+            )
+
+        # For transition from unstable to stable identifiers.
+        if self.config.experimental.msc4133_enabled:
+            response["capabilities"]["uk.tcpip.msc4133.profile_fields"] = response[
+                "capabilities"
+            ]["m.profile_fields"]
+
+        response["capabilities"]["org.matrix.msc4140.delayed_events"] = {
+            "max_delay_ms": self.config.server.max_event_delay_duration.as_millis(),
+            "max_scheduled": self.config.server.max_delayed_events_per_user,
+        }
+
+        if self.config.experimental.msc4267_enabled:
+            response["capabilities"]["org.matrix.msc4267.forget_forced_upon_leave"] = {
+                "enabled": self.config.room.forget_on_leave,
             }
 
         return HTTPStatus.OK, response

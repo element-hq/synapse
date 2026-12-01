@@ -19,21 +19,24 @@
 #
 #
 
-from typing import Any, Optional
+from http import HTTPStatus
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 from parameterized import parameterized
 
-from twisted.test.proto_helpers import MemoryReactor
+from twisted.internet.testing import MemoryReactor
 
-from synapse.api.constants import EventContentFields, RelationTypes
+from synapse.api.constants import EventContentFields, EventTypes, RelationTypes
 from synapse.api.room_versions import RoomVersions
+from synapse.events import EventBase
+from synapse.events.snapshot import EventContext
 from synapse.push.bulk_push_rule_evaluator import BulkPushRuleEvaluator
 from synapse.rest import admin
-from synapse.rest.client import login, register, room
+from synapse.rest.client import login, push_rule, register, room
 from synapse.server import HomeServer
 from synapse.types import JsonDict, create_requester
-from synapse.util import Clock
+from synapse.util.clock import Clock
 
 from tests.unittest import HomeserverTestCase, override_config
 
@@ -44,6 +47,7 @@ class TestBulkPushRuleEvaluator(HomeserverTestCase):
         room.register_servlets,
         login.register_servlets,
         register.register_servlets,
+        push_rule.register_servlets,
     ]
 
     def prepare(
@@ -120,9 +124,11 @@ class TestBulkPushRuleEvaluator(HomeserverTestCase):
         #
         # We have seen stringy and null values for "room" in the wild, so presumably
         # some of this validation was missing in the past.
-        with patch("synapse.events.validator.validate_canonicaljson"), patch(
-            "synapse.events.validator.jsonschema.validate"
-        ), patch("synapse.handlers.event_auth.check_state_dependent_auth_rules"):
+        with (
+            patch("synapse.events.validator.validate_canonicaljson"),
+            patch("synapse.events.validator.jsonschema.validate"),
+            patch("synapse.handlers.event_auth.check_state_dependent_auth_rules"),
+        ):
             pl_event_id = self.helper.send_state(
                 self.room_id,
                 "m.room.power_levels",
@@ -145,6 +151,7 @@ class TestBulkPushRuleEvaluator(HomeserverTestCase):
                     "content": {
                         "msgtype": "m.text",
                         "body": "helo @room",
+                        EventContentFields.MENTIONS: {"room": True},
                     },
                     "sender": self.alice,
                 },
@@ -203,8 +210,79 @@ class TestBulkPushRuleEvaluator(HomeserverTestCase):
         self.get_success(bulk_evaluator.action_for_events_by_user([(event, context)]))
         bulk_evaluator._action_for_event_by_user.assert_not_called()
 
+    def _create_message_from_alice(self) -> tuple[EventBase, EventContext]:
+        """Create (but do not persist) a message event sent by Alice."""
+        event, unpersisted_context = self.get_success(
+            self.event_creation_handler.create_event(
+                self.requester,
+                {
+                    "type": "m.room.message",
+                    "room_id": self.room_id,
+                    "content": {"msgtype": "m.text", "body": "helo"},
+                    "sender": self.alice,
+                },
+            )
+        )
+        context = self.get_success(unpersisted_context.persist(event))
+        return event, context
+
+    def _get_users_with_staged_push_actions(self, event_id: str) -> list[str]:
+        return self.get_success(
+            self.hs.get_datastores().main.db_pool.simple_select_onecol(
+                table="event_push_actions_staging",
+                keyvalues={"event_id": event_id},
+                retcol="user_id",
+                desc="get_users_with_staged_push_actions",
+            )
+        )
+
+    def test_action_for_event_by_user_skipped_when_sender_is_only_local_user(
+        self,
+    ) -> None:
+        """Ensure that we don't evaluate push rules when the only local user in the
+        room is the sender, as users are never notified about their own events."""
+        event, context = self._create_message_from_alice()
+
+        bulk_evaluator = BulkPushRuleEvaluator(self.hs)
+
+        # The sender should never be considered for notifications.
+        rules_by_user = self.get_success(bulk_evaluator._get_rules_for_event(event))
+        self.assertEqual(rules_by_user, {})
+
+        # Mock one of the methods called when evaluating push rules -- we do this
+        # instead of only checking the results in the database because we want to
+        # ensure that code isn't even running.
+        bulk_evaluator._get_power_levels_and_sender_level = AsyncMock()  # type: ignore[method-assign]
+
+        self.get_success(bulk_evaluator.action_for_events_by_user([(event, context)]))
+        bulk_evaluator._get_power_levels_and_sender_level.assert_not_called()
+        self.assertEqual(self._get_users_with_staged_push_actions(event.event_id), [])
+
+    def test_action_for_event_by_user_with_other_local_user(self) -> None:
+        """Ensure that push rules are still evaluated for local users other than the
+        sender."""
+        bob = self.register_user("bob", "pass")
+        bob_token = self.login(bob, "pass")
+        self.helper.join(self.room_id, bob, tok=bob_token)
+
+        event, context = self._create_message_from_alice()
+
+        bulk_evaluator = BulkPushRuleEvaluator(self.hs)
+
+        # Only Bob should be considered for notifications.
+        rules_by_user = self.get_success(bulk_evaluator._get_rules_for_event(event))
+        self.assertEqual(set(rules_by_user), {bob})
+
+        self.get_success(bulk_evaluator.action_for_events_by_user([(event, context)]))
+        self.assertEqual(
+            self._get_users_with_staged_push_actions(event.event_id), [bob]
+        )
+
     def _create_and_process(
-        self, bulk_evaluator: BulkPushRuleEvaluator, content: Optional[JsonDict] = None
+        self,
+        bulk_evaluator: BulkPushRuleEvaluator,
+        content: JsonDict | None = None,
+        type: str = "test",
     ) -> bool:
         """Returns true iff the `mentions` trigger an event push action."""
         # Create a new message event which should cause a notification.
@@ -212,7 +290,7 @@ class TestBulkPushRuleEvaluator(HomeserverTestCase):
             self.event_creation_handler.create_event(
                 self.requester,
                 {
-                    "type": "test",
+                    "type": type,
                     "room_id": self.room_id,
                     "content": content or {},
                     "sender": f"@bob:{self.hs.hostname}",
@@ -233,6 +311,44 @@ class TestBulkPushRuleEvaluator(HomeserverTestCase):
             )
         )
         return len(result) > 0
+
+    def test_legacy_mention_rules_removed(self) -> None:
+        """
+        Matrix v1.17 (MSC4210) removed the legacy mention rules from the base rule
+        set: an event which merely contains the user's name in its body, without
+        an `m.mentions` property, must no longer notify.
+        """
+        bulk_evaluator = BulkPushRuleEvaluator(self.hs)
+
+        # Note that the events are not `m.room.message`s, so that the generic
+        # underride rules do not fire and only the mention rules can notify.
+        self.assertFalse(
+            self._create_and_process(bulk_evaluator, {"body": "hello alice"}),
+            "alice should not be notified (legacy mention rules are removed)",
+        )
+        self.assertTrue(
+            self._create_and_process(
+                bulk_evaluator,
+                {
+                    "body": "hello alice",
+                    EventContentFields.MENTIONS: {"user_ids": [self.alice]},
+                },
+            ),
+            "alice should be notified (intentional mention)",
+        )
+
+    @override_config({"experimental_features": {"msc4210_enabled": False}})
+    def test_legacy_mention_rules_opt_out(self) -> None:
+        """
+        The legacy mention rules can temporarily be restored, in which case an
+        event which contains the user's name in its body notifies again.
+        """
+        bulk_evaluator = BulkPushRuleEvaluator(self.hs)
+
+        self.assertTrue(
+            self._create_and_process(bulk_evaluator, {"body": "hello alice"}),
+            "alice should be notified (legacy mention)",
+        )
 
     def test_user_mentions(self) -> None:
         """Test the behavior of an event which includes invalid user mentions."""
@@ -443,4 +559,232 @@ class TestBulkPushRuleEvaluator(HomeserverTestCase):
                     },
                 },
             )
+        )
+
+    @override_config({"experimental_features": {"msc4306_enabled": True}})
+    def test_thread_subscriptions(self) -> None:
+        bulk_evaluator = BulkPushRuleEvaluator(self.hs)
+        (thread_root_id,) = self.helper.send_messages(self.room_id, 1, tok=self.token)
+
+        self.assertFalse(
+            self._create_and_process(
+                bulk_evaluator,
+                {
+                    "msgtype": "m.text",
+                    "body": "test message before subscription",
+                    "m.relates_to": {
+                        "rel_type": RelationTypes.THREAD,
+                        "event_id": thread_root_id,
+                    },
+                },
+                type=EventTypes.Message,
+            )
+        )
+
+        self.get_success(
+            self.hs.get_datastores().main.subscribe_user_to_thread(
+                self.alice,
+                self.room_id,
+                thread_root_id,
+                automatic_event_orderings=None,
+            )
+        )
+
+        self.assertTrue(
+            self._create_and_process(
+                bulk_evaluator,
+                {
+                    "msgtype": "m.text",
+                    "body": "test message after subscription",
+                    "m.relates_to": {
+                        "rel_type": RelationTypes.THREAD,
+                        "event_id": thread_root_id,
+                    },
+                },
+                type="m.room.message",
+            )
+        )
+
+    @override_config({"experimental_features": {"msc4306_enabled": True}})
+    def test_thread_subscriptions_suppression_after_keyword_mention_overrides(
+        self,
+    ) -> None:
+        """
+        Tests one of the purposes of the `postcontent` push rule section:
+        When a keyword mention is configured (in the `content` section),
+        it does not get suppressed by the thread being unsubscribed.
+        """
+        # add a keyword mention to alice's push rules
+        channel = self.make_request(
+            "PUT",
+            "/_matrix/client/v3/pushrules/global/content/biscuits",
+            {"pattern": "biscuits", "actions": ["notify"]},
+            access_token=self.token,
+        )
+        self.assertEqual(channel.code, HTTPStatus.OK)
+
+        bulk_evaluator = BulkPushRuleEvaluator(self.hs)
+        (thread_root_id,) = self.helper.send_messages(self.room_id, 1, tok=self.token)
+
+        self.assertFalse(
+            self._create_and_process(
+                bulk_evaluator,
+                {
+                    "msgtype": "m.text",
+                    "body": "do you want some cookies?",
+                    "m.relates_to": {
+                        "rel_type": RelationTypes.THREAD,
+                        "event_id": thread_root_id,
+                    },
+                },
+                type="m.room.message",
+            ),
+            "alice is not subscribed to thread and does not have a mention on 'cookies' so should not be notified",
+        )
+
+        self.assertTrue(
+            self._create_and_process(
+                bulk_evaluator,
+                {
+                    "msgtype": "m.text",
+                    "body": "biscuits are available in the kitchen",
+                    "m.relates_to": {
+                        "rel_type": RelationTypes.THREAD,
+                        "event_id": thread_root_id,
+                    },
+                },
+                type="m.room.message",
+            ),
+            "alice is not subscribed to thread but DOES have a mention on 'biscuits' so should be notified",
+        )
+
+    @override_config({"experimental_features": {"msc4306_enabled": True}})
+    def test_thread_subscriptions_notification_before_keywords_and_mentions(
+        self,
+    ) -> None:
+        """
+        Tests one of the purposes of the `postcontent` push rule section:
+        When a room is set to (what is commonly known as) 'keywords & mentions', we still receive notifications
+        for messages in threads that we are subscribed to.
+        Effectively making this 'keywords, mentions & subscriptions'
+        """
+        # add a 'keywords & mentions' setting to the room alice's push rules
+        # In case this rule isn't clear: by adding a rule in the `room` section that does nothing,
+        # it stops execution of the push rules before we fall through to the `underride` section,
+        # where intuitively many kinds of messages will ambiently generate notifications.
+        # Mentions and keywords are triggered before the `room` block, so this doesn't suppress those.
+        channel = self.make_request(
+            "PUT",
+            f"/_matrix/client/v3/pushrules/global/room/{self.room_id}",
+            {"actions": []},
+            access_token=self.token,
+        )
+        self.assertEqual(channel.code, HTTPStatus.OK)
+
+        bulk_evaluator = BulkPushRuleEvaluator(self.hs)
+        (thread_root_id,) = self.helper.send_messages(self.room_id, 1, tok=self.token)
+
+        # sanity check that our mentions still work
+        self.assertFalse(
+            self._create_and_process(
+                bulk_evaluator,
+                {
+                    "msgtype": "m.text",
+                    "body": "this is a plain message with no mention",
+                },
+                type="m.room.message",
+            ),
+            "alice should not be notified (mentions & keywords room setting)",
+        )
+        self.assertTrue(
+            self._create_and_process(
+                bulk_evaluator,
+                {
+                    "msgtype": "m.text",
+                    "body": "this is a message that mentions alice",
+                    EventContentFields.MENTIONS: {"user_ids": [self.alice]},
+                },
+                type="m.room.message",
+            ),
+            "alice should be notified (mentioned)",
+        )
+
+        # let's have alice subscribe to the thread
+        self.get_success(
+            self.hs.get_datastores().main.subscribe_user_to_thread(
+                self.alice,
+                self.room_id,
+                thread_root_id,
+                automatic_event_orderings=None,
+            )
+        )
+
+        self.assertTrue(
+            self._create_and_process(
+                bulk_evaluator,
+                {
+                    "msgtype": "m.text",
+                    "body": "some message in the thread",
+                    "m.relates_to": {
+                        "rel_type": RelationTypes.THREAD,
+                        "event_id": thread_root_id,
+                    },
+                },
+                type="m.room.message",
+            ),
+            "alice is subscribed to thread so should be notified",
+        )
+
+    def test_with_disabled_thread_subscriptions(self) -> None:
+        """
+        Test what happens with threaded events when MSC4306 is disabled.
+
+        FUTURE: If MSC4306 becomes enabled-by-default/accepted, this test is to be removed.
+        """
+        bulk_evaluator = BulkPushRuleEvaluator(self.hs)
+        (thread_root_id,) = self.helper.send_messages(self.room_id, 1, tok=self.token)
+
+        # When MSC4306 is not enabled, a threaded message generates a notification
+        # by default.
+        self.assertTrue(
+            self._create_and_process(
+                bulk_evaluator,
+                {
+                    "msgtype": "m.text",
+                    "body": "test message before subscription",
+                    "m.relates_to": {
+                        "rel_type": RelationTypes.THREAD,
+                        "event_id": thread_root_id,
+                    },
+                },
+                type="m.room.message",
+            )
+        )
+
+    def _get_rule_ids(self) -> set[str]:
+        """Returns the IDs of all push rules that apply to Alice."""
+        filtered_push_rules = self.get_success(
+            self.hs.get_datastores().main.get_push_rules_for_user(self.alice)
+        )
+        return {rule.rule_id for rule, _ in filtered_push_rules.rules()}
+
+    def test_msc4075_rules_omitted_when_disabled(self) -> None:
+        """The MSC4075 base rules should be filtered out unless the feature is enabled."""
+        rule_ids = self._get_rule_ids()
+        self.assertNotIn(
+            "global/override/.org.matrix.msc4075.rule.rtc.invite_for_me", rule_ids
+        )
+        self.assertNotIn(
+            "global/override/.org.matrix.msc4075.rule.rtc.invite_for_room", rule_ids
+        )
+
+    @override_config({"experimental_features": {"msc4075_enabled": True}})
+    def test_msc4075_rules_present_when_enabled(self) -> None:
+        """The MSC4075 base rules should be included when the feature is enabled."""
+        rule_ids = self._get_rule_ids()
+        self.assertIn(
+            "global/override/.org.matrix.msc4075.rule.rtc.invite_for_me", rule_ids
+        )
+        self.assertIn(
+            "global/override/.org.matrix.msc4075.rule.rtc.invite_for_room", rule_ids
         )

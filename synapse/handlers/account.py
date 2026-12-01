@@ -19,7 +19,7 @@
 #
 #
 
-from typing import TYPE_CHECKING, Dict, List, Tuple
+from typing import TYPE_CHECKING
 
 from synapse.api.errors import Codes, SynapseError
 from synapse.types import JsonDict, UserID
@@ -40,9 +40,9 @@ class AccountHandler:
 
     async def get_account_statuses(
         self,
-        user_ids: List[str],
+        user_ids: list[str],
         allow_remote: bool,
-    ) -> Tuple[JsonDict, List[str]]:
+    ) -> tuple[JsonDict, list[str]]:
         """Get account statuses for a list of user IDs.
 
         If one or more account(s) belong to remote homeservers, retrieve their status(es)
@@ -63,7 +63,7 @@ class AccountHandler:
         """
         statuses = {}
         failures = []
-        remote_users: List[UserID] = []
+        remote_users: list[UserID] = []
 
         for raw_user_id in user_ids:
             try:
@@ -118,17 +118,17 @@ class AccountHandler:
             }
 
             if self._use_account_validity_in_account_status:
-                status["org.matrix.expired"] = (
-                    await self._account_validity_handler.is_user_expired(
-                        user_id.to_string()
-                    )
+                status[
+                    "org.matrix.expired"
+                ] = await self._account_validity_handler.is_user_expired(
+                    user_id.to_string()
                 )
 
         return status
 
     async def _get_remote_account_statuses(
-        self, remote_users: List[UserID]
-    ) -> Tuple[JsonDict, List[str]]:
+        self, remote_users: list[UserID]
+    ) -> tuple[JsonDict, list[str]]:
         """Send out federation requests to retrieve the statuses of remote accounts.
 
         Args:
@@ -140,7 +140,7 @@ class AccountHandler:
         """
         # Group remote users by destination, so we only send one request per remote
         # homeserver.
-        by_destination: Dict[str, List[str]] = {}
+        by_destination: dict[str, list[str]] = {}
         for user in remote_users:
             if user.domain not in by_destination:
                 by_destination[user.domain] = []
@@ -149,7 +149,7 @@ class AccountHandler:
 
         # Retrieve the statuses and failures for remote accounts.
         final_statuses: JsonDict = {}
-        final_failures: List[str] = []
+        final_failures: list[str] = []
         for destination, users in by_destination.items():
             statuses, failures = await self._federation_client.get_account_status(
                 destination,

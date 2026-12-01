@@ -30,7 +30,7 @@ from signedjson.sign import sign_json
 
 from synapse.api.room_versions import KNOWN_ROOM_VERSIONS
 from synapse.crypto.event_signing import add_hashes_and_signatures
-from synapse.util import json_encoder
+from synapse.util.json import json_encoder
 
 
 def main() -> None:
@@ -41,6 +41,8 @@ Example usage:
 
     $ scripts-dev/sign_json.py -N test -k localhost.signing.key "{}"
     {"signatures":{"test":{"ed25519:a_ZnZh":"LmPnml6iM0iR..."}}}
+
+See also check_json_signature.py.
 """,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )

@@ -17,22 +17,34 @@
 # [This file includes modifications made by New Vector Limited]
 #
 #
-from typing import Any, Dict, Generator
+import io
+from typing import Any, Generator
 from unittest.mock import ANY, Mock, create_autospec
 
+from canonicaljson import encode_canonical_json
 from netaddr import IPSet
 from parameterized import parameterized
+from signedjson.key import get_verify_key
+from signedjson.sign import verify_signed_json
 
 from twisted.internet import defer
 from twisted.internet.defer import Deferred, TimeoutError
 from twisted.internet.error import ConnectingCancelledError, DNSLookupError
-from twisted.test.proto_helpers import MemoryReactor, StringTransport
+from twisted.internet.testing import MemoryReactor, StringTransport
+from twisted.python.failure import Failure
 from twisted.web.client import Agent, ResponseNeverReceived
-from twisted.web.http import HTTPChannel
+from twisted.web.http import HTTPChannel, Request
 from twisted.web.http_headers import Headers
 
-from synapse.api.errors import HttpResponseException, RequestSendFailed
+from synapse.api.errors import (
+    FederationDeniedError,
+    HttpResponseException,
+    RequestSendFailed,
+)
+from synapse.api.ratelimiting import Ratelimiter
 from synapse.config._base import ConfigError
+from synapse.config.ratelimiting import RatelimitSettings
+from synapse.federation.transport.server._base import _parse_auth_header
 from synapse.http.matrixfederationclient import (
     ByteParser,
     MatrixFederationHttpClient,
@@ -45,7 +57,8 @@ from synapse.logging.context import (
     current_context,
 )
 from synapse.server import HomeServer
-from synapse.util import Clock
+from synapse.types import JsonDict
+from synapse.util.clock import Clock
 
 from tests.replication._base import BaseMultiWorkerStreamTestCase
 from tests.server import FakeTransport
@@ -60,10 +73,6 @@ def check_logcontext(context: LoggingContextOrSentinel) -> None:
 
 
 class FederationClientTests(HomeserverTestCase):
-    def make_homeserver(self, reactor: MemoryReactor, clock: Clock) -> HomeServer:
-        hs = self.setup_test_homeserver(reactor=reactor, clock=clock)
-        return hs
-
     def prepare(
         self, reactor: MemoryReactor, clock: Clock, homeserver: HomeServer
     ) -> None:
@@ -77,7 +86,10 @@ class FederationClientTests(HomeserverTestCase):
 
         @defer.inlineCallbacks
         def do_request() -> Generator["Deferred[Any]", object, object]:
-            with LoggingContext("one") as context:
+            with LoggingContext(
+                name="one",
+                server_name=self.hs.hostname,
+            ) as context:
                 fetch_d = defer.ensureDeferred(
                     self.cl.get_json("testserv:8008", "foo/bar")
                 )
@@ -110,6 +122,7 @@ class FederationClientTests(HomeserverTestCase):
 
         # complete the connection and wire it up to a fake transport
         protocol = factory.buildProtocol(None)
+        assert protocol is not None
         transport = StringTransport()
         protocol.makeConnection(transport)
 
@@ -167,7 +180,7 @@ class FederationClientTests(HomeserverTestCase):
         self.assertEqual(host, "1.2.3.4")
         self.assertEqual(port, 8008)
         e = Exception("go away")
-        factory.clientConnectionFailed(None, e)
+        factory.clientConnectionFailed(self.reactor.connectors[0], Failure(e))
         self.pump(0.5)
 
         f = self.failureResultOf(d)
@@ -229,6 +242,7 @@ class FederationClientTests(HomeserverTestCase):
 
         conn = Mock()
         client = clients[0][2].buildProtocol(None)
+        assert client is not None
         client.makeConnection(conn)
 
         # Deferred is still without a result
@@ -325,6 +339,7 @@ class FederationClientTests(HomeserverTestCase):
         conn = Mock()
         clients = self.reactor.tcpClients
         client = clients[0][2].buildProtocol(None)
+        assert client is not None
         client.makeConnection(conn)
 
         # Deferred does not have a result
@@ -336,6 +351,143 @@ class FederationClientTests(HomeserverTestCase):
         # We should get a successful response
         r = self.successResultOf(d)
         self.assertEqual(r.code, 200)
+
+    def test_authed_media_redirect_response(self) -> None:
+        """
+        Validate that, when following a `Location` redirect, the
+        maximum size is _not_ set to the initial response `Content-Length` and
+        the media file can be downloaded.
+        """
+        limiter = Ratelimiter(
+            store=self.hs.get_datastores().main,
+            clock=self.clock,
+            cfg=RatelimitSettings(key="", per_second=0.17, burst_count=1048576),
+        )
+
+        output_stream = io.BytesIO()
+
+        d = defer.ensureDeferred(
+            self.cl.federation_get_file(
+                "testserv:8008", "path", output_stream, limiter, "127.0.0.1", 10000
+            )
+        )
+
+        self.pump()
+
+        clients = self.reactor.tcpClients
+        self.assertEqual(len(clients), 1)
+        (host, port, factory, _timeout, _bindAddress) = clients[0]
+        self.assertEqual(host, "1.2.3.4")
+        self.assertEqual(port, 8008)
+
+        # complete the connection and wire it up to a fake transport
+        protocol = factory.buildProtocol(None)
+        assert protocol is not None
+        transport = StringTransport()
+        protocol.makeConnection(transport)
+
+        # Deferred does not have a result
+        self.assertNoResult(d)
+
+        redirect_data = b"\r\n\r\n--6067d4698f8d40a0a794ea7d7379d53a\r\nContent-Type: application/json\r\n\r\n{}\r\n--6067d4698f8d40a0a794ea7d7379d53a\r\nLocation: http://testserv:8008/ab/c1/2345.txt\r\n\r\n--6067d4698f8d40a0a794ea7d7379d53a--\r\n\r\n"
+        protocol.dataReceived(
+            b"HTTP/1.1 200 OK\r\n"
+            b"Server: Fake\r\n"
+            b"Content-Length: %i\r\n"
+            b"Content-Type: multipart/mixed; boundary=6067d4698f8d40a0a794ea7d7379d53a\r\n\r\n"
+            % (len(redirect_data))
+        )
+        protocol.dataReceived(redirect_data)
+
+        # Still no result, not followed the redirect yet
+        self.assertNoResult(d)
+
+        # Now send the response returned by the server at `Location`
+        clients = self.reactor.tcpClients
+        (host, port, factory, _timeout, _bindAddress) = clients[1]
+        self.assertEqual(host, "1.2.3.4")
+        self.assertEqual(port, 8008)
+        protocol = factory.buildProtocol(None)
+        assert protocol is not None
+        transport = StringTransport()
+        protocol.makeConnection(transport)
+
+        # make sure the length is longer than the initial response
+        data = b"Hello world!" * 30
+        protocol.dataReceived(
+            b"HTTP/1.1 200 OK\r\n"
+            b"Server: Fake\r\n"
+            b"Content-Length: %i\r\n"
+            b"Content-Type: text/plain\r\n"
+            b"\r\n"
+            b"%s\r\n"
+            b"\r\n" % (len(data), data)
+        )
+
+        # We should get a successful response
+        length, _, _ = self.successResultOf(d)
+        self.assertEqual(length, len(data))
+        self.assertEqual(output_stream.getvalue(), data)
+
+    @override_config(
+        {
+            "federation": {
+                # Set the timeout to a deterministic value, in case the defaults
+                # change.
+                "client_timeout": "10s",
+            }
+        }
+    )
+    def test_authed_media_timeout_reading_body(self) -> None:
+        """
+        If the HTTP request is connected, but gets no response before being
+        timed out, it'll give a RequestSendFailed with can_retry.
+
+        Regression test for https://github.com/element-hq/synapse/issues/19061
+        """
+        limiter = Ratelimiter(
+            store=self.hs.get_datastores().main,
+            clock=self.clock,
+            cfg=RatelimitSettings(key="", per_second=0.17, burst_count=1048576),
+        )
+
+        output_stream = io.BytesIO()
+
+        d = defer.ensureDeferred(
+            # timeout is set by `client_timeout`, which we override above.
+            self.cl.federation_get_file(
+                "testserv:8008", "path", output_stream, limiter, "127.0.0.1", 10000
+            )
+        )
+
+        self.pump()
+
+        conn = Mock()
+        clients = self.reactor.tcpClients
+        client = clients[0][2].buildProtocol(None)
+        assert client is not None
+        client.makeConnection(conn)
+
+        # Deferred does not have a result
+        self.assertNoResult(d)
+
+        # Send it the HTTP response
+        client.dataReceived(
+            b"HTTP/1.1 200 OK\r\n"
+            b"Server: Fake\r\n"
+            # Set a large content length, prompting the federation client to
+            # wait to receive the rest of the body.
+            b"Content-Length: 1000\r\n"
+            b"Content-Type: multipart/mixed; boundary=6067d4698f8d40a0a794ea7d7379d53a\r\n\r\n"
+        )
+
+        # Push by enough to time it out
+        self.reactor.advance(10.5)
+        f = self.failureResultOf(d)
+
+        self.assertIsInstance(f.value, RequestSendFailed)
+        self.assertTrue(f.value.can_retry)
+        self.assertIsInstance(f.value.inner_exception, defer.TimeoutError)
 
     @parameterized.expand(["get_json", "post_json", "delete_json", "put_json"])
     def test_timeout_reading_body(self, method_name: str) -> None:
@@ -351,6 +503,7 @@ class FederationClientTests(HomeserverTestCase):
         conn = Mock()
         clients = self.reactor.tcpClients
         client = clients[0][2].buildProtocol(None)
+        assert client is not None
         client.makeConnection(conn)
 
         # Deferred does not have a result
@@ -358,8 +511,7 @@ class FederationClientTests(HomeserverTestCase):
 
         # Send it the HTTP response
         client.dataReceived(
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-            b"Server: Fake\r\n\r\n"
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nServer: Fake\r\n\r\n"
         )
 
         # Push by enough to time it out
@@ -391,6 +543,7 @@ class FederationClientTests(HomeserverTestCase):
 
         # complete the connection and wire it up to a fake transport
         client = factory.buildProtocol(None)
+        assert client is not None
         conn = StringTransport()
         client.makeConnection(conn)
 
@@ -446,6 +599,7 @@ class FederationClientTests(HomeserverTestCase):
 
         # complete the connection and wire it up to a fake transport
         client = factory.buildProtocol(None)
+        assert client is not None
         conn = StringTransport()
         client.makeConnection(conn)
 
@@ -482,6 +636,7 @@ class FederationClientTests(HomeserverTestCase):
         clients = self.reactor.tcpClients
         self.assertEqual(len(clients), 1)
         client = clients[0][2].buildProtocol(None)
+        assert client is not None
         server = HTTPChannel()
 
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -493,6 +648,94 @@ class FederationClientTests(HomeserverTestCase):
         request = server.requests[0]
         content = request.content.read()
         self.assertEqual(content, b'{"a":"b"}')
+
+    def _serve_one_request(self) -> tuple[Request, bytes]:
+        """Accept the client's one connection and return the request it sent,
+        with its body."""
+        self.pump()
+        clients = self.reactor.tcpClients
+        self.assertEqual(len(clients), 1)
+        client = clients[0][2].buildProtocol(None)
+        assert client is not None
+        server = HTTPChannel()
+        client.makeConnection(FakeTransport(server, self.reactor))
+        server.makeConnection(FakeTransport(client, self.reactor))
+        self.pump(0.1)
+        self.assertEqual(len(server.requests), 1)
+        request = server.requests[0]
+        assert request.content is not None
+        return request, request.content.read()
+
+    def _assert_signed(self, request: Request, content: JsonDict | None) -> None:
+        """The request's `Authorization` header signs `content` and the request
+        line, per https://spec.matrix.org/latest/server-server-api/#request-authentication."""
+        headers = request.requestHeaders.getRawHeaders(b"Authorization")
+        assert headers is not None
+        (header,) = headers
+        origin, key, sig, destination = _parse_auth_header(header)
+        signed: JsonDict = {
+            "method": request.method.decode("ascii"),
+            "uri": request.uri.decode("ascii"),
+            "origin": origin,
+            "destination": destination,
+            "signatures": {origin: {key: sig}},
+        }
+        if content is not None:
+            signed["content"] = content
+        verify_signed_json(
+            signed, self.hs.hostname, get_verify_key(self.hs.signing_key)
+        )
+
+    def test_client_signs_the_body_it_sends(self) -> None:
+        data = {"a": "\u00e9\U0001f600", "n": [1, {"b": None}]}
+        defer.ensureDeferred(
+            self.cl.put_json("testserv:8008", "/foo/bar", data=data, timeout=10000)
+        )
+        request, body = self._serve_one_request()
+        self.assertEqual(body, encode_canonical_json(data))
+        self._assert_signed(request, data)
+
+    def test_client_sends_and_signs_no_empty_body(self) -> None:
+        """An empty JSON body is neither sent nor signed. This deviates from
+        https://spec.matrix.org/latest/server-server-api/#api-standards, which
+        asks for a (potentially empty) JSON object on POST and PUT, and is kept
+        until it is fixed on its own."""
+        defer.ensureDeferred(
+            self.cl.put_json("testserv:8008", "/foo/bar", data={}, timeout=10000)
+        )
+        request, body = self._serve_one_request()
+        self.assertEqual(body, b"")
+        self._assert_signed(request, None)
+
+    @parameterized.expand(
+        [
+            ("8008\x0b",),
+            ("8008\t",),
+            (" 8008",),
+            ("+8008",),
+            ("8_008",),
+            ("-1",),
+            ("65536",),
+            ("008008",),
+        ]
+    )
+    def test_invalid_port_is_denied(self, port: str) -> None:
+        """A port that is not 1-5 ASCII digits up to 65535 is denied before
+        anything is sent and without backing off the destination."""
+        destination = f"testserv:{port}"
+        # A backoff recorded at time 0 reads back as none.
+        self.reactor.advance(1)
+        d = defer.ensureDeferred(
+            self.cl.get_json(destination, "/foo/bar", timeout=10000)
+        )
+        self.pump()
+        self.failureResultOf(d, FederationDeniedError)
+        self.assertEqual(self.reactor.tcpClients, [])
+        self.assertIsNone(
+            self.get_success(
+                self.hs.get_datastores().main.get_destination_retry_timings(destination)
+            )
+        )
 
     def test_closes_connection(self) -> None:
         """Check that the client closes unused HTTP connections"""
@@ -507,6 +750,7 @@ class FederationClientTests(HomeserverTestCase):
 
         # complete the connection and wire it up to a fake transport
         client = factory.buildProtocol(None)
+        assert client is not None
         conn = StringTransport()
         client.makeConnection(conn)
 
@@ -555,6 +799,7 @@ class FederationClientTests(HomeserverTestCase):
 
         # complete the connection and wire it up to a fake transport
         protocol = factory.buildProtocol(None)
+        assert protocol is not None
         transport = StringTransport()
         protocol.makeConnection(transport)
 
@@ -601,6 +846,7 @@ class FederationClientTests(HomeserverTestCase):
 
         # complete the connection and wire it up to a fake transport
         protocol = factory.buildProtocol(None)
+        assert protocol is not None
         transport = StringTransport()
         protocol.makeConnection(transport)
 
@@ -613,10 +859,7 @@ class FederationClientTests(HomeserverTestCase):
 
         # Send it a huge HTTP response
         protocol.dataReceived(
-            b"HTTP/1.1 200 OK\r\n"
-            b"Server: Fake\r\n"
-            b"Content-Type: application/json\r\n"
-            b"\r\n"
+            b"HTTP/1.1 200 OK\r\nServer: Fake\r\nContent-Type: application/json\r\n\r\n"
         )
 
         self.pump()
@@ -672,7 +915,7 @@ class FederationClientTests(HomeserverTestCase):
 
 
 class FederationClientProxyTests(BaseMultiWorkerStreamTestCase):
-    def default_config(self) -> Dict[str, Any]:
+    def default_config(self) -> dict[str, Any]:
         conf = super().default_config()
         conf["instance_map"] = {
             "main": {"host": "testserv", "port": 8765},
@@ -817,21 +1060,30 @@ class FederationClientProxyTests(BaseMultiWorkerStreamTestCase):
         )
 
         # Fake `remoteserv:8008` responding to requests
-        mock_agent_on_federation_sender.request.side_effect = lambda *args, **kwargs: defer.succeed(
-            FakeResponse(
-                code=200,
-                body=b'{"foo": "bar"}',
-                headers=Headers(
-                    {
-                        "Content-Type": ["application/json"],
-                        "Connection": ["close, X-Foo, X-Bar"],
-                        # Should be removed because it's defined in the `Connection` header
-                        "X-Foo": ["foo"],
-                        "X-Bar": ["bar"],
-                        # Should be removed because it's a hop-by-hop header
-                        "Proxy-Authorization": "abcdef",
-                    }
-                ),
+        mock_agent_on_federation_sender.request.side_effect = (
+            lambda *args, **kwargs: defer.succeed(
+                FakeResponse(
+                    code=200,
+                    body=b'{"foo": "bar"}',
+                    headers=Headers(
+                        {
+                            "Content-Type": ["application/json"],
+                            "X-Test": ["test"],
+                            # Define some hop-by-hop headers (try with varying casing to
+                            # make sure we still match-up the headers)
+                            "Connection": ["close, X-fOo, X-Bar, X-baz"],
+                            # Should be removed because it's defined in the `Connection` header
+                            "X-Foo": ["foo"],
+                            "X-Bar": ["bar"],
+                            # (not in canonical case)
+                            "x-baZ": ["baz"],
+                            # Should be removed because it's a hop-by-hop header
+                            "Proxy-Authorization": "abcdef",
+                            # Should be removed because it's a hop-by-hop header (not in canonical case)
+                            "transfer-EnCoDiNg": "abcdef",
+                        }
+                    ),
+                )
             )
         )
 
@@ -858,9 +1110,17 @@ class FederationClientProxyTests(BaseMultiWorkerStreamTestCase):
         header_names = set(headers.keys())
 
         # Make sure the response does not include the hop-by-hop headers
-        self.assertNotIn(b"X-Foo", header_names)
-        self.assertNotIn(b"X-Bar", header_names)
-        self.assertNotIn(b"Proxy-Authorization", header_names)
+        self.assertIncludes(
+            header_names,
+            {
+                b"Content-Type",
+                b"X-Test",
+                # Default headers from Twisted
+                b"Date",
+                b"Server",
+            },
+            exact=True,
+        )
         # Make sure the response is as expected back on the main worker
         self.assertEqual(res, {"foo": "bar"})
 

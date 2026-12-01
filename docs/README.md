@@ -43,11 +43,20 @@ line linking to the new documentation file:
 The documentation is built with [mdbook](https://rust-lang.github.io/mdBook/), and the outline of the
 documentation is determined by the structure of [SUMMARY.md](SUMMARY.md).
 
-First, [get mdbook](https://github.com/rust-lang/mdBook#installation). Then, **from the root of the repository**,
-build the documentation with:
+Building the documentation requires running some python. Ensure you have set up `poetry`, then run:
+
+```
+poetry install --only docs --no-root
+```
+
+to install just the python dependencies needed to build the documentation.
+
+Then, [install mdbook](https://github.com/rust-lang/mdBook#installation), which will convert the source markdown to HTML pages.
+
+Finally, **from the root of the repository**, build the documentation with:
 
 ```sh
-mdbook build
+poetry run mdbook build
 ```
 
 The rendered contents will be outputted to a new `book/` directory at the root of the repository. Please note that
@@ -62,6 +71,18 @@ mdbook serve
 ```
 
 The URL at which the docs can be viewed at will be logged.
+
+## Synapse configuration documentation
+
+The [Configuration
+Manual](https://element-hq.github.io/synapse/latest/usage/configuration/config_documentation.html)
+page is generated from a YAML file,
+[schema/synapse-config.schema.yaml](../schema/synapse-config.schema.yaml). To
+add new options or modify existing ones, first edit that file, then run
+[scripts-dev/gen_config_documentation.py](../scripts-dev/gen_config_documentation.py)
+to generate an updated Configuration Manual markdown file.
+
+Build the book as described above to preview it in a web browser.
 
 ## Configuration and theming
 

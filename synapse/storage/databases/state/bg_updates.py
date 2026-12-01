@@ -20,7 +20,10 @@
 #
 
 import logging
-from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Mapping,
+)
 
 from synapse.logging.opentracing import tag_args, trace
 from synapse.storage._base import SQLBaseStore
@@ -30,7 +33,7 @@ from synapse.storage.database import (
     LoggingTransaction,
 )
 from synapse.storage.engines import PostgresEngine
-from synapse.types import MutableStateMap, StateMap
+from synapse.types import MutableStateMap, StateKey, StateMap
 from synapse.types.state import StateFilter
 from synapse.util.caches import intern_string
 
@@ -77,7 +80,7 @@ class StateGroupBackgroundUpdateStore(SQLBaseStore):
         else:
             # We don't use WITH RECURSIVE on sqlite3 as there are distributions
             # that ship with an sqlite3 version that doesn't support it (e.g. wheezy)
-            next_group: Optional[int] = state_group
+            next_group: int | None = state_group
             count = 0
 
             while next_group:
@@ -98,11 +101,16 @@ class StateGroupBackgroundUpdateStore(SQLBaseStore):
     def _get_state_groups_from_groups_txn(
         self,
         txn: LoggingTransaction,
-        groups: List[int],
-        state_filter: Optional[StateFilter] = None,
+        groups: list[int],
+        state_filter: StateFilter | None = None,
     ) -> Mapping[int, StateMap[str]]:
         """
         Given a number of state groups, fetch the latest state for each group.
+
+        A `state_groups_state` row with a NULL `event_id` is a tombstone: it
+        marks its (type, state_key) as absent from the group's state, although
+        an earlier group in the chain has it. Tombstoned keys are left out of
+        the result.
 
         Args:
             txn: The transaction object.
@@ -112,10 +120,10 @@ class StateGroupBackgroundUpdateStore(SQLBaseStore):
         Returns:
             Map from state_group to a StateMap at that point.
         """
+        if state_filter is None:
+            state_filter = StateFilter.all()
 
-        state_filter = state_filter or StateFilter.all()
-
-        results: Dict[int, MutableStateMap[str]] = {group: {} for group in groups}
+        results: dict[int, MutableStateMap[str]] = {group: {} for group in groups}
 
         if isinstance(self.database_engine, PostgresEngine):
             # Temporarily disable sequential scans in this transaction. This is
@@ -139,7 +147,7 @@ class StateGroupBackgroundUpdateStore(SQLBaseStore):
                 %s
             """
 
-            overall_select_query_args: List[Union[int, str]] = []
+            overall_select_query_args: list[int | str] = []
 
             # This is an optimization to create a select clause per-condition. This
             # makes the query planner a lot smarter on what rows should pull out in the
@@ -148,7 +156,7 @@ class StateGroupBackgroundUpdateStore(SQLBaseStore):
             use_condition_optimization = (
                 not state_filter.include_others and not state_filter.is_full()
             )
-            state_filter_condition_combos: List[Tuple[str, Optional[str]]] = []
+            state_filter_condition_combos: list[tuple[str, str | None]] = []
             # We don't need to caclculate this list if we're not using the condition
             # optimization
             if use_condition_optimization:
@@ -165,7 +173,7 @@ class StateGroupBackgroundUpdateStore(SQLBaseStore):
             # `filter_events_for_client` which just uses 2 conditions
             # (`EventTypes.RoomHistoryVisibility` and `EventTypes.Member`).
             if use_condition_optimization and len(state_filter_condition_combos) < 10:
-                select_clause_list: List[str] = []
+                select_clause_list: list[str] = []
                 for etype, skey in state_filter_condition_combos:
                     if skey is None:
                         where_clause = "(type = ?)"
@@ -208,12 +216,15 @@ class StateGroupBackgroundUpdateStore(SQLBaseStore):
                 """
 
             for group in groups:
-                args: List[Union[int, str]] = [group]
+                args: list[int | str] = [group]
                 args.extend(overall_select_query_args)
 
                 txn.execute(sql % (overall_select_clause,), args)
-                for row in txn:
-                    typ, state_key, event_id = row
+                for typ, state_key, event_id in txn:
+                    # `DISTINCT ON` returns only the nearest row for each key,
+                    # so a tombstone here has already hidden the older rows.
+                    if event_id is None:
+                        continue
                     key = (intern_string(typ), intern_string(state_key))
                     results[group][key] = event_id
         else:
@@ -230,7 +241,11 @@ class StateGroupBackgroundUpdateStore(SQLBaseStore):
             #
             # We just haven't put in the time to refactor this.
             for group in groups:
-                next_group: Optional[int] = group
+                state = results[group]
+                # Keys whose nearest row is a tombstone. They stay out of
+                # `state`, but still hide the rows earlier in the chain.
+                tombstoned: set[StateKey] = set()
+                next_group: int | None = group
 
                 while next_group:
                     # We did this before by getting the list of group ids, and
@@ -246,21 +261,24 @@ class StateGroupBackgroundUpdateStore(SQLBaseStore):
                         " WHERE state_group = ? " + where_clause,
                         args,
                     )
-                    results[group].update(
-                        ((typ, state_key), event_id)
-                        for typ, state_key, event_id in txn
-                        if (typ, state_key) not in results[group]
-                    )
+                    for typ, state_key, event_id in txn:
+                        key = (typ, state_key)
+                        if key in state or key in tombstoned:
+                            continue
+                        if event_id is None:
+                            tombstoned.add(key)
+                        else:
+                            state[key] = event_id
 
                     # If the number of entries in the (type,state_key)->event_id dict
                     # matches the number of (type,state_keys) types we were searching
                     # for, then we must have found them all, so no need to go walk
                     # further down the tree... UNLESS our types filter contained
                     # wildcards (i.e. Nones) in which case we have to do an exhaustive
-                    # search
+                    # search. A tombstone counts as found.
                     if (
                         max_entries_returned is not None
-                        and len(results[group]) == max_entries_returned
+                        and len(state) + len(tombstoned) == max_entries_returned
                     ):
                         break
 
@@ -281,16 +299,6 @@ class StateBackgroundUpdateStore(StateGroupBackgroundUpdateStore):
     STATE_GROUP_INDEX_UPDATE_NAME = "state_group_state_type_index"
     STATE_GROUPS_ROOM_INDEX_UPDATE_NAME = "state_groups_room_id_idx"
     STATE_GROUP_EDGES_UNIQUE_INDEX_UPDATE_NAME = "state_group_edges_unique_idx"
-
-    CURRENT_STATE_EVENTS_STREAM_ORDERING_INDEX_UPDATE_NAME = (
-        "current_state_events_stream_ordering_idx"
-    )
-    ROOM_MEMBERSHIPS_STREAM_ORDERING_INDEX_UPDATE_NAME = (
-        "room_memberships_stream_ordering_idx"
-    )
-    LOCAL_CURRENT_MEMBERSHIP_STREAM_ORDERING_INDEX_UPDATE_NAME = (
-        "local_current_membership_stream_ordering_idx"
-    )
 
     def __init__(
         self,
@@ -328,27 +336,6 @@ class StateBackgroundUpdateStore(StateGroupBackgroundUpdateStore):
             replaces_index="state_group_edges_idx",
         )
 
-        # These indices are needed to validate the foreign key constraint
-        # when events are deleted.
-        self.db_pool.updates.register_background_index_update(
-            self.CURRENT_STATE_EVENTS_STREAM_ORDERING_INDEX_UPDATE_NAME,
-            index_name="current_state_events_stream_ordering_idx",
-            table="current_state_events",
-            columns=["event_stream_ordering"],
-        )
-        self.db_pool.updates.register_background_index_update(
-            self.ROOM_MEMBERSHIPS_STREAM_ORDERING_INDEX_UPDATE_NAME,
-            index_name="room_memberships_stream_ordering_idx",
-            table="room_memberships",
-            columns=["event_stream_ordering"],
-        )
-        self.db_pool.updates.register_background_index_update(
-            self.LOCAL_CURRENT_MEMBERSHIP_STREAM_ORDERING_INDEX_UPDATE_NAME,
-            index_name="local_current_membership_stream_ordering_idx",
-            table="local_current_membership",
-            columns=["event_stream_ordering"],
-        )
-
     async def _background_deduplicate_state(
         self, progress: dict, batch_size: int
     ) -> int:
@@ -370,7 +357,7 @@ class StateBackgroundUpdateStore(StateGroupBackgroundUpdateStore):
             )
             max_group = rows[0][0]
 
-        def reindex_txn(txn: LoggingTransaction) -> Tuple[bool, int]:
+        def reindex_txn(txn: LoggingTransaction) -> tuple[bool, int]:
             new_last_state_group = last_state_group
             for count in range(batch_size):
                 txn.execute(
@@ -388,8 +375,7 @@ class StateBackgroundUpdateStore(StateGroupBackgroundUpdateStore):
                     return True, count
 
                 txn.execute(
-                    "SELECT state_group FROM state_group_edges"
-                    " WHERE state_group = ?",
+                    "SELECT state_group FROM state_group_edges WHERE state_group = ?",
                     (state_group,),
                 )
 

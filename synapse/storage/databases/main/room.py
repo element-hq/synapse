@@ -21,19 +21,14 @@
 #
 
 import logging
+from dataclasses import dataclass
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
     AbstractSet,
     Any,
     Collection,
-    Dict,
-    List,
     Mapping,
-    Optional,
-    Set,
-    Tuple,
-    Union,
     cast,
 )
 
@@ -50,19 +45,30 @@ from synapse.api.errors import StoreError
 from synapse.api.room_versions import RoomVersion, RoomVersions
 from synapse.config.homeserver import HomeServerConfig
 from synapse.events import EventBase
+from synapse.replication.tcp.streams._base import QuarantinedMediaStream
 from synapse.replication.tcp.streams.partial_state import UnPartialStatedRoomStream
-from synapse.storage._base import db_to_json, make_in_list_sql_clause
+from synapse.storage._base import (
+    db_to_json,
+    make_in_list_sql_clause,
+)
 from synapse.storage.database import (
     DatabasePool,
     LoggingDatabaseConnection,
     LoggingTransaction,
+    make_tuple_in_list_sql_clause,
 )
 from synapse.storage.databases.main.cache import CacheInvalidationWorkerStore
 from synapse.storage.types import Cursor
 from synapse.storage.util.id_generators import IdGenerator, MultiWriterIdGenerator
-from synapse.types import JsonDict, RetentionPolicy, StrCollection, ThirdPartyInstanceID
-from synapse.util import json_encoder
+from synapse.types import (
+    JsonDict,
+    MultiWriterStreamToken,
+    RetentionPolicy,
+    StrCollection,
+    ThirdPartyInstanceID,
+)
 from synapse.util.caches.descriptors import cached, cachedList
+from synapse.util.json import json_encoder
 from synapse.util.stringutils import MXC_REGEX
 
 if TYPE_CHECKING:
@@ -73,6 +79,8 @@ logger = logging.getLogger(__name__)
 
 @attr.s(slots=True, frozen=True, auto_attribs=True)
 class RatelimitOverride:
+    # n.b. elsewhere in Synapse messages_per_second is represented as a float, but it is
+    # an integer in the database
     messages_per_second: int
     burst_count: int
 
@@ -80,26 +88,34 @@ class RatelimitOverride:
 @attr.s(slots=True, frozen=True, auto_attribs=True)
 class LargestRoomStats:
     room_id: str
-    name: Optional[str]
-    canonical_alias: Optional[str]
+    name: str | None
+    canonical_alias: str | None
     joined_members: int
-    join_rules: Optional[str]
-    guest_access: Optional[str]
-    history_visibility: Optional[str]
+    join_rules: str | None
+    guest_access: str | None
+    history_visibility: str | None
     state_events: int
-    avatar: Optional[str]
-    topic: Optional[str]
-    room_type: Optional[str]
+    avatar: str | None
+    topic: str | None
+    room_type: str | None
 
 
 @attr.s(slots=True, frozen=True, auto_attribs=True)
 class RoomStats(LargestRoomStats):
     joined_local_members: int
-    version: Optional[str]
-    creator: Optional[str]
-    encryption: Optional[str]
+    version: str | None
+    creator: str | None
+    encryption: str | None
     federatable: bool
     public: bool
+
+
+@dataclass(frozen=True)
+class QuarantinedMediaUpdate:
+    stream_id: int  # for the quarantined_media_changes stream
+    origin: str
+    media_id: str
+    quarantined: bool
 
 
 class RoomSortOrder(Enum):
@@ -132,8 +148,8 @@ class RoomSortOrder(Enum):
 
 @attr.s(slots=True, frozen=True, auto_attribs=True)
 class PartialStateResyncInfo:
-    joined_via: Optional[str]
-    servers_in_room: Set[str] = attr.ib(factory=set)
+    joined_via: str | None
+    servers_in_room: set[str] = attr.ib(factory=set)
 
 
 class RoomWorkerStore(CacheInvalidationWorkerStore):
@@ -154,6 +170,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
             db=database,
             notifier=hs.get_replication_notifier(),
             stream_name="un_partial_stated_room_stream",
+            server_name=self.server_name,
             instance_name=self._instance_name,
             tables=[("un_partial_stated_room_stream", "instance_name", "stream_id")],
             sequence_name="un_partial_stated_room_stream_sequence",
@@ -161,11 +178,196 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
             writers=["master"],
         )
 
+        self._can_write_quarantined_media_changes = (
+            self._instance_name in hs.config.worker.writers.quarantined_media_changes
+        )
+
+        self._quarantined_media_changes_id_gen: MultiWriterIdGenerator = (
+            MultiWriterIdGenerator(
+                db_conn=db_conn,
+                db=database,
+                notifier=hs.get_replication_notifier(),
+                stream_name=QuarantinedMediaStream.NAME,
+                server_name=self.server_name,
+                instance_name=self._instance_name,
+                tables=[("quarantined_media_changes", "instance_name", "stream_id")],
+                sequence_name="quarantined_media_id_seq",
+                writers=hs.config.worker.writers.quarantined_media_changes,
+            )
+        )
+
+        # Register a background update to flag already-quarantined media in the quarantine
+        # media changes table. This is to populate the API endpoint which consumes the
+        # table with initial data that callers expect (namely, a list of currently
+        # quarantined media).
+        self.db_pool.updates.register_background_update_handler(
+            _BackgroundUpdates.FLAG_EXISTING_QUARANTINED_MEDIA,
+            self._flag_existing_quarantined_media,
+        )
+
+    async def _flag_existing_quarantined_media(
+        self, progress: JsonDict, batch_size: int
+    ) -> int:
+        """Background update function to flag existing already-quarantined media in
+        the new `quarantine_media_changes` table.
+
+        This only flags quarantined media as the API which reads the table is only
+        concerned with *changes* to the quarantined state - media does not start as
+        quarantined, so if it's already quarantined then it has changed state at
+        some point. Media which isn't quarantined has not changed state (as far as
+        this function can tell).
+
+        We don't know when the media was originally quarantined, so this inserts as if
+        the media was quarantined now and are processed in an arbitrary order.
+
+        Further, due to lack of timestamp or history, media which was quarantined then
+        unquarantined will not be picked up by this background task.
+
+        Function signature is as per `register_background_update_handler` requirements.
+
+        Args:
+            progress: The progress dictionary from the background update.
+            batch_size: The number of rows to process in each batch.
+
+        Returns:
+              The number of rows inserted.
+        """
+        # Note: we actually process 2x the batch_size per batch because we use it twice:
+        # once for the local_media_repository table, and once for the remote_media_cache
+        # table. This is fine though - we're still doing the work in batches.
+
+        # We track the progress for the local and remote tables separately just in case
+        # there are media ID collisions that would make a mess of `ORDER BY media_id
+        # LIMIT ?`. If there are collisions towards the end of the returned set, the LIMIT
+        # might cut off some rows and make a future call with `WHERE media_id > ?` miss
+        # them too. By tracking each table separately, we avoid this kind of issue.
+        last_local_media_id = progress.get("last_local_media_id", "")
+        last_remote_media_id = progress.get("last_remote_media_id", "")
+        last_remote_origin = progress.get("last_remote_origin", "")
+
+        # Once a table has been fully processed we record it in the progress so that
+        # we stop re-running its (now empty) query on every subsequent iteration while
+        # the other table is still being worked through.
+        local_done = progress.get("local_done", False)
+        remote_done = progress.get("remote_done", False)
+
+        # The `ORDER BY` here would normally miss records if the admin (un)quarantined a
+        # record, but that doesn't affect the background update because we also insert
+        # into the stream table upon quarantine status changing. Worst case is the admin
+        # newly quarantines some media, adding a row to the stream table, then we run
+        # over it again in the background update, adding a second row. Duplicate rows are
+        # non-issues for us.
+        #
+        # Another similar issue is if Synapse is downgraded partway through the background
+        # update then has more media quarantined. If Synapse is later upgraded again, the
+        # media that was quarantined while downgraded will only be imported if the media
+        # IDs are ordered higher than the last processed media ID. Media that has a lower
+        # ID will be skipped by the background update.
+        #
+        # Note: Already-quarantined media is indicated by the `quarantined_by` field being
+        # non-null. We only want quarantined media, per docstring above.
+        #
+        # This background update is considered *best effort* for the reasons above. Data
+        # might be missing or duplicated, and that's just going to have to be okay. This
+        # is further reinforced by not all changes being captured by the table anyway.
+        # See https://github.com/element-hq/synapse/issues/19672 for more details.
+        def flag_quarantined(txn: LoggingTransaction) -> int:
+            local_media_result: list[tuple[str | None, str]] = []
+            remote_media_result: list[tuple[str | None, str]] = []
+
+            # It doesn't matter which order we do these in, as long as we do both of
+            # them. We skip a table once it's been fully processed so we don't keep
+            # running an empty query for it every iteration until the other finishes.
+            if not local_done:
+                txn.execute(
+                    """
+                    SELECT NULL AS media_origin, media_id
+                    FROM local_media_repository
+                    WHERE quarantined_by IS NOT NULL
+                        AND media_id > ?
+                    ORDER BY media_id
+                    LIMIT ?
+                """,
+                    (last_local_media_id, batch_size),
+                )
+                local_media_result = cast(list[tuple[str | None, str]], txn.fetchall())
+                if len(local_media_result) > 0:
+                    self._insert_quarantine_changes_txn(txn, local_media_result, True)
+
+            # We page through `remote_media_cache` with a tuple comparison on
+            # `(media_origin, media_id)`. This matches a unique index, and so
+            # will a) page through all rows, and b) will be fast.
+            #
+            # Comparing the columns independently (e.g. `media_origin >= ? AND
+            # media_id > ?`) would incorrectly skip rows in a newly-reached
+            # origin whose media_id is <= the last processed media_id.
+            if not remote_done:
+                txn.execute(
+                    """
+                    SELECT media_origin, media_id
+                    FROM remote_media_cache
+                    WHERE quarantined_by IS NOT NULL
+                        AND (media_origin, media_id) > (?, ?)
+                    ORDER BY media_origin, media_id
+                    LIMIT ?
+                """,
+                    (last_remote_origin, last_remote_media_id, batch_size),
+                )
+                remote_media_result = cast(list[tuple[str | None, str]], txn.fetchall())
+                if len(remote_media_result) > 0:
+                    self._insert_quarantine_changes_txn(txn, remote_media_result, True)
+
+            # Carry the previous progress forward, then for each table advance its
+            # cursor to the last row we fetched, or mark it done if its query (which
+            # only runs while it isn't already done) came back empty.
+            new_progress = {
+                "last_local_media_id": last_local_media_id,
+                "last_remote_media_id": last_remote_media_id,
+                "last_remote_origin": last_remote_origin,
+                "local_done": local_done,
+                "remote_done": remote_done,
+            }
+            if local_media_result:
+                new_progress["last_local_media_id"] = local_media_result[-1][1]
+            else:
+                new_progress["local_done"] = True
+            if remote_media_result:
+                new_progress["last_remote_origin"] = remote_media_result[-1][0]
+                new_progress["last_remote_media_id"] = remote_media_result[-1][1]
+            else:
+                new_progress["remote_done"] = True
+
+            self.db_pool.updates._background_update_progress_txn(
+                txn,
+                _BackgroundUpdates.FLAG_EXISTING_QUARANTINED_MEDIA,
+                new_progress,
+            )
+
+            return len(local_media_result) + len(remote_media_result)
+
+        logger.info(
+            "Flagging existing quarantined media with local offset %s and remote offset %s/%s",
+            last_local_media_id,
+            last_remote_origin,
+            last_remote_media_id,
+        )
+        num_flagged = await self.db_pool.runInteraction(
+            "_flag_existing_quarantined_media.flag_quarantined",
+            flag_quarantined,
+        )
+        if num_flagged <= 0:  # probably never negative, but why trust computers?
+            await self.db_pool.updates._end_background_update(
+                _BackgroundUpdates.FLAG_EXISTING_QUARANTINED_MEDIA
+            )
+        return num_flagged
+
     def process_replication_position(
         self, stream_name: str, instance_name: str, token: int
     ) -> None:
         if stream_name == UnPartialStatedRoomStream.NAME:
             self._un_partial_stated_rooms_stream_id_gen.advance(instance_name, token)
+        elif stream_name == QuarantinedMediaStream.NAME:
+            self._quarantined_media_changes_id_gen.advance(instance_name, token)
         return super().process_replication_position(stream_name, instance_name, token)
 
     async def store_room(
@@ -202,7 +404,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
             logger.error("store_room with room_id=%s failed: %s", room_id, e)
             raise StoreError(500, "Problem creating room.")
 
-    async def get_room(self, room_id: str) -> Optional[Tuple[bool, bool]]:
+    async def get_room(self, room_id: str) -> tuple[bool, bool] | None:
         """Retrieve a room.
 
         Args:
@@ -215,7 +417,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
             or None if the room is unknown.
         """
         row = cast(
-            Optional[Tuple[Optional[Union[int, bool]], Optional[Union[int, bool]]]],
+            tuple[int | bool | None, int | bool | None] | None,
             await self.db_pool.simple_select_one(
                 table="rooms",
                 keyvalues={"room_id": room_id},
@@ -228,7 +430,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
             return row
         return bool(row[0]), bool(row[1])
 
-    async def get_room_with_stats(self, room_id: str) -> Optional[RoomStats]:
+    async def get_room_with_stats(self, room_id: str) -> RoomStats | None:
         """Retrieve room with statistics.
 
         Args:
@@ -239,7 +441,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
 
         def get_room_with_stats_txn(
             txn: LoggingTransaction, room_id: str
-        ) -> Optional[RoomStats]:
+        ) -> RoomStats | None:
             sql = """
                 SELECT room_id, state.name, state.canonical_alias, curr.joined_members,
                   curr.local_users_in_room AS joined_local_members, rooms.room_version AS version,
@@ -280,7 +482,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
             "get_room_with_stats", get_room_with_stats_txn, room_id
         )
 
-    async def get_public_room_ids(self) -> List[str]:
+    async def get_public_room_ids(self) -> list[str]:
         return await self.db_pool.simple_select_onecol(
             table="rooms",
             keyvalues={"is_public": True},
@@ -289,8 +491,8 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
         )
 
     def _construct_room_type_where_clause(
-        self, room_types: Union[List[Union[str, None]], None]
-    ) -> Tuple[Union[str, None], list]:
+        self, room_types: list[str | None] | None
+    ) -> tuple[str | None, list]:
         if not room_types:
             return None, []
 
@@ -317,9 +519,9 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
 
     async def count_public_rooms(
         self,
-        network_tuple: Optional[ThirdPartyInstanceID],
+        network_tuple: ThirdPartyInstanceID | None,
         ignore_non_federatable: bool,
-        search_filter: Optional[dict],
+        search_filter: dict | None,
     ) -> int:
         """Counts the number of public rooms as tracked in the room_stats_current
         and room_stats_state table.
@@ -380,7 +582,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
             """
 
             txn.execute(sql, query_args)
-            return cast(Tuple[int], txn.fetchone())[0]
+            return cast(tuple[int], txn.fetchone())[0]
 
         return await self.db_pool.runInteraction(
             "count_public_rooms", _count_public_rooms_txn
@@ -392,20 +594,20 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
         def f(txn: LoggingTransaction) -> int:
             sql = "SELECT count(*)  FROM rooms"
             txn.execute(sql)
-            row = cast(Tuple[int], txn.fetchone())
+            row = cast(tuple[int], txn.fetchone())
             return row[0]
 
         return await self.db_pool.runInteraction("get_rooms", f)
 
     async def get_largest_public_rooms(
         self,
-        network_tuple: Optional[ThirdPartyInstanceID],
-        search_filter: Optional[dict],
-        limit: Optional[int],
-        bounds: Optional[Tuple[int, str]],
+        network_tuple: ThirdPartyInstanceID | None,
+        search_filter: dict | None,
+        limit: int | None,
+        bounds: tuple[int, str] | None,
         forwards: bool,
         ignore_non_federatable: bool = False,
-    ) -> List[LargestRoomStats]:
+    ) -> list[LargestRoomStats]:
         """Gets the largest public rooms (where largest is in terms of joined
         members, as tracked in the statistics table).
 
@@ -426,7 +628,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
         """
 
         where_clauses = []
-        query_args: List[Union[str, int]] = []
+        query_args: list[str | int] = []
 
         if network_tuple:
             if network_tuple.appservice_id:
@@ -542,7 +744,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
 
         def _get_largest_public_rooms_txn(
             txn: LoggingTransaction,
-        ) -> List[LargestRoomStats]:
+        ) -> list[LargestRoomStats]:
             txn.execute(sql, query_args)
 
             results = [
@@ -572,7 +774,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
         )
 
     @cached(max_entries=10000)
-    async def is_room_blocked(self, room_id: str) -> Optional[bool]:
+    async def is_room_blocked(self, room_id: str) -> bool | None:
         return await self.db_pool.simple_select_one_onecol(
             table="blocked_rooms",
             keyvalues={"room_id": room_id},
@@ -581,7 +783,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
             desc="is_room_blocked",
         )
 
-    async def room_is_blocked_by(self, room_id: str) -> Optional[str]:
+    async def room_is_blocked_by(self, room_id: str) -> str | None:
         """
         Function to retrieve user who has blocked the room.
         user_id is non-nullable
@@ -601,10 +803,10 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
         limit: int,
         order_by: str,
         reverse_order: bool,
-        search_term: Optional[str],
-        public_rooms: Optional[bool],
-        empty_rooms: Optional[bool],
-    ) -> Tuple[List[Dict[str, Any]], int]:
+        search_term: str | None,
+        public_rooms: bool | None,
+        empty_rooms: bool | None,
+    ) -> tuple[list[dict[str, Any]], int]:
         """Function to retrieve a paginated list of rooms as json.
 
         Args:
@@ -753,7 +955,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
 
         def _get_rooms_paginate_txn(
             txn: LoggingTransaction,
-        ) -> Tuple[List[Dict[str, Any]], int]:
+        ) -> tuple[list[dict[str, Any]], int]:
             # Add the search term into the WHERE clause
             # and execute the data query
             txn.execute(info_sql, where_args + [limit, start])
@@ -788,7 +990,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
             # Add the search term into the WHERE clause if present
             txn.execute(count_sql, where_args)
 
-            room_count = cast(Tuple[int], txn.fetchone())
+            room_count = cast(tuple[int], txn.fetchone())
             return rooms, room_count[0]
 
         return await self.db_pool.runInteraction(
@@ -797,7 +999,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
         )
 
     @cached(max_entries=10000)
-    async def get_ratelimit_for_user(self, user_id: str) -> Optional[RatelimitOverride]:
+    async def get_ratelimit_for_user(self, user_id: str) -> RatelimitOverride | None:
         """Check if there are any overrides for ratelimiting for the given user
 
         Args:
@@ -902,7 +1104,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
 
         def get_retention_policy_for_room_txn(
             txn: LoggingTransaction,
-        ) -> Optional[Tuple[Optional[int], Optional[int]]]:
+        ) -> tuple[int | None, int | None] | None:
             txn.execute(
                 """
                 SELECT min_lifetime, max_lifetime FROM room_retention
@@ -912,7 +1114,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
                 (room_id,),
             )
 
-            return cast(Optional[Tuple[Optional[int], Optional[int]]], txn.fetchone())
+            return cast(tuple[int | None, int | None] | None, txn.fetchone())
 
         ret = await self.db_pool.runInteraction(
             "get_retention_policy_for_room",
@@ -944,7 +1146,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
             max_lifetime=max_lifetime,
         )
 
-    async def get_media_mxcs_in_room(self, room_id: str) -> Tuple[List[str], List[str]]:
+    async def get_media_mxcs_in_room(self, room_id: str) -> tuple[list[str], list[str]]:
         """Retrieves all the local and remote media MXC URIs in a given room
 
         Args:
@@ -956,7 +1158,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
 
         def _get_media_mxcs_in_room_txn(
             txn: LoggingTransaction,
-        ) -> Tuple[List[str], List[str]]:
+        ) -> tuple[list[str], list[str]]:
             local_mxcs, remote_mxcs = self._get_media_mxcs_in_room_txn(txn, room_id)
             local_media_mxcs = []
             remote_media_mxcs = []
@@ -994,7 +1196,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
 
     def _get_media_mxcs_in_room_txn(
         self, txn: LoggingTransaction, room_id: str
-    ) -> Tuple[List[str], List[Tuple[str, str]]]:
+    ) -> tuple[list[str], list[tuple[str, str]]]:
         """Retrieves all the local and remote media MXC URIs in a given room
 
         Returns:
@@ -1055,7 +1257,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
         self,
         server_name: str,
         media_id: str,
-        quarantined_by: Optional[str],
+        quarantined_by: str | None,
     ) -> int:
         """quarantines or unquarantines a single local or remote media id
 
@@ -1100,7 +1302,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
 
     def _get_media_ids_by_user_txn(
         self, txn: LoggingTransaction, user_id: str, filter_quarantined: bool = True
-    ) -> List[str]:
+    ) -> list[str]:
         """Retrieves local media IDs by a given user
 
         Args:
@@ -1127,12 +1329,275 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
 
         return local_media_ids
 
+    def get_quarantined_media_stream_token(self) -> MultiWriterStreamToken:
+        return MultiWriterStreamToken.from_generator(
+            self._quarantined_media_changes_id_gen
+        )
+
+    def get_quarantined_media_stream_id_generator(self) -> MultiWriterIdGenerator:
+        return self._quarantined_media_changes_id_gen
+
+    def get_current_quarantined_media_stream_id(self) -> int:
+        """Gets the position of the quarantined media changes stream.
+
+        Returns:
+            int - the current stream ID
+        """
+        return self._quarantined_media_changes_id_gen.get_current_token()
+
+    async def get_max_allocated_quarantined_media_stream_id(self) -> int:
+        """Gets the maximum allocated position of the quarantined media changes stream.
+
+        Returns:
+            int - the maximum stream ID
+        """
+        return await self._quarantined_media_changes_id_gen.get_max_allocated_token()
+
+    async def get_quarantined_media_changes(
+        self, *, from_id: int, to_id: int, limit: int
+    ) -> list[QuarantinedMediaUpdate]:
+        """
+        Get updates to quarantined media in stream ordering since `from_id`.
+
+        Paginating forwards: from_id < x <= to_id, (ascending order)
+
+        Args:
+            from_id: The starting stream ID (exclusive)
+            to_id: The ending stream ID (inclusive)
+            limit: The maximum number of rows to return
+
+        Returns:
+            List of `QuarantinedMediaUpdate` update rows in stream ordering (ascending order).
+
+        Raises:
+            SynapseError: If waiting for `to_id` took too long.
+        """
+        if to_id < from_id:
+            # the to_id is behind the from_id, which means no results
+            return []
+
+        return await self.db_pool.runInteraction(
+            "get_quarantined_media_changes",
+            self._get_quarantined_media_changes_txn,
+            from_id,
+            to_id,
+            limit,
+        )
+
+    def _get_quarantined_media_changes_txn(
+        self, txn: LoggingTransaction, from_id: int, to_id: int, limit: int
+    ) -> list[QuarantinedMediaUpdate]:
+        txn.execute(
+            """
+            SELECT stream_id, origin, media_id, quarantined
+            FROM quarantined_media_changes
+            WHERE ? < stream_id AND stream_id <= ?
+            ORDER BY stream_id ASC
+            LIMIT ?
+            """,
+            (from_id, to_id, limit),
+        )
+        return [
+            QuarantinedMediaUpdate(
+                stream_id=stream_id,
+                origin=origin,
+                media_id=media_id,
+                quarantined=quarantined,
+            )
+            for stream_id, origin, media_id, quarantined in txn
+        ]
+
+    def _insert_quarantine_changes_txn(
+        self,
+        txn: LoggingTransaction,
+        origins_and_media_ids: list[tuple[str | None, str]],
+        quarantined: bool,
+    ) -> None:
+        """Records media being (un)quarantined in the stream.
+
+        Args:
+            txn (cursor)
+            origins_and_media_ids: The [origin, media_id] tuples to record. The origin
+                may be None if the media is local.
+            quarantined: Whether the media is being quarantined or unquarantined.
+        """
+        assert self._can_write_quarantined_media_changes
+        medias_with_stream_ids = zip(
+            origins_and_media_ids,
+            self._quarantined_media_changes_id_gen.get_next_mult_txn(
+                txn, len(origins_and_media_ids)
+            ),
+            strict=True,
+        )
+        self.db_pool.simple_insert_many_txn(
+            txn,
+            "quarantined_media_changes",
+            keys=(
+                "instance_name",
+                "stream_id",
+                "origin",
+                "media_id",
+                "quarantined",
+            ),
+            values=[
+                (
+                    self._instance_name,
+                    stream_id,
+                    origin,
+                    media_id,
+                    quarantined,
+                )
+                for (origin, media_id), stream_id in medias_with_stream_ids
+            ],
+        )
+
+    def _quarantine_local_media_txn(
+        self,
+        txn: LoggingTransaction,
+        hashes: set[str],
+        media_ids: set[str],
+        quarantined_by: str | None,
+    ) -> int:
+        """Quarantine and unquarantine local media items.
+
+        Args:
+            txn (cursor)
+            hashes: A set of sha256 hashes for any media that should be quarantined
+            media_ids: A set of media IDs for any media that should be quarantined
+            quarantined_by: The ID of the user who initiated the quarantine request
+                If it is `None` media will be removed from quarantine
+        Returns:
+            The total number of media items quarantined
+        """
+        total_media_quarantined = 0
+
+        # Effectively a legacy path, update any media that was explicitly named.
+        if media_ids:
+            sql_many_clause_sql, sql_many_clause_args = make_in_list_sql_clause(
+                txn.database_engine, "media_id", media_ids
+            )
+            sql = f"""
+                UPDATE local_media_repository
+                SET quarantined_by = ?
+                WHERE {sql_many_clause_sql}"""
+
+            if quarantined_by is not None:
+                sql += " AND safe_from_quarantine = FALSE"
+
+            sql += " RETURNING media_id"
+
+            txn.execute(sql, [quarantined_by] + sql_many_clause_args)
+            media_ids_affected = txn.fetchall()
+            # We use `len(media_ids_affected)` here and below because both queries may
+            # affect fewer or more rows than the `media_ids` input. For example, if the
+            # media_ids point to already-quarantined media, then nothing was updated.
+            # Similarly, the below query might find more media than the `media_ids`
+            # because it's searching for hashes instead.
+            total_media_quarantined += len(media_ids_affected)
+            if len(media_ids_affected) > 0:
+                # Flag media that was newly (un)quarantined in the changes table.
+                self._insert_quarantine_changes_txn(
+                    txn,
+                    [(None, media_id) for (media_id,) in media_ids_affected],
+                    quarantined_by is not None,
+                )
+
+        # Update any media that was identified via hash.
+        if hashes:
+            sql_many_clause_sql, sql_many_clause_args = make_in_list_sql_clause(
+                txn.database_engine, "sha256", hashes
+            )
+            sql = f"""
+                UPDATE local_media_repository
+                SET quarantined_by = ?
+                WHERE {sql_many_clause_sql}"""
+
+            if quarantined_by is not None:
+                sql += " AND safe_from_quarantine = FALSE"
+
+            sql += " RETURNING media_id"
+
+            txn.execute(sql, [quarantined_by] + sql_many_clause_args)
+            media_ids_affected = txn.fetchall()
+            total_media_quarantined += len(media_ids_affected)
+            if len(media_ids_affected) > 0:
+                self._insert_quarantine_changes_txn(
+                    txn,
+                    [(None, media_id) for (media_id,) in media_ids_affected],
+                    quarantined_by is not None,
+                )
+
+        return total_media_quarantined
+
+    def _quarantine_remote_media_txn(
+        self,
+        txn: LoggingTransaction,
+        hashes: set[str],
+        media: set[tuple[str, str]],
+        quarantined_by: str | None,
+    ) -> int:
+        """Quarantine and unquarantine remote items
+
+        Args:
+            txn (cursor)
+            hashes: A set of sha256 hashes for any media that should be quarantined
+            media_ids: A set of tuples (media_origin, media_id) for any media that should be quarantined
+            quarantined_by: The ID of the user who initiated the quarantine request
+                If it is `None` media will be removed from quarantine
+        Returns:
+            The total number of media items quarantined
+        """
+        total_media_quarantined = 0
+
+        if media:
+            sql_in_list_clause, sql_args = make_tuple_in_list_sql_clause(
+                txn.database_engine,
+                ("media_origin", "media_id"),
+                media,
+            )
+            sql = f"""
+                UPDATE remote_media_cache
+                SET quarantined_by = ?
+                WHERE {sql_in_list_clause}
+                RETURNING media_origin, media_id"""
+
+            txn.execute(sql, [quarantined_by] + sql_args)
+            media_ids_affected = cast(list[tuple[str | None, str]], txn.fetchall())
+            total_media_quarantined += len(media_ids_affected)
+            if len(media_ids_affected) > 0:
+                self._insert_quarantine_changes_txn(
+                    txn,
+                    media_ids_affected,
+                    quarantined_by is not None,
+                )
+
+        if hashes:
+            sql_many_clause_sql, sql_many_clause_args = make_in_list_sql_clause(
+                txn.database_engine, "sha256", hashes
+            )
+            sql = f"""
+                UPDATE remote_media_cache
+                SET quarantined_by = ?
+                WHERE {sql_many_clause_sql}
+                RETURNING media_origin, media_id"""
+            txn.execute(sql, [quarantined_by] + sql_many_clause_args)
+            media_ids_affected = cast(list[tuple[str | None, str]], txn.fetchall())
+            total_media_quarantined += len(media_ids_affected)
+            if len(media_ids_affected) > 0:
+                self._insert_quarantine_changes_txn(
+                    txn,
+                    media_ids_affected,
+                    quarantined_by is not None,
+                )
+
+        return total_media_quarantined
+
     def _quarantine_media_txn(
         self,
         txn: LoggingTransaction,
-        local_mxcs: List[str],
-        remote_mxcs: List[Tuple[str, str]],
-        quarantined_by: Optional[str],
+        local_mxcs: list[str],
+        remote_mxcs: list[tuple[str, str]],
+        quarantined_by: str | None,
     ) -> int:
         """Quarantine and unquarantine local and remote media items
 
@@ -1146,44 +1611,97 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
         Returns:
             The total number of media items quarantined
         """
+        hashes = set()
+        media_ids = set()
+        remote_media = set()
 
-        # Update all the tables to set the quarantined_by flag
-        sql = """
-            UPDATE local_media_repository
-            SET quarantined_by = ?
-            WHERE media_id = ?
-        """
-
-        # set quarantine
-        if quarantined_by is not None:
-            sql += "AND safe_from_quarantine = FALSE"
-            txn.executemany(
-                sql, [(quarantined_by, media_id) for media_id in local_mxcs]
+        # First, determine the hashes of the media we want to delete.
+        # We also want the media_ids for any media that lacks a hash.
+        if local_mxcs:
+            hash_sql_many_clause_sql, hash_sql_many_clause_args = (
+                make_in_list_sql_clause(txn.database_engine, "media_id", local_mxcs)
             )
-        # remove from quarantine
-        else:
-            txn.executemany(
-                sql, [(quarantined_by, media_id) for media_id in local_mxcs]
+            hash_sql = f"SELECT sha256, media_id FROM local_media_repository WHERE {hash_sql_many_clause_sql}"
+            if quarantined_by is not None:
+                hash_sql += " AND safe_from_quarantine = FALSE"
+
+            txn.execute(hash_sql, hash_sql_many_clause_args)
+            for sha256, media_id in txn:
+                if sha256:
+                    hashes.add(sha256)
+                else:
+                    media_ids.add(media_id)
+
+        # Do the same for remote media
+        if remote_mxcs:
+            hash_sql_in_list_clause, hash_sql_args = make_tuple_in_list_sql_clause(
+                txn.database_engine,
+                ("media_origin", "media_id"),
+                remote_mxcs,
             )
 
-        # Note that a rowcount of -1 can be used to indicate no rows were affected.
-        total_media_quarantined = txn.rowcount if txn.rowcount > 0 else 0
+            hash_sql = f"SELECT sha256, media_origin, media_id FROM remote_media_cache WHERE {hash_sql_in_list_clause}"
+            txn.execute(hash_sql, hash_sql_args)
+            for sha256, media_origin, media_id in txn:
+                if sha256:
+                    hashes.add(sha256)
+                else:
+                    remote_media.add((media_origin, media_id))
 
-        txn.executemany(
-            """
-                UPDATE remote_media_cache
-                SET quarantined_by = ?
-                WHERE media_origin = ? AND media_id = ?
-            """,
-            ((quarantined_by, origin, media_id) for origin, media_id in remote_mxcs),
+        count = self._quarantine_local_media_txn(txn, hashes, media_ids, quarantined_by)
+        count += self._quarantine_remote_media_txn(
+            txn, hashes, remote_media, quarantined_by
         )
-        total_media_quarantined += txn.rowcount if txn.rowcount > 0 else 0
 
-        return total_media_quarantined
+        return count
+
+    async def block_room(self, room_id: str, user_id: str) -> None:
+        """Marks the room as blocked.
+
+        Can be called multiple times (though we'll only track the last user to
+        block this room).
+
+        Can be called on a room unknown to this homeserver.
+
+        Args:
+            room_id: Room to block
+            user_id: Who blocked it
+        """
+        await self.db_pool.simple_upsert(
+            table="blocked_rooms",
+            keyvalues={"room_id": room_id},
+            values={},
+            insertion_values={"user_id": user_id},
+            desc="block_room",
+        )
+        await self.db_pool.runInteraction(
+            "block_room_invalidation",
+            self._invalidate_cache_and_stream,
+            self.is_room_blocked,
+            (room_id,),
+        )
+
+    async def unblock_room(self, room_id: str) -> None:
+        """Remove the room from blocking list.
+
+        Args:
+            room_id: Room to unblock
+        """
+        await self.db_pool.simple_delete(
+            table="blocked_rooms",
+            keyvalues={"room_id": room_id},
+            desc="unblock_room",
+        )
+        await self.db_pool.runInteraction(
+            "block_room_invalidation",
+            self._invalidate_cache_and_stream,
+            self.is_room_blocked,
+            (room_id,),
+        )
 
     async def get_rooms_for_retention_period_in_range(
-        self, min_ms: Optional[int], max_ms: Optional[int], include_null: bool = False
-    ) -> Dict[str, RetentionPolicy]:
+        self, min_ms: int | None, max_ms: int | None, include_null: bool = False
+    ) -> dict[str, RetentionPolicy]:
         """Retrieves all of the rooms within the given retention range.
 
         Optionally includes the rooms which don't have a retention policy.
@@ -1205,7 +1723,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
 
         def get_rooms_for_retention_period_in_range_txn(
             txn: LoggingTransaction,
-        ) -> Dict[str, RetentionPolicy]:
+        ) -> dict[str, RetentionPolicy]:
             range_conditions = []
             args = []
 
@@ -1262,7 +1780,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
 
     async def get_partial_state_servers_at_join(
         self, room_id: str
-    ) -> Optional[AbstractSet[str]]:
+    ) -> AbstractSet[str] | None:
         """Gets the set of servers in a partial state room at the time we joined it.
 
         Returns:
@@ -1301,10 +1819,10 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
             A dictionary of rooms with partial state, with room IDs as keys and
             lists of servers in rooms as values.
         """
-        room_servers: Dict[str, PartialStateResyncInfo] = {}
+        room_servers: dict[str, PartialStateResyncInfo] = {}
 
         rows = cast(
-            List[Tuple[str, str]],
+            list[tuple[str, str]],
             await self.db_pool.simple_select_list(
                 table="partial_state_rooms",
                 keyvalues={},
@@ -1317,7 +1835,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
             room_servers[room_id] = PartialStateResyncInfo(joined_via=joined_via)
 
         rows = cast(
-            List[Tuple[str, str]],
+            list[tuple[str, str]],
             await self.db_pool.simple_select_list(
                 "partial_state_rooms_servers",
                 keyvalues=None,
@@ -1370,7 +1888,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
         """
 
         rows = cast(
-            List[Tuple[str]],
+            list[tuple[str]],
             await self.db_pool.simple_select_many_batch(
                 table="partial_state_rooms",
                 column="room_id",
@@ -1382,16 +1900,45 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
         partial_state_rooms = {row[0] for row in rows}
         return {room_id: room_id in partial_state_rooms for room_id in room_ids}
 
+    @cached(max_entries=10000, iterable=True)
+    async def get_partial_rooms(self) -> AbstractSet[str]:
+        """Get any "partial-state" rooms which the user is in.
+
+        This is fast as the set of partially stated rooms at any point across
+        the whole server is small, and so such a query is fast. This is also
+        faster than looking up whether a set of room ID's are partially stated
+        via `is_partial_state_room_batched(...)` because of the sheer amount of
+        CPU time looking all the rooms up in the cache.
+        """
+
+        def _get_partial_rooms_for_user_txn(
+            txn: LoggingTransaction,
+        ) -> AbstractSet[str]:
+            sql = """
+                SELECT room_id FROM partial_state_rooms
+            """
+            txn.execute(sql)
+            return {room_id for (room_id,) in txn}
+
+        return await self.db_pool.runInteraction(
+            "get_partial_rooms_for_user", _get_partial_rooms_for_user_txn
+        )
+
     async def get_join_event_id_and_device_lists_stream_id_for_partial_state(
         self, room_id: str
-    ) -> Tuple[str, int]:
+    ) -> tuple[str, int]:
         """Get the event ID of the initial join that started the partial
         join, and the device list stream ID at the point we started the partial
         join.
+
+        This only returns the minimum device list stream ID at the time of
+        joining, not the full device list stream token. The only impact of this
+        is that we may be sending again device list updates that we've already
+        sent to some destinations, which is harmless.
         """
 
         return cast(
-            Tuple[str, int],
+            tuple[str, int],
             await self.db_pool.simple_select_one(
                 table="partial_state_rooms",
                 keyvalues={"room_id": room_id},
@@ -1410,7 +1957,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
 
     async def get_un_partial_stated_rooms_between(
         self, last_id: int, current_id: int, room_ids: Collection[str]
-    ) -> Set[str]:
+    ) -> set[str]:
         """Get all rooms that got un partial stated between `last_id` exclusive and
         `current_id` inclusive.
 
@@ -1423,7 +1970,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
 
         def _get_un_partial_stated_rooms_between_txn(
             txn: LoggingTransaction,
-        ) -> Set[str]:
+        ) -> set[str]:
             sql = """
                 SELECT DISTINCT room_id FROM un_partial_stated_room_stream
                 WHERE ? < stream_id AND stream_id <= ? AND
@@ -1444,7 +1991,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
 
     async def get_un_partial_stated_rooms_from_stream(
         self, instance_name: str, last_id: int, current_id: int, limit: int
-    ) -> Tuple[List[Tuple[int, Tuple[str]]], int, bool]:
+    ) -> tuple[list[tuple[int, tuple[str]]], int, bool]:
         """Get updates for un partial stated rooms replication stream.
 
         Args:
@@ -1471,7 +2018,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
 
         def get_un_partial_stated_rooms_from_stream_txn(
             txn: LoggingTransaction,
-        ) -> Tuple[List[Tuple[int, Tuple[str]]], int, bool]:
+        ) -> tuple[list[tuple[int, tuple[str]]], int, bool]:
             sql = """
                 SELECT stream_id, room_id
                 FROM un_partial_stated_room_stream
@@ -1494,7 +2041,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
             get_un_partial_stated_rooms_from_stream_txn,
         )
 
-    async def get_event_report(self, report_id: int) -> Optional[Dict[str, Any]]:
+    async def get_event_report(self, report_id: int) -> dict[str, Any] | None:
         """Retrieve an event report
 
         Args:
@@ -1506,7 +2053,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
 
         def _get_event_report_txn(
             txn: LoggingTransaction, report_id: int
-        ) -> Optional[Dict[str, Any]]:
+        ) -> dict[str, Any] | None:
             sql = """
                 SELECT
                     er.id,
@@ -1560,9 +2107,10 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
         start: int,
         limit: int,
         direction: Direction = Direction.BACKWARDS,
-        user_id: Optional[str] = None,
-        room_id: Optional[str] = None,
-    ) -> Tuple[List[Dict[str, Any]], int]:
+        user_id: str | None = None,
+        room_id: str | None = None,
+        event_sender_user_id: str | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
         """Retrieve a paginated list of event reports
 
         Args:
@@ -1572,6 +2120,8 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
                 oldest first (forwards)
             user_id: search for user_id. Ignored if user_id is None
             room_id: search for room_id. Ignored if room_id is None
+                event_sender_user_id: search for the sender of the reported event. Ignored if
+                event_sender_user_id is None
         Returns:
             Tuple of:
                 json list of event reports
@@ -1580,9 +2130,9 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
 
         def _get_event_reports_paginate_txn(
             txn: LoggingTransaction,
-        ) -> Tuple[List[Dict[str, Any]], int]:
+        ) -> tuple[list[dict[str, Any]], int]:
             filters = []
-            args: List[object] = []
+            args: list[object] = []
 
             if user_id:
                 filters.append("er.user_id LIKE ?")
@@ -1590,6 +2140,10 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
             if room_id:
                 filters.append("er.room_id LIKE ?")
                 args.extend(["%" + room_id + "%"])
+
+            if event_sender_user_id:
+                filters.append("events.sender = ?")
+                args.extend([event_sender_user_id])
 
             if direction == Direction.BACKWARDS:
                 order = "DESC"
@@ -1606,13 +2160,12 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
             sql = """
                 SELECT COUNT(*) as total_event_reports
                 FROM event_reports AS er
+                LEFT JOIN events USING(event_id)
                 JOIN room_stats_state ON room_stats_state.room_id = er.room_id
                 {}
-                """.format(
-                where_clause
-            )
+                """.format(where_clause)
             txn.execute(sql, args)
-            count = cast(Tuple[int], txn.fetchone())[0]
+            count = cast(tuple[int], txn.fetchone())[0]
 
             sql = """
                 SELECT
@@ -1626,8 +2179,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
                     room_stats_state.canonical_alias,
                     room_stats_state.name
                 FROM event_reports AS er
-                LEFT JOIN events
-                    ON events.event_id = er.event_id
+                LEFT JOIN events USING(event_id)
                 JOIN room_stats_state
                     ON room_stats_state.room_id = er.room_id
                 {where_clause}
@@ -1692,6 +2244,132 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
 
         return True
 
+    async def get_user_report(
+        self, report_id: int
+    ) -> tuple[int, int, str, str, str] | None:
+        """Retrieve a user report
+
+        Args:
+            report_id: ID of user report in database
+        Returns:
+            JSON dict of information from a user report or None if the
+            report does not exist.
+        """
+
+        return await self.db_pool.simple_select_one(
+            table="user_reports",
+            keyvalues={"id": report_id},
+            retcols=("id", "received_ts", "target_user_id", "user_id", "reason"),
+            allow_none=True,
+            desc="get_user_report",
+        )
+
+    async def get_user_reports_paginate(
+        self,
+        start: int,
+        limit: int,
+        direction: Direction = Direction.BACKWARDS,
+        user_id: str | None = None,
+        target_user_id: str | None = None,
+    ) -> tuple[list[JsonDict], int]:
+        """Retrieve a paginated list of user reports
+
+        Args:
+            start: event offset to begin the query from
+            limit: number of rows to retrieve
+            direction: Whether to fetch the most recent first (backwards) or the
+                oldest first (forwards)
+            user_id: search for user_id of the reporter. Ignored if user_id is None
+            target_user_id: search for user_id of the target. Ignored if target_user_id is None
+        Returns:
+            Tuple of:
+                json list of user reports
+                total number of user reports matching the filter criteria
+        """
+
+        def _get_user_reports_paginate_txn(
+            txn: LoggingTransaction,
+        ) -> tuple[list[dict[str, Any]], int]:
+            filters = []
+            args: list[object] = []
+
+            if user_id:
+                filters.append("user_id LIKE ?")
+                args.extend(["%" + user_id + "%"])
+            if target_user_id:
+                filters.append("target_user_id LIKE ?")
+                args.extend(["%" + target_user_id + "%"])
+
+            if direction == Direction.BACKWARDS:
+                order = "DESC"
+            else:
+                order = "ASC"
+
+            where_clause = "WHERE " + " AND ".join(filters) if len(filters) > 0 else ""
+
+            sql = f"""
+                SELECT COUNT(*) as total_user_reports
+                FROM user_reports {where_clause}
+            """
+            txn.execute(sql, args)
+            count = cast(tuple[int], txn.fetchone())[0]
+
+            sql = f"""
+                SELECT
+                    id,
+                    received_ts,
+                    target_user_id,
+                    user_id,
+                    reason
+                FROM user_reports
+                {where_clause}
+                ORDER BY received_ts {order}
+                LIMIT ?
+                OFFSET ?
+            """
+
+            args += [limit, start]
+            txn.execute(sql, args)
+
+            user_reports = []
+            for row in txn:
+                user_reports.append(
+                    {
+                        "id": row[0],
+                        "received_ts": row[1],
+                        "target_user_id": row[2],
+                        "user_id": row[3],
+                        "reason": row[4],
+                    }
+                )
+
+            return user_reports, count
+
+        return await self.db_pool.runInteraction(
+            "get_user_reports_paginate", _get_user_reports_paginate_txn
+        )
+
+    async def delete_user_report(self, report_id: int) -> bool:
+        """Remove a user report from database.
+
+        Args:
+            report_id: Report to delete
+
+        Returns:
+            Whether the report was successfully deleted or not.
+        """
+        try:
+            await self.db_pool.simple_delete_one(
+                table="user_reports",
+                keyvalues={"id": report_id},
+                desc="delete_user_report",
+            )
+        except StoreError:
+            # Deletion failed because report does not exist
+            return False
+
+        return True
+
     async def set_room_is_public(self, room_id: str, is_public: bool) -> None:
         await self.db_pool.simple_update_one(
             table="rooms",
@@ -1744,6 +2422,65 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
                 desc="set_room_is_public_appservice_false",
             )
 
+    async def has_auth_chain_index(self, room_id: str) -> bool:
+        """Check if the room has (or can have) a chain cover index.
+
+        Defaults to True if we don't have an entry in `rooms` table nor any
+        events for the room.
+        """
+
+        has_auth_chain_index = await self.db_pool.simple_select_one_onecol(
+            table="rooms",
+            keyvalues={"room_id": room_id},
+            retcol="has_auth_chain_index",
+            desc="has_auth_chain_index",
+            allow_none=True,
+        )
+
+        if has_auth_chain_index:
+            return True
+
+        # It's possible that we already have events for the room in our DB
+        # without a corresponding room entry. If we do then we don't want to
+        # mark the room as having an auth chain cover index.
+        max_ordering = await self.db_pool.simple_select_one_onecol(
+            table="events",
+            keyvalues={"room_id": room_id},
+            retcol="MAX(stream_ordering)",
+            allow_none=True,
+            desc="has_auth_chain_index_fallback",
+        )
+
+        return max_ordering is None
+
+    async def maybe_store_room_on_outlier_membership(
+        self, room_id: str, room_version: RoomVersion
+    ) -> None:
+        """
+        When we receive an invite or any other event over federation that may relate to a room
+        we are not in, store the version of the room if we don't already know the room version.
+        """
+        # It's possible that we already have events for the room in our DB
+        # without a corresponding room entry. If we do then we don't want to
+        # mark the room as having an auth chain cover index.
+        has_auth_chain_index = await self.has_auth_chain_index(room_id)
+
+        await self.db_pool.simple_upsert(
+            desc="maybe_store_room_on_outlier_membership",
+            table="rooms",
+            keyvalues={"room_id": room_id},
+            values={},
+            insertion_values={
+                "room_version": room_version.identifier,
+                "is_public": False,
+                # We don't worry about setting the `creator` here because
+                # we don't process any messages in a room while a user is
+                # invited (only after the join).
+                "creator": "",
+                "has_auth_chain_index": has_auth_chain_index,
+            },
+        )
+
 
 class _BackgroundUpdates:
     REMOVE_TOMESTONED_ROOMS_BG_UPDATE = "remove_tombstoned_rooms_from_directory"
@@ -1752,6 +2489,7 @@ class _BackgroundUpdates:
     REPLACE_ROOM_DEPTH_MIN_DEPTH = "replace_room_depth_min_depth"
     POPULATE_ROOMS_CREATOR_COLUMN = "populate_rooms_creator_column"
     ADD_ROOM_TYPE_COLUMN = "add_room_type_column"
+    FLAG_EXISTING_QUARANTINED_MEDIA = "flag_existing_quarantined_media"
 
 
 _REPLACE_ROOM_DEPTH_SQL_COMMANDS = (
@@ -1958,7 +2696,7 @@ class RoomBackgroundUpdateStore(RoomWorkerStore):
 
         last_room = progress.get("room_id", "")
 
-        def _get_rooms(txn: LoggingTransaction) -> List[str]:
+        def _get_rooms(txn: LoggingTransaction) -> list[str]:
             txn.execute(
                 """
                 SELECT room_id
@@ -1995,37 +2733,6 @@ class RoomBackgroundUpdateStore(RoomWorkerStore):
 
         return len(rooms)
 
-    async def has_auth_chain_index(self, room_id: str) -> bool:
-        """Check if the room has (or can have) a chain cover index.
-
-        Defaults to True if we don't have an entry in `rooms` table nor any
-        events for the room.
-        """
-
-        has_auth_chain_index = await self.db_pool.simple_select_one_onecol(
-            table="rooms",
-            keyvalues={"room_id": room_id},
-            retcol="has_auth_chain_index",
-            desc="has_auth_chain_index",
-            allow_none=True,
-        )
-
-        if has_auth_chain_index:
-            return True
-
-        # It's possible that we already have events for the room in our DB
-        # without a corresponding room entry. If we do then we don't want to
-        # mark the room as having an auth chain cover index.
-        max_ordering = await self.db_pool.simple_select_one_onecol(
-            table="events",
-            keyvalues={"room_id": room_id},
-            retcol="MAX(stream_ordering)",
-            allow_none=True,
-            desc="has_auth_chain_index_fallback",
-        )
-
-        return max_ordering is None
-
     async def _background_populate_room_depth_min_depth2(
         self, progress: JsonDict, batch_size: int
     ) -> int:
@@ -2048,10 +2755,11 @@ class RoomBackgroundUpdateStore(RoomWorkerStore):
                 """,
                 (last_room, batch_size),
             )
-            row_count = txn.rowcount
-            if row_count == 0:
+            # We need to read the rows before calling `rowcount`.
+            last_room = max((row[0] for row in txn), default=None)
+            if last_room is None:
                 return 0
-            last_room = max(row[0] for row in txn)
+            row_count = txn.rowcount
             logger.info("populated room_depth up to %s", last_room)
 
             self.db_pool.updates._background_update_progress_txn(
@@ -2230,11 +2938,12 @@ class RoomStore(RoomBackgroundUpdateStore, RoomWorkerStore):
 
         self._event_reports_id_gen = IdGenerator(db_conn, "event_reports", "id")
         self._room_reports_id_gen = IdGenerator(db_conn, "room_reports", "id")
+        self._user_reports_id_gen = IdGenerator(db_conn, "user_reports", "id")
 
         self._instance_name = hs.get_instance_name()
 
     async def upsert_room_on_join(
-        self, room_id: str, room_version: RoomVersion, state_events: List[EventBase]
+        self, room_id: str, room_version: RoomVersion, state_events: list[EventBase]
     ) -> None:
         """Ensure that the room is stored in the table
 
@@ -2343,6 +3052,7 @@ class RoomStore(RoomBackgroundUpdateStore, RoomWorkerStore):
         self._invalidate_cache_and_stream(
             txn, self._get_partial_state_servers_at_join, (room_id,)
         )
+        self._invalidate_all_cache_and_stream(txn, self.get_partial_rooms)
 
     async def write_partial_state_rooms_join_event_id(
         self,
@@ -2374,40 +3084,12 @@ class RoomStore(RoomBackgroundUpdateStore, RoomWorkerStore):
             updatevalues={"join_event_id": join_event_id},
         )
 
-    async def maybe_store_room_on_outlier_membership(
-        self, room_id: str, room_version: RoomVersion
-    ) -> None:
-        """
-        When we receive an invite or any other event over federation that may relate to a room
-        we are not in, store the version of the room if we don't already know the room version.
-        """
-        # It's possible that we already have events for the room in our DB
-        # without a corresponding room entry. If we do then we don't want to
-        # mark the room as having an auth chain cover index.
-        has_auth_chain_index = await self.has_auth_chain_index(room_id)
-
-        await self.db_pool.simple_upsert(
-            desc="maybe_store_room_on_outlier_membership",
-            table="rooms",
-            keyvalues={"room_id": room_id},
-            values={},
-            insertion_values={
-                "room_version": room_version.identifier,
-                "is_public": False,
-                # We don't worry about setting the `creator` here because
-                # we don't process any messages in a room while a user is
-                # invited (only after the join).
-                "creator": "",
-                "has_auth_chain_index": has_auth_chain_index,
-            },
-        )
-
     async def add_event_report(
         self,
         room_id: str,
         event_id: str,
         user_id: str,
-        reason: Optional[str],
+        reason: str | None,
         content: JsonDict,
         received_ts: int,
     ) -> int:
@@ -2470,51 +3152,38 @@ class RoomStore(RoomBackgroundUpdateStore, RoomWorkerStore):
         )
         return next_id
 
-    async def block_room(self, room_id: str, user_id: str) -> None:
-        """Marks the room as blocked.
-
-        Can be called multiple times (though we'll only track the last user to
-        block this room).
-
-        Can be called on a room unknown to this homeserver.
-
-        Args:
-            room_id: Room to block
-            user_id: Who blocked it
-        """
-        await self.db_pool.simple_upsert(
-            table="blocked_rooms",
-            keyvalues={"room_id": room_id},
-            values={},
-            insertion_values={"user_id": user_id},
-            desc="block_room",
-        )
-        await self.db_pool.runInteraction(
-            "block_room_invalidation",
-            self._invalidate_cache_and_stream,
-            self.is_room_blocked,
-            (room_id,),
-        )
-
-    async def unblock_room(self, room_id: str) -> None:
-        """Remove the room from blocking list.
+    async def add_user_report(
+        self,
+        target_user_id: str,
+        user_id: str,
+        reason: str,
+        received_ts: int,
+    ) -> int:
+        """Add a user report
 
         Args:
-            room_id: Room to unblock
+            target_user_id: The user ID being reported.
+            user_id: User who reported the user.
+            reason: Description that the user specifies.
+            received_ts: Time when the user submitted the report (milliseconds).
+        Returns:
+            ID of the room report.
         """
-        await self.db_pool.simple_delete(
-            table="blocked_rooms",
-            keyvalues={"room_id": room_id},
-            desc="unblock_room",
+        next_id = self._user_reports_id_gen.get_next()
+        await self.db_pool.simple_insert(
+            table="user_reports",
+            values={
+                "id": next_id,
+                "received_ts": received_ts,
+                "target_user_id": target_user_id,
+                "user_id": user_id,
+                "reason": reason,
+            },
+            desc="add_user_report",
         )
-        await self.db_pool.runInteraction(
-            "block_room_invalidation",
-            self._invalidate_cache_and_stream,
-            self.is_room_blocked,
-            (room_id,),
-        )
+        return next_id
 
-    async def clear_partial_state_room(self, room_id: str) -> Optional[int]:
+    async def clear_partial_state_room(self, room_id: str) -> int | None:
         """Clears the partial state flag for a room.
 
         Args:
@@ -2527,7 +3196,9 @@ class RoomStore(RoomBackgroundUpdateStore, RoomWorkerStore):
             still contains events with partial state.
         """
         try:
-            async with self._un_partial_stated_rooms_stream_id_gen.get_next() as un_partial_state_room_stream_id:
+            async with (
+                self._un_partial_stated_rooms_stream_id_gen.get_next() as un_partial_state_room_stream_id
+            ):
                 await self.db_pool.runInteraction(
                     "clear_partial_state_room",
                     self._clear_partial_state_room_txn,
@@ -2564,6 +3235,7 @@ class RoomStore(RoomBackgroundUpdateStore, RoomWorkerStore):
         self._invalidate_cache_and_stream(
             txn, self._get_partial_state_servers_at_join, (room_id,)
         )
+        self._invalidate_all_cache_and_stream(txn, self.get_partial_rooms)
 
         DatabasePool.simple_insert_txn(
             txn,

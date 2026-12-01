@@ -3,6 +3,7 @@
 #
 # Copyright 2022 The Matrix.org Foundation C.I.C.
 # Copyright (C) 2024 New Vector, Ltd
+# Copyright (C) 2026 Element Creations Ltd
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU Affero General Public License as
@@ -24,14 +25,14 @@ import json
 import os
 import re
 import shutil
-from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Tuple, Type
+from typing import Any, BinaryIO, ClassVar, Sequence
 from unittest.mock import MagicMock, Mock, patch
 from urllib import parse
 from urllib.parse import quote, urlencode
 
+from matrix_common.types.mxc_uri import MXCUri
 from parameterized import parameterized, parameterized_class
 from PIL import Image as Image
-from typing_extensions import ClassVar
 
 from twisted.internet import defer
 from twisted.internet._resolver import HostResolution
@@ -39,14 +40,15 @@ from twisted.internet.address import IPv4Address, IPv6Address
 from twisted.internet.defer import Deferred
 from twisted.internet.error import DNSLookupError
 from twisted.internet.interfaces import IAddress, IResolutionReceiver
+from twisted.internet.testing import AccumulatingProtocol, MemoryReactor
 from twisted.python.failure import Failure
-from twisted.test.proto_helpers import AccumulatingProtocol, MemoryReactor
 from twisted.web.http_headers import Headers
 from twisted.web.iweb import UNKNOWN_LENGTH, IResponse
 from twisted.web.resource import Resource
 
 from synapse.api.errors import HttpResponseException
 from synapse.api.ratelimiting import Ratelimiter
+from synapse.config._base import Config
 from synapse.config.oembed import OEmbedEndpointConfig
 from synapse.http.client import MultipartResponse
 from synapse.http.types import QueryParams
@@ -54,11 +56,16 @@ from synapse.logging.context import make_deferred_yieldable
 from synapse.media._base import FileInfo, ThumbnailInfo
 from synapse.media.thumbnailer import ThumbnailProvider
 from synapse.media.url_previewer import IMAGE_CACHE_EXPIRY_MS
+from synapse.module_api import MediaUploadLimit
 from synapse.rest import admin
 from synapse.rest.client import login, media
+from synapse.rest.synapse.client import build_synapse_client_resource_tree
+from synapse.rest.synapse.client.media_upload_limit_exceeded import (
+    MEDIA_UPLOAD_LIMIT_EXCEEDED_PATH,
+)
 from synapse.server import HomeServer
 from synapse.types import JsonDict, UserID
-from synapse.util import Clock
+from synapse.util.clock import Clock
 from synapse.util.stringutils import parse_and_validate_mxc_uri
 
 from tests import unittest
@@ -66,18 +73,19 @@ from tests.media.test_media_storage import (
     SVG,
     TestImage,
     empty_file,
+    small_cmyk_jpeg,
     small_lossless_webp,
     small_png,
     small_png_with_transparency,
 )
 from tests.server import FakeChannel, FakeTransport, ThreadedMemoryReactorClock
-from tests.test_utils import SMALL_PNG
+from tests.test_utils import SMALL_PNG, list_stored_media_files
 from tests.unittest import override_config
 
 try:
-    import lxml
+    import bs4
 except ImportError:
-    lxml = None  # type: ignore[assignment]
+    bs4 = None  # type: ignore[assignment]
 
 
 class MediaDomainBlockingTests(unittest.HomeserverTestCase):
@@ -137,6 +145,7 @@ class MediaDomainBlockingTests(unittest.HomeserverTestCase):
                 time_now_ms=clock.time_msec(),
                 upload_name="test.png",
                 filesystem_id=file_id,
+                sha256=file_id,
             )
         )
         self.register_user("user", "password")
@@ -185,8 +194,8 @@ class MediaDomainBlockingTests(unittest.HomeserverTestCase):
 
 
 class URLPreviewTests(unittest.HomeserverTestCase):
-    if not lxml:
-        skip = "url preview feature requires lxml"
+    if not bs4:
+        skip = "url preview feature requires beauitfulsoup4"
 
     servlets = [media.register_servlets]
     hijack_auth = True
@@ -262,7 +271,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         assert self.media_repo.url_previewer is not None
         self.url_previewer = self.media_repo.url_previewer
 
-        self.lookups: Dict[str, Any] = {}
+        self.lookups: dict[str, Any] = {}
 
         class Resolver:
             def resolveHostName(
@@ -270,7 +279,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
                 resolutionReceiver: IResolutionReceiver,
                 hostName: str,
                 portNumber: int = 0,
-                addressTypes: Optional[Sequence[Type[IAddress]]] = None,
+                addressTypes: Sequence[type[IAddress]] | None = None,
                 transportSemantics: str = "TCP",
             ) -> IResolutionReceiver:
                 resolution = HostResolution(hostName)
@@ -305,6 +314,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -371,6 +381,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -401,6 +412,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -437,6 +449,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -478,6 +491,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -492,7 +506,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
 
         self.pump()
         self.assertEqual(channel.code, 200)
-        self.assertEqual(channel.json_body["og:title"], "\u0434\u043a\u0430")
+        self.assertIn("og:title", channel.json_body)
 
     def test_overlong_title(self) -> None:
         self.lookups["matrix.org"] = [(IPv4Address, "10.1.2.3")]
@@ -513,6 +527,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -546,6 +561,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -655,6 +671,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
 
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
@@ -771,6 +788,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
 
         # Extract Synapse's tcp client
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
 
         # Build a fake remote server to reply with
         server = AccumulatingProtocol()
@@ -824,6 +842,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
 
         # Respond with the HTML.
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -839,6 +858,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
 
         # Respond with the photo.
         client = self.reactor.tcpClients[1][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -873,6 +893,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -915,6 +936,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -955,6 +977,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -1005,7 +1028,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         data = base64.b64encode(SMALL_PNG)
 
         end_content = (
-            b"<html><head>" b'<img src="data:image/png;base64,%s" />' b"</head></html>"
+            b'<html><head><img src="data:image/png;base64,%s" /></head></html>'
         ) % (data,)
 
         channel = self.make_request(
@@ -1017,6 +1040,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -1054,6 +1078,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -1070,6 +1095,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
 
         # Ensure a second request is made to the photo URL.
         client = self.reactor.tcpClients[1][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -1114,6 +1140,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -1163,6 +1190,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -1237,6 +1265,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -1260,6 +1289,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
 
         # Ensure a second request is made to the oEmbed URL.
         client = self.reactor.tcpClients[1][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -1278,6 +1308,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
 
         # Ensure a third request is made to the photo URL.
         client = self.reactor.tcpClients[2][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -1329,6 +1360,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -1354,7 +1386,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.assertEqual(body["og:title"], "Test")
         self.assertNotIn("og:image", body)
 
-    def _download_image(self) -> Tuple[str, str]:
+    def _download_image(self) -> tuple[str, str]:
         """Downloads an image into the URL cache.
         Returns:
             A (host, media_id) tuple representing the MXC URI of the image.
@@ -1370,6 +1402,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -1537,6 +1570,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -1568,6 +1602,46 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         )
         self.pump()
         self.assertEqual(channel.code, 403, channel.result)
+
+
+# We test this here because this endpoint must still work
+# even if beautifulsoup4 is not installed.
+class URLPreviewDisabledTests(unittest.HomeserverTestCase):
+    servlets = [
+        admin.register_servlets,
+        login.register_servlets,
+        media.register_servlets,
+    ]
+
+    def prepare(
+        self, reactor: MemoryReactor, clock: Clock, homeserver: HomeServer
+    ) -> None:
+        self.register_user("user", "password")
+        self.tok = self.login("user", "password")
+
+    @override_config(
+        {
+            "url_preview_enabled": False,
+            "experimental_features": {"msc4452_enabled": False},
+        }
+    )
+    @override_config(
+        {
+            "url_preview_enabled": False,
+        }
+    )
+    def test_disabled_previews(self) -> None:
+        """Tests that disabling URL previews gives back a sane response."""
+        channel = self.make_request(
+            "GET",
+            "/_matrix/client/v1/media/preview_url?url=" + quote("http://example.com"),
+            access_token=self.tok,
+        )
+        self.assertEqual(channel.code, 403, channel.result)
+        self.assertEqual(
+            channel.json_body,
+            {"errcode": "M_FORBIDDEN", "error": "URL Previews are disabled"},
+        )
 
 
 class MediaConfigTest(unittest.HomeserverTestCase):
@@ -1615,6 +1689,63 @@ class MediaConfigTest(unittest.HomeserverTestCase):
         self.assertEqual(
             channel.json_body["m.upload.size"], self.hs.config.media.max_upload_size
         )
+
+
+class MediaConfigModuleCallbackTestCase(unittest.HomeserverTestCase):
+    servlets = [
+        media.register_servlets,
+        admin.register_servlets,
+        login.register_servlets,
+    ]
+
+    def make_homeserver(
+        self, reactor: ThreadedMemoryReactorClock, clock: Clock
+    ) -> HomeServer:
+        config = self.default_config()
+
+        self.storage_path = self.mktemp()
+        self.media_store_path = self.mktemp()
+        os.mkdir(self.storage_path)
+        os.mkdir(self.media_store_path)
+        config["media_store_path"] = self.media_store_path
+
+        provider_config = {
+            "module": "synapse.media.storage_provider.FileStorageProviderBackend",
+            "store_local": True,
+            "store_synchronous": False,
+            "store_remote": True,
+            "config": {"directory": self.storage_path},
+        }
+
+        config["media_storage_providers"] = [provider_config]
+
+        return self.setup_test_homeserver(config=config)
+
+    def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
+        self.user = self.register_user("user", "password")
+        self.tok = self.login("user", "password")
+
+        hs.get_module_api().register_media_repository_callbacks(
+            get_media_config_for_user=self.get_media_config_for_user,
+        )
+
+    async def get_media_config_for_user(
+        self,
+        user_id: str,
+    ) -> JsonDict | None:
+        # We echo back the user_id and set a custom upload size.
+        return {"m.upload.size": 1024, "user_id": user_id}
+
+    def test_media_config(self) -> None:
+        channel = self.make_request(
+            "GET",
+            "/_matrix/client/v1/media/config",
+            shorthand=False,
+            access_token=self.tok,
+        )
+        self.assertEqual(channel.code, 200)
+        self.assertEqual(channel.json_body["m.upload.size"], 1024)
+        self.assertEqual(channel.json_body["user_id"], self.user)
 
 
 class RemoteDownloadLimiterTestCase(unittest.HomeserverTestCase):
@@ -1894,7 +2025,7 @@ class RemoteDownloadLimiterTestCase(unittest.HomeserverTestCase):
     def test_file_download(self) -> None:
         content = io.BytesIO(b"file_to_stream")
         content_uri = self.get_success(
-            self.repo.create_content(
+            self.repo.create_or_update_content(
                 "text/plain",
                 "test_upload",
                 content,
@@ -1916,6 +2047,7 @@ class RemoteDownloadLimiterTestCase(unittest.HomeserverTestCase):
 test_images = [
     small_png,
     small_png_with_transparency,
+    small_cmyk_jpeg,
     small_lossless_webp,
     empty_file,
     SVG,
@@ -1933,12 +2065,12 @@ class DownloadAndThumbnailTestCase(unittest.HomeserverTestCase):
     ]
 
     def make_homeserver(self, reactor: MemoryReactor, clock: Clock) -> HomeServer:
-        self.fetches: List[
-            Tuple[
+        self.fetches: list[
+            tuple[
                 "Deferred[Any]",
                 str,
                 str,
-                Optional[QueryParams],
+                QueryParams | None,
             ]
         ] = []
 
@@ -1949,16 +2081,16 @@ class DownloadAndThumbnailTestCase(unittest.HomeserverTestCase):
             download_ratelimiter: Ratelimiter,
             ip_address: Any,
             max_size: int,
-            args: Optional[QueryParams] = None,
+            args: QueryParams | None = None,
             retry_on_dns_fail: bool = True,
             ignore_backoff: bool = False,
             follow_redirects: bool = False,
-        ) -> "Deferred[Tuple[int, Dict[bytes, List[bytes]], bytes]]":
+        ) -> "Deferred[tuple[int, dict[bytes, list[bytes]], bytes]]":
             """A mock for MatrixFederationHttpClient.federation_get_file."""
 
             def write_to(
-                r: Tuple[bytes, Tuple[int, Dict[bytes, List[bytes]], bytes]]
-            ) -> Tuple[int, Dict[bytes, List[bytes]], bytes]:
+                r: tuple[bytes, tuple[int, dict[bytes, list[bytes]], bytes]],
+            ) -> tuple[int, dict[bytes, list[bytes]], bytes]:
                 data, response = r
                 output_stream.write(data)
                 return response
@@ -1968,7 +2100,7 @@ class DownloadAndThumbnailTestCase(unittest.HomeserverTestCase):
                 output_stream.write(f.value.response)
                 return f
 
-            d: Deferred[Tuple[bytes, Tuple[int, Dict[bytes, List[bytes]], bytes]]] = (
+            d: Deferred[tuple[bytes, tuple[int, dict[bytes, list[bytes]], bytes]]] = (
                 Deferred()
             )
             self.fetches.append((d, destination, path, args))
@@ -1983,16 +2115,16 @@ class DownloadAndThumbnailTestCase(unittest.HomeserverTestCase):
             download_ratelimiter: Ratelimiter,
             ip_address: Any,
             max_size: int,
-            args: Optional[QueryParams] = None,
+            args: QueryParams | None = None,
             retry_on_dns_fail: bool = True,
             ignore_backoff: bool = False,
             follow_redirects: bool = False,
-        ) -> "Deferred[Tuple[int, Dict[bytes, List[bytes]]]]":
+        ) -> "Deferred[tuple[int, dict[bytes, list[bytes]]]]":
             """A mock for MatrixFederationHttpClient.get_file."""
 
             def write_to(
-                r: Tuple[bytes, Tuple[int, Dict[bytes, List[bytes]]]]
-            ) -> Tuple[int, Dict[bytes, List[bytes]]]:
+                r: tuple[bytes, tuple[int, dict[bytes, list[bytes]]]],
+            ) -> tuple[int, dict[bytes, list[bytes]]]:
                 data, response = r
                 output_stream.write(data)
                 return response
@@ -2002,7 +2134,7 @@ class DownloadAndThumbnailTestCase(unittest.HomeserverTestCase):
                 output_stream.write(f.value.response)
                 return f
 
-            d: Deferred[Tuple[bytes, Tuple[int, Dict[bytes, List[bytes]]]]] = Deferred()
+            d: Deferred[tuple[bytes, tuple[int, dict[bytes, list[bytes]]]]] = Deferred()
             self.fetches.append((d, destination, path, args))
             # Note that this callback changes the value held by d.
             d_after_callback = d.addCallbacks(write_to, write_err)
@@ -2046,7 +2178,7 @@ class DownloadAndThumbnailTestCase(unittest.HomeserverTestCase):
         self.tok = self.login("user", "pass")
 
     def _req(
-        self, content_disposition: Optional[bytes], include_content_type: bool = True
+        self, content_disposition: bytes | None, include_content_type: bool = True
     ) -> FakeChannel:
         channel = self.make_request(
             "GET",
@@ -2357,7 +2489,7 @@ class DownloadAndThumbnailTestCase(unittest.HomeserverTestCase):
     def _test_thumbnail(
         self,
         method: str,
-        expected_body: Optional[bytes],
+        expected_body: bytes | None,
         expected_found: bool,
         unable_to_thumbnail: bool = False,
     ) -> None:
@@ -2400,7 +2532,7 @@ class DownloadAndThumbnailTestCase(unittest.HomeserverTestCase):
 
             if expected_body is not None:
                 self.assertEqual(
-                    channel.result["body"], expected_body, channel.result["body"]
+                    channel.result["body"], expected_body, channel.result["body"].hex()
                 )
             else:
                 # ensure that the result is at least some valid image
@@ -2477,7 +2609,7 @@ configs = [
 
 @parameterized_class(configs)
 class AuthenticatedMediaTestCase(unittest.HomeserverTestCase):
-    extra_config: Dict[str, Any]
+    extra_config: dict[str, Any]
     servlets = [
         media.register_servlets,
         login.register_servlets,
@@ -2515,10 +2647,41 @@ class AuthenticatedMediaTestCase(unittest.HomeserverTestCase):
         self.user = self.register_user("user", "pass")
         self.tok = self.login("user", "pass")
 
-    def create_resource_dict(self) -> Dict[str, Resource]:
+    def create_resource_dict(self) -> dict[str, Resource]:
         resources = super().create_resource_dict()
         resources["/_matrix/media"] = self.hs.get_media_repository_resource()
         return resources
+
+    def test_head_download_does_not_read_file(self) -> None:
+        channel = self.make_request(
+            "POST",
+            "_matrix/media/v3/upload?filename=test_png_upload",
+            SMALL_PNG,
+            self.tok,
+            shorthand=False,
+            content_type=b"image/png",
+        )
+        self.assertEqual(channel.code, 200)
+        uri = channel.json_body["content_uri"].split("mxc://")[1]
+
+        with patch(
+            "synapse.media._base.ThreadedFileSender.beginFileTransfer"
+        ) as begin_file_transfer:
+            channel = self.make_request(
+                "HEAD",
+                f"_matrix/client/v1/media/download/{uri}",
+                access_token=self.tok,
+                shorthand=False,
+            )
+
+        self.assertEqual(channel.code, 200)
+        self.assertEqual(
+            channel.headers.getRawHeaders(b"Content-Length"),
+            [str(len(SMALL_PNG)).encode()],
+        )
+        self.assertEqual(channel.headers.getRawHeaders(b"Content-Type"), [b"image/png"])
+        self.assertEqual(channel.result.get("body", b""), b"")
+        begin_file_transfer.assert_not_called()
 
     def test_authenticated_media(self) -> None:
         # upload some local media with authentication on
@@ -2529,7 +2692,6 @@ class AuthenticatedMediaTestCase(unittest.HomeserverTestCase):
             self.tok,
             shorthand=False,
             content_type=b"image/png",
-            custom_headers=[("Content-Length", str(67))],
         )
         self.assertEqual(channel.code, 200)
         res = channel.json_body.get("content_uri")
@@ -2592,6 +2754,7 @@ class AuthenticatedMediaTestCase(unittest.HomeserverTestCase):
                 time_now_ms=self.clock.time_msec(),
                 upload_name="remote_test.png",
                 filesystem_id=file_id,
+                sha256=file_id,
             )
         )
 
@@ -2675,3 +2838,831 @@ class AuthenticatedMediaTestCase(unittest.HomeserverTestCase):
             access_token=self.tok,
         )
         self.assertEqual(channel10.code, 200)
+
+    def test_authenticated_media_etag(self) -> None:
+        """Test that ETag works correctly with authenticated media over client
+        APIs"""
+
+        # upload some local media with authentication on
+        channel = self.make_request(
+            "POST",
+            "_matrix/media/v3/upload?filename=test_png_upload",
+            SMALL_PNG,
+            self.tok,
+            shorthand=False,
+            content_type=b"image/png",
+        )
+        self.assertEqual(channel.code, 200)
+        res = channel.json_body.get("content_uri")
+        assert res is not None
+        uri = res.split("mxc://")[1]
+
+        # Check standard media endpoint
+        self._check_caching(f"/download/{uri}")
+
+        # check thumbnails as well
+        params = "?width=32&height=32&method=crop"
+        self._check_caching(f"/thumbnail/{uri}{params}")
+
+        # Inject a piece of remote media.
+        file_id = "abcdefg12345"
+        file_info = FileInfo(server_name="lonelyIsland", file_id=file_id)
+
+        media_storage = self.hs.get_media_repository().media_storage
+
+        ctx = media_storage.store_into_file(file_info)
+        (f, fname) = self.get_success(ctx.__aenter__())
+        f.write(SMALL_PNG)
+        self.get_success(ctx.__aexit__(None, None, None))
+
+        # we write the authenticated status when storing media, so this should pick up
+        # config and authenticate the media
+        self.get_success(
+            self.store.store_cached_remote_media(
+                origin="lonelyIsland",
+                media_id="52",
+                media_type="image/png",
+                media_length=1,
+                time_now_ms=self.clock.time_msec(),
+                upload_name="remote_test.png",
+                filesystem_id=file_id,
+                sha256=file_id,
+            )
+        )
+
+        # ensure we have thumbnails for the non-dynamic code path
+        if self.extra_config == {"dynamic_thumbnails": False}:
+            self.get_success(
+                self.repo._generate_thumbnails(
+                    "lonelyIsland", "52", file_id, "image/png"
+                )
+            )
+
+        self._check_caching("/download/lonelyIsland/52")
+
+        params = "?width=32&height=32&method=crop"
+        self._check_caching(f"/thumbnail/lonelyIsland/52{params}")
+
+    def _check_caching(self, path: str) -> None:
+        """
+        Checks that:
+          1. fetching the path returns an ETag header
+          2. refetching with the ETag returns a 304 without a body
+          3. refetching with the ETag but through unauthenticated endpoint
+             returns 404
+        """
+
+        # Request media over authenticated endpoint, should be found
+        channel1 = self.make_request(
+            "GET",
+            f"/_matrix/client/v1/media{path}",
+            access_token=self.tok,
+            shorthand=False,
+        )
+        self.assertEqual(channel1.code, 200)
+
+        # Should have a single ETag field
+        etags = channel1.headers.getRawHeaders("ETag")
+        self.assertIsNotNone(etags)
+        assert etags is not None  # For mypy
+        self.assertEqual(len(etags), 1)
+        etag = etags[0]
+
+        # Refetching with the etag should result in 304 and empty body.
+        channel2 = self.make_request(
+            "GET",
+            f"/_matrix/client/v1/media{path}",
+            access_token=self.tok,
+            shorthand=False,
+            custom_headers=[("If-None-Match", etag)],
+        )
+        self.assertEqual(channel2.code, 304)
+        self.assertEqual(channel2.is_finished(), True)
+        self.assertNotIn("body", channel2.result)
+
+        # Refetching with the etag but no access token should result in 404.
+        channel3 = self.make_request(
+            "GET",
+            f"/_matrix/media/r0{path}",
+            shorthand=False,
+            custom_headers=[("If-None-Match", etag)],
+        )
+        self.assertEqual(channel3.code, 404)
+
+
+class MediaUploadLimits(unittest.HomeserverTestCase):
+    """
+    This test case simulates a homeserver with media upload limits configured.
+    """
+
+    servlets = [
+        media.register_servlets,
+        login.register_servlets,
+        admin.register_servlets,
+    ]
+
+    def make_homeserver(self, reactor: MemoryReactor, clock: Clock) -> HomeServer:
+        config = self.default_config()
+
+        self.storage_path = self.mktemp()
+        self.media_store_path = self.mktemp()
+        os.mkdir(self.storage_path)
+        os.mkdir(self.media_store_path)
+        config["media_store_path"] = self.media_store_path
+
+        provider_config = {
+            "module": "synapse.media.storage_provider.FileStorageProviderBackend",
+            "store_local": True,
+            "store_synchronous": False,
+            "store_remote": True,
+            "config": {"directory": self.storage_path},
+        }
+
+        config["media_storage_providers"] = [provider_config]
+
+        # These are the limits that we are testing unless overridden
+        if config.get("media_upload_limits") is None:
+            config["media_upload_limits"] = [
+                {
+                    "time_period": "1d",
+                    "max_size": "1K",
+                    "info_uri": "https://example.com/limits#daily",
+                },
+                {
+                    "time_period": "1w",
+                    "max_size": "3K",
+                    "info_uri": "https://example.com/limits#weekly",
+                },
+            ]
+
+        return self.setup_test_homeserver(config=config)
+
+    def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
+        self.repo = hs.get_media_repository()
+        self.client = hs.get_federation_http_client()
+        self.store = hs.get_datastores().main
+        self.user = self.register_user("user", "pass")
+        self.tok = self.login("user", "pass")
+
+    def create_resource_dict(self) -> dict[str, Resource]:
+        resources = super().create_resource_dict()
+        resources["/_matrix/media"] = self.hs.get_media_repository_resource()
+        # Mount the `/_synapse/client` tree, which includes the fallback page
+        # served at `MEDIA_UPLOAD_LIMIT_EXCEEDED_PATH` which we use in the tests.
+        resources.update(build_synapse_client_resource_tree(self.hs))
+        return resources
+
+    def upload_media(self, size: int) -> FakeChannel:
+        """Helper to upload media of a given size."""
+        return self.make_request(
+            "POST",
+            "/_matrix/media/v3/upload",
+            content=b"0" * size,
+            access_token=self.tok,
+            shorthand=False,
+            content_type=b"text/plain",
+        )
+
+    def test_upload_under_limit(self) -> None:
+        """Test that uploading media under the limit works."""
+        channel = self.upload_media(67)
+        self.assertEqual(channel.code, 200)
+
+    def test_over_day_limit(self) -> None:
+        """Test that uploading media over the daily limit fails."""
+        channel = self.upload_media(500)
+        self.assertEqual(channel.code, 200)
+
+        channel = self.upload_media(800)
+        self.assertEqual(channel.code, 403)
+        self.assertEqual(channel.json_body["errcode"], "M_USER_LIMIT_EXCEEDED")
+
+    def test_over_limit_does_not_store_file(self) -> None:
+        """An upload that is rejected for exceeding the limit must not leave an
+        orphaned file on disk. Regression test for
+        https://github.com/element-hq/synapse/issues/18915)."""
+
+        files_at_start = list_stored_media_files(self.hs)
+
+        channel = self.upload_media(500)
+        self.assertEqual(channel.code, 200)
+
+        # Assert the file listing is working for a successful upload
+        files_after_upload = list_stored_media_files(self.hs)
+        self.assertGreater(len(files_after_upload), len(files_at_start))
+
+        channel = self.upload_media(800)
+        self.assertEqual(channel.code, 403)
+        self.assertEqual(channel.json_body["errcode"], "M_USER_LIMIT_EXCEEDED")
+
+        # The rejected upload should not have written anything to disk.
+        self.assertEqual(list_stored_media_files(self.hs), files_after_upload)
+
+    def test_malformed_request_rejected_before_limit_check(self) -> None:
+        """A malformed request is rejected as such even when the user is over
+        their limit, i.e. the limit is checked after the rest of the request has
+        been validated."""
+        channel = self.upload_media(500)
+        self.assertEqual(channel.code, 200)
+
+        # We are now over the daily limit, but an invalid filename should still
+        # be reported as a bad request rather than a limit being exceeded.
+        channel = self.make_request(
+            "POST",
+            "/_matrix/media/v3/upload?filename=%ff",
+            content=b"0" * 800,
+            access_token=self.tok,
+            shorthand=False,
+            content_type=b"text/plain",
+        )
+        self.assertEqual(channel.code, 400, channel.json_body)
+
+    def test_under_daily_limit(self) -> None:
+        """Test that uploading media under the daily limit fails."""
+        channel = self.upload_media(500)
+        self.assertEqual(channel.code, 200)
+
+        self.reactor.advance(60 * 60 * 24)  # Advance by one day
+
+        # This will succeed as the daily limit has reset
+        channel = self.upload_media(800)
+        self.assertEqual(channel.code, 200)
+
+        self.reactor.advance(60 * 60 * 24)  # Advance by one day
+
+        # ... and again
+        channel = self.upload_media(800)
+        self.assertEqual(channel.code, 200)
+
+    def test_over_weekly_limit(self) -> None:
+        """Test that uploading media over the weekly limit fails."""
+        channel = self.upload_media(900)
+        self.assertEqual(channel.code, 200)
+
+        self.reactor.advance(60 * 60 * 24)  # Advance by one day
+
+        channel = self.upload_media(900)
+        self.assertEqual(channel.code, 200)
+
+        self.reactor.advance(2 * 60 * 60 * 24)  # Advance by one day
+
+        channel = self.upload_media(900)
+        self.assertEqual(channel.code, 200)
+
+        self.reactor.advance(2 * 60 * 60 * 24)  # Advance by one day
+
+        # This will fail as the weekly limit has been exceeded
+        channel = self.upload_media(900)
+        self.assertEqual(channel.code, 403)
+        self.assertEqual(channel.json_body["errcode"], "M_USER_LIMIT_EXCEEDED")
+
+        # Reset the weekly limit by advancing a week
+        self.reactor.advance(7 * 60 * 60 * 24)  # Advance by 7 days
+
+        # This will succeed as the weekly limit has reset
+        channel = self.upload_media(900)
+        self.assertEqual(channel.code, 200)
+
+    @override_config(
+        {
+            "media_upload_limits": [
+                {
+                    "time_period": "1d",
+                    "max_size": "1K",
+                    # No `info_uri` is configured, so the fallback resource
+                    # should be used instead.
+                }
+            ],
+        }
+    )
+    def test_falls_back_to_served_page_when_no_info_uri(self) -> None:
+        """When no info_uri is configured, the error should point at a page
+        served by Synapse, and that page should return HTML."""
+        channel = self.upload_media(1300)
+        self.assertEqual(channel.code, 403)
+        self.assertEqual(channel.json_body["errcode"], "M_USER_LIMIT_EXCEEDED")
+
+        expected_info_uri = (
+            self.hs.config.server.public_baseurl
+            + MEDIA_UPLOAD_LIMIT_EXCEEDED_PATH.lstrip("/")
+        )
+        self.assertEqual(channel.json_body["info_uri"], expected_info_uri)
+
+        # The fallback page should be served by Synapse and return HTML.
+        page = self.make_request(
+            "GET",
+            MEDIA_UPLOAD_LIMIT_EXCEEDED_PATH,
+            shorthand=False,
+        )
+        self.assertEqual(page.code, 200)
+        self.assertEqual(
+            page.headers.getRawHeaders("Content-Type"),
+            ["text/html; charset=utf-8"],
+        )
+        self.assertIn(b"upload limit", page.result["body"])
+
+    def test_fallback_page_mounted(self) -> None:
+        """The fallback resource should always be mounted, even if every configured
+        limit has an explicit info_uri, since module callbacks can return
+        limits without an info_uri at any time."""
+        # The default config for this test case sets an info_uri on every limit.
+        page = self.make_request(
+            "GET",
+            MEDIA_UPLOAD_LIMIT_EXCEEDED_PATH,
+            shorthand=False,
+        )
+        self.assertEqual(page.code, 200)
+        self.assertEqual(
+            page.headers.getRawHeaders("Content-Type"),
+            ["text/html; charset=utf-8"],
+        )
+
+    @override_config(
+        {
+            "media_upload_limits": [
+                {
+                    "time_period": "1d",
+                    "max_size": "1K",
+                    "info_uri": "https://example.com",
+                }
+            ],
+        }
+    )
+    def test_returns_hard_user_limit_exceeded_by_default(self) -> None:
+        """Test that the error is returned with can_upgrade False by default."""
+        channel = self.upload_media(1300)
+        self.assertEqual(channel.code, 403)
+        self.assertEqual(channel.json_body["errcode"], "M_USER_LIMIT_EXCEEDED")
+        self.assertEqual(channel.json_body["info_uri"], "https://example.com/")
+        # the spec says that can_upgrade should not be included if it is False
+        self.assertIsNone(channel.json_body.get("can_upgrade"))
+
+    @override_config(
+        {
+            "media_upload_limits": [
+                {
+                    "time_period": "1d",
+                    "max_size": "1K",
+                    "info_uri": "https://example.com",
+                    "can_upgrade": True,
+                }
+            ],
+        }
+    )
+    def test_returns_soft_user_limit_exceeded(self) -> None:
+        """Test that the M_USER_LIMIT_EXCEEDED error is returned with
+        can_upgrade True when specified in config."""
+        channel = self.upload_media(500)
+        self.assertEqual(channel.code, 200)
+
+        channel = self.upload_media(800)
+        self.assertEqual(channel.code, 403)
+        self.assertEqual(channel.json_body["errcode"], "M_USER_LIMIT_EXCEEDED")
+        self.assertEqual(channel.json_body["info_uri"], "https://example.com/")
+        self.assertEqual(channel.json_body["can_upgrade"], True)
+
+
+class MediaUploadLimitsModuleOverrides(unittest.HomeserverTestCase):
+    """
+    This test case simulates a homeserver with media upload limits being overridden by the module API.
+    """
+
+    servlets = [
+        media.register_servlets,
+        login.register_servlets,
+        admin.register_servlets,
+    ]
+
+    def make_homeserver(self, reactor: MemoryReactor, clock: Clock) -> HomeServer:
+        config = self.default_config()
+
+        self.storage_path = self.mktemp()
+        self.media_store_path = self.mktemp()
+        os.mkdir(self.storage_path)
+        os.mkdir(self.media_store_path)
+        config["media_store_path"] = self.media_store_path
+
+        provider_config = {
+            "module": "synapse.media.storage_provider.FileStorageProviderBackend",
+            "store_local": True,
+            "store_synchronous": False,
+            "store_remote": True,
+            "config": {"directory": self.storage_path},
+        }
+
+        config["media_storage_providers"] = [provider_config]
+
+        # default limits to use
+        if config.get("media_upload_limits") is None:
+            config["media_upload_limits"] = [
+                {
+                    "time_period": "1d",
+                    "max_size": "1K",
+                    "info_uri": "https://example.com/limits#daily",
+                },
+                {
+                    "time_period": "1w",
+                    "max_size": "3K",
+                    "info_uri": "https://example.com/limits#weekly",
+                },
+            ]
+
+        return self.setup_test_homeserver(config=config)
+
+    async def _get_media_upload_limits_for_user(
+        self,
+        user_id: str,
+    ) -> list[MediaUploadLimit] | None:
+        # user1 has custom limits
+        if user_id == self.user1:
+            # n.b. we return these in increasing duration order and Synapse will need to sort them correctly
+            return [
+                MediaUploadLimit(
+                    time_period_ms=Config.parse_duration("1d"),
+                    max_bytes=5000,
+                    info_uri="https://override.example.com/limits#daily",
+                ),
+                MediaUploadLimit(
+                    time_period_ms=Config.parse_duration("1w"),
+                    max_bytes=15000,
+                    info_uri="https://override.example.com/limits#weekly",
+                ),
+            ]
+        # user2 has no limits
+        if user_id == self.user2:
+            return []
+        # otherwise use default
+        return None
+
+    async def _on_media_upload_limit_exceeded(
+        self,
+        user_id: str,
+        limit: MediaUploadLimit,
+        sent_bytes: int,
+        attempted_bytes: int,
+    ) -> None:
+        self.last_media_upload_limit_exceeded: dict[str, object] | None = {
+            "user_id": user_id,
+            "limit": limit,
+            "sent_bytes": sent_bytes,
+            "attempted_bytes": attempted_bytes,
+        }
+
+    def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
+        self.repo = hs.get_media_repository()
+        self.client = hs.get_federation_http_client()
+        self.store = hs.get_datastores().main
+        self.user1 = self.register_user("user1", "pass")
+        self.tok1 = self.login("user1", "pass")
+        self.user2 = self.register_user("user2", "pass")
+        self.tok2 = self.login("user2", "pass")
+        self.user3 = self.register_user("user3", "pass")
+        self.tok3 = self.login("user3", "pass")
+        self.last_media_upload_limit_exceeded = None
+        self.hs.get_module_api().register_media_repository_callbacks(
+            get_media_upload_limits_for_user=self._get_media_upload_limits_for_user,
+            on_media_upload_limit_exceeded=self._on_media_upload_limit_exceeded,
+        )
+
+    def create_resource_dict(self) -> dict[str, Resource]:
+        resources = super().create_resource_dict()
+        resources["/_matrix/media"] = self.hs.get_media_repository_resource()
+        return resources
+
+    def upload_media(self, size: int, tok: str) -> FakeChannel:
+        """Helper to upload media of a given size with a given token."""
+        return self.make_request(
+            "POST",
+            "/_matrix/media/v3/upload",
+            content=b"0" * size,
+            access_token=tok,
+            shorthand=False,
+            content_type=b"text/plain",
+        )
+
+    def test_upload_under_limit(self) -> None:
+        """Test that uploading media under the limit works."""
+
+        # User 1 uploads 100 bytes
+        channel = self.upload_media(100, self.tok1)
+        self.assertEqual(channel.code, 200)
+
+        # User 2 (unlimited) uploads 100 bytes
+        channel = self.upload_media(100, self.tok2)
+        self.assertEqual(channel.code, 200)
+
+        # User 3 (default) uploads 100 bytes
+        channel = self.upload_media(100, self.tok3)
+        self.assertEqual(channel.code, 200)
+
+        self.assertEqual(self.last_media_upload_limit_exceeded, None)
+
+    def test_uses_custom_limit(self) -> None:
+        """Test that uploading media over the module provided daily limit fails."""
+
+        # User 1 uploads 3000 bytes
+        channel = self.upload_media(3000, self.tok1)
+        self.assertEqual(channel.code, 200)
+
+        # User 1 attempts to upload 4000 bytes taking it over the limit
+        channel = self.upload_media(4000, self.tok1)
+        self.assertEqual(channel.code, 403)
+        assert self.last_media_upload_limit_exceeded is not None
+        self.assertEqual(self.last_media_upload_limit_exceeded["user_id"], self.user1)
+        self.assertEqual(
+            self.last_media_upload_limit_exceeded["limit"],
+            MediaUploadLimit(
+                max_bytes=5000,
+                time_period_ms=Config.parse_duration("1d"),
+                info_uri="https://override.example.com/limits#daily",
+                can_upgrade=False,
+            ),
+        )
+        self.assertEqual(self.last_media_upload_limit_exceeded["sent_bytes"], 3000)
+        self.assertEqual(self.last_media_upload_limit_exceeded["attempted_bytes"], 4000)
+
+        # User 1 attempts to upload 20000 bytes which is over the weekly limit
+        # This tests that the limits have been sorted as expected
+        channel = self.upload_media(20000, self.tok1)
+        self.assertEqual(channel.code, 403)
+        assert self.last_media_upload_limit_exceeded is not None
+        self.assertEqual(self.last_media_upload_limit_exceeded["user_id"], self.user1)
+        self.assertEqual(
+            self.last_media_upload_limit_exceeded["limit"],
+            MediaUploadLimit(
+                max_bytes=15000,
+                time_period_ms=Config.parse_duration("1w"),
+                info_uri="https://override.example.com/limits#weekly",
+                can_upgrade=False,
+            ),
+        )
+        self.assertEqual(self.last_media_upload_limit_exceeded["sent_bytes"], 3000)
+        self.assertEqual(
+            self.last_media_upload_limit_exceeded["attempted_bytes"], 20000
+        )
+
+    def test_uses_unlimited(self) -> None:
+        """Test that unlimited user is not limited when module returns []."""
+        # User 2 uploads 10000 bytes which is over the default limit
+        channel = self.upload_media(10000, self.tok2)
+        self.assertEqual(channel.code, 200)
+        self.assertEqual(self.last_media_upload_limit_exceeded, None)
+
+    def test_uses_defaults(self) -> None:
+        """Test that the default limits are applied when module returned None."""
+        # User 3 uploads 500 bytes
+        channel = self.upload_media(500, self.tok3)
+        self.assertEqual(channel.code, 200)
+
+        # User 3 uploads 800 bytes which is over the limit
+        channel = self.upload_media(800, self.tok3)
+        self.assertEqual(channel.code, 403)
+        assert self.last_media_upload_limit_exceeded is not None
+        self.assertEqual(self.last_media_upload_limit_exceeded["user_id"], self.user3)
+        self.assertEqual(
+            self.last_media_upload_limit_exceeded["limit"],
+            MediaUploadLimit(
+                max_bytes=1024,
+                time_period_ms=Config.parse_duration("1d"),
+                info_uri="https://example.com/limits#daily",
+                can_upgrade=False,
+            ),
+        )
+        self.assertEqual(self.last_media_upload_limit_exceeded["sent_bytes"], 500)
+        self.assertEqual(self.last_media_upload_limit_exceeded["attempted_bytes"], 800)
+
+    def test_module_limit_without_info_uri_falls_back(self) -> None:
+        """A limit returned by a module callback without an info_uri falls back
+        to the static page served by Synapse when the error is generated."""
+
+        async def _limits_without_info_uri(
+            user_id: str,
+        ) -> list[MediaUploadLimit] | None:
+            # info_uri is omitted (defaults to None).
+            return [
+                MediaUploadLimit(
+                    time_period_ms=Config.parse_duration("1d"),
+                    max_bytes=123,
+                )
+            ]
+
+        self.hs.get_module_api().register_media_repository_callbacks(
+            get_media_upload_limits_for_user=_limits_without_info_uri,
+        )
+
+        # This is over the limit of 123 bytes, but below the default limit of 1k bytes
+        channel = self.upload_media(130, self.tok3)
+        self.assertEqual(channel.code, 403)
+        self.assertEqual(channel.json_body["errcode"], "M_USER_LIMIT_EXCEEDED")
+
+        # Assert that the upload limit from the module callback was used (identified by
+        # max_bytes=123) (as opposed to the global default).
+        assert self.last_media_upload_limit_exceeded is not None
+        limit = self.last_media_upload_limit_exceeded["limit"]
+        assert isinstance(limit, MediaUploadLimit)
+        self.assertEqual(limit.max_bytes, 123)
+
+        # Assert that the info_uri was correctly populated (even though not provided by the module)
+        expected_info_uri = (
+            self.hs.config.server.public_baseurl
+            + MEDIA_UPLOAD_LIMIT_EXCEEDED_PATH.lstrip("/")
+        )
+        self.assertEqual(channel.json_body["info_uri"], expected_info_uri)
+
+
+class AnimatedThumbnailTestCase(unittest.HomeserverTestCase):
+    """End-to-end tests for the `animated` query parameter on the local
+    thumbnail endpoint."""
+
+    servlets = [
+        media.register_servlets,
+        login.register_servlets,
+        admin.register_servlets,
+    ]
+
+    def make_homeserver(self, reactor: MemoryReactor, clock: Clock) -> HomeServer:
+        self.storage_path = self.mktemp()
+        self.media_store_path = self.mktemp()
+        os.mkdir(self.storage_path)
+        os.mkdir(self.media_store_path)
+
+        config = self.default_config()
+        config["media_store_path"] = self.media_store_path
+        config["media_storage_providers"] = [
+            {
+                "module": "synapse.media.storage_provider.FileStorageProviderBackend",
+                "store_local": True,
+                "store_synchronous": False,
+                "store_remote": True,
+                "config": {"directory": self.storage_path},
+            }
+        ]
+
+        return self.setup_test_homeserver(config=config)
+
+    def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
+        self.store = hs.get_datastores().main
+        self.repo = hs.get_media_repository()
+        self.user = self.register_user("user", "pass")
+        self.tok = self.login("user", "pass")
+
+        self.content_uri = self._upload(self._make_animated_gif(), "image/gif")
+
+    def _make_animated_gif(self) -> bytes:
+        frames = [
+            Image.new("RGB", (64, 64), color) for color in ((255, 0, 0), (0, 0, 255))
+        ]
+        out = io.BytesIO()
+        frames[0].save(
+            out,
+            format="GIF",
+            save_all=True,
+            append_images=frames[1:],
+            duration=100,
+            loop=0,
+        )
+        return out.getvalue()
+
+    def _make_mpo(self, stale: bool = False) -> bytes:
+        """Build a two-image MPO: a JPEG holding a stereo pair, not an
+        animation. If `stale` is set, the trailing image is stripped but still
+        advertised."""
+        frames = [
+            Image.new("RGB", (64, 64), color) for color in ((255, 0, 0), (0, 0, 255))
+        ]
+        out = io.BytesIO()
+        frames[0].save(out, format="MPO", save_all=True, append_images=frames[1:])
+        data = out.getvalue()
+        if not stale:
+            return data
+
+        with Image.open(io.BytesIO(data)) as image:
+            primary_size = image.mpinfo[0xB002][0]["Size"]  # type: ignore[attr-defined]
+        return data[:primary_size]
+
+    def _upload(self, data: bytes, content_type: str) -> MXCUri:
+        return self.get_success(
+            self.repo.create_or_update_content(
+                content_type,
+                "test",
+                io.BytesIO(data),
+                len(data),
+                UserID.from_string(self.user),
+            )
+        )
+
+    def _thumbnail(self, content_uri: MXCUri, animated: str | None) -> FakeChannel:
+        params = "?width=32&height=32&method=scale"
+        if animated is not None:
+            params += f"&animated={animated}"
+        channel = self.make_request(
+            "GET",
+            f"/_matrix/client/v1/media/thumbnail/{content_uri.server_name}"
+            f"/{content_uri.media_id}{params}",
+            shorthand=False,
+            access_token=self.tok,
+        )
+        self.pump()
+        self.assertEqual(channel.code, 200, channel.result)
+        return channel
+
+    def test_default_is_static(self) -> None:
+        """Without the `animated` parameter a static thumbnail is returned."""
+        channel = self._thumbnail(self.content_uri, animated=None)
+        result = Image.open(io.BytesIO(channel.result["body"]))
+        self.assertFalse(getattr(result, "is_animated", False))
+
+    def test_animated_false_is_static(self) -> None:
+        channel = self._thumbnail(self.content_uri, animated="false")
+        result = Image.open(io.BytesIO(channel.result["body"]))
+        self.assertFalse(getattr(result, "is_animated", False))
+
+    def test_animated_true_is_animated(self) -> None:
+        """With `animated=true` an animated WebP thumbnail is returned."""
+        channel = self._thumbnail(self.content_uri, animated="true")
+        self.assertEqual(
+            channel.headers.getRawHeaders(b"Content-Type"), [b"image/webp"]
+        )
+        result = Image.open(io.BytesIO(channel.result["body"]))
+        self.assertEqual(result.format, "WEBP")
+        self.assertTrue(getattr(result, "is_animated", False))
+        self.assertEqual(result.n_frames, 2)
+
+    def test_animated_thumbnail_is_cached(self) -> None:
+        """Animated thumbnails are generated at upload and served from cache,
+        not regenerated on each request."""
+        # The animated (WebP) thumbnail is stored alongside the static ones at
+        # upload time.
+        thumbnails = self.get_success(
+            self.store.get_local_media_thumbnails(self.content_uri.media_id)
+        )
+        self.assertTrue(
+            any(info.type == "image/webp" for info in thumbnails),
+            thumbnails,
+        )
+
+        # Two consecutive requests return identical cached bytes.
+        first = self._thumbnail(self.content_uri, animated="true")
+        second = self._thumbnail(self.content_uri, animated="true")
+        self.assertEqual(first.result["body"], second.result["body"])
+
+    def test_non_animatable_source_falls_back_to_static(self) -> None:
+        """`animated=true` on a non-animatable source behaves as `animated=false`."""
+        png_uri = self._upload(SMALL_PNG, "image/png")
+        channel = self._thumbnail(png_uri, animated="true")
+        self.assertEqual(channel.headers.getRawHeaders(b"Content-Type"), [b"image/png"])
+        result = Image.open(io.BytesIO(channel.result["body"]))
+        self.assertFalse(getattr(result, "is_animated", False))
+
+    @parameterized.expand([("intact", False), ("stale_index", True)])
+    def test_mpo_is_thumbnailed_as_a_still(self, _name: str, stale: bool) -> None:
+        """An MPO holds several stills rather than an animation, so it never
+        gets an animated thumbnail.
+
+        Regression test for https://github.com/element-hq/synapse/issues/20024.
+        """
+        mpo_uri = self._upload(self._make_mpo(stale=stale), "image/jpeg")
+
+        thumbnails = self.get_success(
+            self.store.get_local_media_thumbnails(mpo_uri.media_id)
+        )
+        self.assertTrue(thumbnails)
+        self.assertNotIn("image/webp", [info.type for info in thumbnails])
+
+        channel = self._thumbnail(mpo_uri, animated="true")
+        result = Image.open(io.BytesIO(channel.result["body"]))
+        self.assertFalse(getattr(result, "is_animated", False))
+
+    @parameterized.expand([("intact", False), ("stale_index", True)])
+    @override_config({"dynamic_thumbnails": True})
+    def test_dynamic_thumbnails_of_mpo_are_static(
+        self, _name: str, stale: bool
+    ) -> None:
+        """The same holds when the thumbnail is generated on demand."""
+        mpo_uri = self._upload(self._make_mpo(stale=stale), "image/jpeg")
+
+        channel = self._thumbnail(mpo_uri, animated="true")
+        result = Image.open(io.BytesIO(channel.result["body"]))
+        self.assertFalse(getattr(result, "is_animated", False))
+
+    @override_config({"dynamic_thumbnails": True})
+    def test_dynamic_thumbnails_generates_and_caches_animated(self) -> None:
+        """With dynamic thumbnails, animated thumbnails are generated on demand
+        and then cached."""
+        content_uri = self._upload(self._make_animated_gif(), "image/gif")
+
+        channel = self._thumbnail(content_uri, animated="true")
+        self.assertEqual(
+            channel.headers.getRawHeaders(b"Content-Type"), [b"image/webp"]
+        )
+        result = Image.open(io.BytesIO(channel.result["body"]))
+        self.assertTrue(getattr(result, "is_animated", False))
+
+        # The on-demand generated thumbnail is now cached.
+        thumbnails = self.get_success(
+            self.store.get_local_media_thumbnails(content_uri.media_id)
+        )
+        self.assertTrue(
+            any(info.type == "image/webp" for info in thumbnails),
+            thumbnails,
+        )

@@ -20,63 +20,22 @@
 #
 
 import logging
+from http import HTTPStatus
 from http.client import TEMPORARY_REDIRECT
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any
 
+from synapse.api.errors import Codes, SynapseError
+from synapse.api.ratelimiting import Ratelimiter
 from synapse.http.server import HttpServer, respond_with_redirect
 from synapse.http.servlet import RestServlet
 from synapse.http.site import SynapseRequest
 from synapse.rest.client._base import client_patterns
+from synapse.synapse_rust.types import Requester
 
 if TYPE_CHECKING:
     from synapse.server import HomeServer
 
 logger = logging.getLogger(__name__)
-
-
-# n.b [MSC3886](https://github.com/matrix-org/matrix-spec-proposals/pull/3886) has now been closed.
-# However, we want to keep this implementation around for some time.
-# TODO: define an end-of-life date for this implementation.
-class MSC3886RendezvousServlet(RestServlet):
-    """
-    This is a placeholder implementation of [MSC3886](https://github.com/matrix-org/matrix-spec-proposals/pull/3886)
-    simple client rendezvous capability that is used by the "Sign in with QR" functionality.
-
-    This implementation only serves as a 307 redirect to a configured server rather than being a full implementation.
-
-    A module that implements the full functionality is available at: https://pypi.org/project/matrix-http-rendezvous-synapse/.
-
-    Request:
-
-    POST /rendezvous HTTP/1.1
-    Content-Type: ...
-
-    ...
-
-    Response:
-
-    HTTP/1.1 307
-    Location: <configured endpoint>
-    """
-
-    PATTERNS = client_patterns(
-        "/org.matrix.msc3886/rendezvous$", releases=[], v1=False, unstable=True
-    )
-
-    def __init__(self, hs: "HomeServer"):
-        super().__init__()
-        redirection_target: Optional[str] = hs.config.experimental.msc3886_endpoint
-        assert (
-            redirection_target is not None
-        ), "Servlet is only registered if there is a redirection target"
-        self.endpoint = redirection_target.encode("utf-8")
-
-    async def on_POST(self, request: SynapseRequest) -> None:
-        respond_with_redirect(
-            request, self.endpoint, statusCode=TEMPORARY_REDIRECT, cors=True
-        )
-
-    # PUT, GET and DELETE are not implemented as they should be fulfilled by the redirect target.
 
 
 class MSC4108DelegationRendezvousServlet(RestServlet):
@@ -86,12 +45,12 @@ class MSC4108DelegationRendezvousServlet(RestServlet):
 
     def __init__(self, hs: "HomeServer"):
         super().__init__()
-        redirection_target: Optional[str] = (
+        redirection_target: str | None = (
             hs.config.experimental.msc4108_delegation_endpoint
         )
-        assert (
-            redirection_target is not None
-        ), "Servlet is only registered if there is a delegation target"
+        assert redirection_target is not None, (
+            "Servlet is only registered if there is a delegation target"
+        )
         self.endpoint = redirection_target.encode("utf-8")
 
     async def on_POST(self, request: SynapseRequest) -> None:
@@ -113,12 +72,155 @@ class MSC4108RendezvousServlet(RestServlet):
         self._handler.handle_post(request)
 
 
-def register_servlets(hs: "HomeServer", http_server: HttpServer) -> None:
-    if hs.config.experimental.msc3886_endpoint is not None:
-        MSC3886RendezvousServlet(hs).register(http_server)
+class MSC4388CreateRendezvousServlet(RestServlet):
+    PATTERNS = client_patterns(
+        "/io.element.msc4388/rendezvous$", releases=[], v1=False, unstable=True
+    )
 
+    def __init__(
+        self,
+        hs: "HomeServer",
+        create_ratelimiter: Ratelimiter,
+        requests_ratelimiter: Ratelimiter,
+    ) -> None:
+        super().__init__()
+        self._handler = hs.get_msc4388_rendezvous_handler()
+        self.auth = hs.get_auth()
+        self.require_authentication = (
+            hs.config.experimental.msc4388_requires_authentication
+        )
+        self._create_ratelimiter = create_ratelimiter
+        self._requests_ratelimiter = requests_ratelimiter
+
+    async def _get_requester(self, request: SynapseRequest) -> Requester | None:
+        """Get the requester, or None if no access token was supplied.
+
+        An access token which is supplied must be valid, even if authentication
+        is not required: the MSC requires that an invalid or expired token gets
+        the usual error response, rather than the request being treated as
+        unauthenticated, so that the client can tell that its token needs
+        refreshing rather than that server policy does not permit it to create
+        a session.
+        """
+        # This will raise if the token is invalid or needs a refresh
+        return await self.auth.get_optional_user_by_req(request)
+
+    def _can_create(self, requester: Requester | None) -> bool:
+        """Whether server policy permits the requester to create a session."""
+        return requester is not None or not self.require_authentication
+
+    async def on_GET(self, request: SynapseRequest) -> tuple[int, Any]:
+        await self._requests_ratelimiter.ratelimit(
+            None, request.getClientAddress().host
+        )
+        # A requester which is not permitted to create a session is told so in
+        # the response, rather than by an error.
+        requester = await self._get_requester(request)
+        return HTTPStatus.OK, {"create_available": self._can_create(requester)}
+
+    async def on_POST(self, request: SynapseRequest) -> tuple[int, Any]:
+        requester = await self._get_requester(request)
+
+        # Apply rate limiting based on whether the requester is authenticated or
+        # not. For unauthenticated requests, rate limiting is applied based on
+        # the client's IP address.
+        if requester:
+            await self._create_ratelimiter.ratelimit(requester)
+        else:
+            await self._create_ratelimiter.ratelimit(
+                None, request.getClientAddress().host
+            )
+
+        if not self._can_create(requester):
+            raise SynapseError(
+                HTTPStatus.FORBIDDEN,
+                "Authentication is required to create a rendezvous session",
+                Codes.FORBIDDEN,
+            )
+        return self._handler.handle_post(request, requester is not None)
+
+
+class MSC4388UpdateRendezvousServlet(RestServlet):
+    PATTERNS = client_patterns(
+        "/io.element.msc4388/rendezvous/(?P<rendezvous_id>[^/]+)$",
+        releases=[],
+        v1=False,
+        unstable=True,
+    )
+
+    def __init__(self, hs: "HomeServer", requests_ratelimiter: Ratelimiter) -> None:
+        super().__init__()
+        self._handler = hs.get_msc4388_rendezvous_handler()
+        self._requests_ratelimiter = requests_ratelimiter
+
+    async def on_GET(
+        self, request: SynapseRequest, rendezvous_id: str
+    ) -> tuple[int, Any]:
+        await self._requests_ratelimiter.ratelimit(
+            None, request.getClientAddress().host
+        )
+        return self._handler.handle_get(rendezvous_id, request)
+
+    async def on_DELETE(
+        self, request: SynapseRequest, rendezvous_id: str
+    ) -> tuple[int, Any]:
+        await self._requests_ratelimiter.ratelimit(
+            None, request.getClientAddress().host
+        )
+        return self._handler.handle_delete(rendezvous_id)
+
+
+class MSC4388SendRendezvousServlet(RestServlet):
+    """Send a payload to a rendezvous session.
+
+    The transaction ID in the path is used by the server to make retries of a
+    send idempotent: repeating a request with the same transaction ID returns
+    the response recorded for the original request.
+    """
+
+    PATTERNS = client_patterns(
+        "/io.element.msc4388/rendezvous/(?P<rendezvous_id>[^/]+)/(?P<txn_id>[^/]+)$",
+        releases=[],
+        v1=False,
+        unstable=True,
+    )
+
+    def __init__(self, hs: "HomeServer", requests_ratelimiter: Ratelimiter) -> None:
+        super().__init__()
+        self._handler = hs.get_msc4388_rendezvous_handler()
+        self._requests_ratelimiter = requests_ratelimiter
+
+    async def on_PUT(
+        self, request: SynapseRequest, rendezvous_id: str, txn_id: str
+    ) -> tuple[int, Any]:
+        await self._requests_ratelimiter.ratelimit(
+            None, request.getClientAddress().host
+        )
+        return self._handler.handle_put(rendezvous_id, txn_id, request)
+
+
+def register_servlets(hs: "HomeServer", http_server: HttpServer) -> None:
     if hs.config.experimental.msc4108_enabled:
         MSC4108RendezvousServlet(hs).register(http_server)
 
     if hs.config.experimental.msc4108_delegation_endpoint is not None:
         MSC4108DelegationRendezvousServlet(hs).register(http_server)
+
+    if hs.config.experimental.msc4388_enabled:
+        # The rendezvous endpoints are ratelimited by client IP address, with
+        # the ratelimiters shared between the servlets.
+        create_ratelimiter = Ratelimiter(
+            store=hs.get_datastores().main,
+            clock=hs.get_clock(),
+            cfg=hs.config.experimental.msc4388_rc_create,
+        )
+        requests_ratelimiter = Ratelimiter(
+            store=hs.get_datastores().main,
+            clock=hs.get_clock(),
+            cfg=hs.config.experimental.msc4388_rc_requests,
+        )
+        MSC4388CreateRendezvousServlet(
+            hs, create_ratelimiter, requests_ratelimiter
+        ).register(http_server)
+        MSC4388UpdateRendezvousServlet(hs, requests_ratelimiter).register(http_server)
+        MSC4388SendRendezvousServlet(hs, requests_ratelimiter).register(http_server)

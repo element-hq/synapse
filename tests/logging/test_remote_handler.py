@@ -18,10 +18,9 @@
 # [This file includes modifications made by New Vector Limited]
 #
 #
-from typing import Tuple
 
 from twisted.internet.protocol import Protocol
-from twisted.test.proto_helpers import AccumulatingProtocol, MemoryReactorClock
+from twisted.internet.testing import AccumulatingProtocol, MemoryReactorClock
 
 from synapse.logging import RemoteHandler
 
@@ -33,13 +32,14 @@ from tests.utils import checked_cast
 
 def connect_logging_client(
     reactor: MemoryReactorClock, client_id: int
-) -> Tuple[Protocol, AccumulatingProtocol]:
+) -> tuple[Protocol, AccumulatingProtocol]:
     # This is essentially tests.server.connect_client, but disabling autoflush on
     # the client transport. This is necessary to avoid an infinite loop due to
     # sending of data via the logging transport causing additional logs to be
     # written.
     factory = reactor.tcpClients.pop(client_id)[2]
     client = factory.buildProtocol(None)
+    assert isinstance(client, Protocol)
     server = AccumulatingProtocol()
     server.makeConnection(FakeTransport(client, reactor))
     client.makeConnection(FakeTransport(server, reactor, autoflush=False))
@@ -75,6 +75,31 @@ class RemoteHandlerTestCase(LoggerCleanupMixin, TestCase):
         # Ensure the data passed through properly.
         self.assertEqual(logs[0], "Hello there, wally!")
 
+    def test_log_output_after_connecting(self) -> None:
+        """
+        The remote handler keeps delivering logs once it is connected.
+        """
+        handler = RemoteHandler("127.0.0.1", 9000, _reactor=self.reactor)
+        logger = self.get_logger(handler)
+
+        logger.info("Hello there, %s!", "wally")
+
+        # Trigger the connection
+        client, server = connect_logging_client(self.reactor, 0)
+        client_transport = checked_cast(FakeTransport, client.transport)
+        client_transport.flush()
+
+        # Log over the existing connection
+        for i in range(3):
+            logger.info("more %s", i)
+            client_transport.flush()
+
+        logs = server.data.decode("utf8").splitlines()
+        self.assertEqual(
+            ["Hello there, wally!", "more 0", "more 1", "more 2"],
+            logs,
+        )
+
     def test_log_backpressure_debug(self) -> None:
         """
         When backpressure is hit, DEBUG logs will be shed.
@@ -86,11 +111,11 @@ class RemoteHandlerTestCase(LoggerCleanupMixin, TestCase):
 
         # Send some debug messages
         for i in range(3):
-            logger.debug("debug %s" % (i,))
+            logger.debug("debug %s", i)
 
         # Send a bunch of useful messages
         for i in range(7):
-            logger.info("info %s" % (i,))
+            logger.info("info %s", i)
 
         # The last debug message pushes it past the maximum buffer
         logger.debug("too much debug")
@@ -116,15 +141,15 @@ class RemoteHandlerTestCase(LoggerCleanupMixin, TestCase):
 
         # Send some debug messages
         for i in range(3):
-            logger.debug("debug %s" % (i,))
+            logger.debug("debug %s", i)
 
         # Send a bunch of useful messages
         for i in range(10):
-            logger.warning("warn %s" % (i,))
+            logger.warning("warn %s", i)
 
         # Send a bunch of info messages
         for i in range(3):
-            logger.info("info %s" % (i,))
+            logger.info("info %s", i)
 
         # The last debug message pushes it past the maximum buffer
         logger.debug("too much debug")
@@ -152,7 +177,7 @@ class RemoteHandlerTestCase(LoggerCleanupMixin, TestCase):
 
         # Send a bunch of useful messages
         for i in range(20):
-            logger.warning("warn %s" % (i,))
+            logger.warning("warn %s", i)
 
         # Allow the reconnection
         client, server = connect_logging_client(self.reactor, 0)

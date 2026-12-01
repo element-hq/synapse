@@ -23,15 +23,30 @@
 import logging
 import re
 from enum import Enum
-from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Pattern, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Iterable,
+    Pattern,
+    Sequence,
+    cast,
+)
 
 import attr
 from netaddr import IPSet
 
+from twisted.internet import reactor
+
 from synapse.api.constants import EventTypes
 from synapse.events import EventBase
-from synapse.types import DeviceListUpdates, JsonDict, JsonMapping, UserID
+from synapse.types import (
+    DeviceListUpdates,
+    ISynapseThreadlessReactor,
+    JsonDict,
+    JsonMapping,
+    UserID,
+)
 from synapse.util.caches.descriptors import _CacheContext, cached
+from synapse.util.clock import Clock
 
 if TYPE_CHECKING:
     from synapse.appservice.api import ApplicationServiceApi
@@ -41,11 +56,19 @@ logger = logging.getLogger(__name__)
 
 # Type for the `device_one_time_keys_count` field in an appservice transaction
 #   user ID -> {device ID -> {algorithm -> count}}
-TransactionOneTimeKeysCount = Dict[str, Dict[str, Dict[str, int]]]
+TransactionOneTimeKeysCount = dict[str, dict[str, dict[str, int]]]
 
 # Type for the `device_unused_fallback_key_types` field in an appservice transaction
 #   user ID -> {device ID -> [algorithm]}
-TransactionUnusedFallbackKeys = Dict[str, Dict[str, List[str]]]
+TransactionUnusedFallbackKeys = dict[str, dict[str, list[str]]]
+
+
+class Scopes(str, Enum):
+    """
+    All known scopes assignable to application services for extended privileges.
+    """
+
+    QUERY_ROOM_MEMBERSHIP = "urn:matrix:client:io.element.msc4502:rooms:is_joined"
 
 
 class ApplicationServiceState(Enum):
@@ -57,6 +80,27 @@ class ApplicationServiceState(Enum):
 class Namespace:
     exclusive: bool
     regex: Pattern[str]
+
+
+@attr.s(slots=True, frozen=True, auto_attribs=True)
+class ProxyPrefix:
+    """A path prefix under which requests are proxied to an application service
+    (MSC4512).
+    """
+
+    path_prefix: str
+    """
+    The path prefix, applied after the version segment(s) (either /vX/ or
+    /unstable/foo/):
+    - /_matrix/client/(unstable/[^/]+|v[^/]+)/{path_prefix}/.*
+    - /_matrix/federation/(unstable/[^/]+|v[^/]+)/{path_prefix}/.*
+    Must not end with a slash.
+    """
+
+    allow_guests: bool
+    """
+    Whether guest users may make proxied Client-Server requests under this prefix.
+    """
 
 
 class ApplicationService:
@@ -74,32 +118,64 @@ class ApplicationService:
     # values.
     NS_LIST = [NS_USERS, NS_ALIASES, NS_ROOMS]
 
+    # The proxy prefix of LiveKit-related endpoints.
+    LIVEKIT_PROXY_PREFIX = "rtc/livekit"
+
+    # API prefixes that an application service may claim for proxying. Prefixes
+    # are applied after the version segment(s) (either /vX/ or /unstable/foo/):
+    # - /_matrix/client/(unstable/[^/]+|v[^/]+)/{prefix}/.*
+    # - /_matrix/federation/(unstable/[^/]+|v[^/]+)/{prefix}/.*
+    ALLOWED_PROXY_PREFIXES = (
+        ProxyPrefix(path_prefix=LIVEKIT_PROXY_PREFIX, allow_guests=True),
+    )
+
     def __init__(
         self,
         token: str,
         id: str,
-        sender: str,
-        url: Optional[str] = None,
-        namespaces: Optional[JsonDict] = None,
-        hs_token: Optional[str] = None,
-        protocols: Optional[Iterable[str]] = None,
+        sender: UserID,
+        url: str | None = None,
+        namespaces: JsonDict | None = None,
+        hs_token: str | None = None,
+        protocols: Iterable[str] | None = None,
         rate_limited: bool = True,
-        ip_range_whitelist: Optional[IPSet] = None,
+        ip_range_whitelist: IPSet | None = None,
         supports_ephemeral: bool = False,
+        supports_unstable_ephemeral: bool = False,
         msc3202_transaction_extensions: bool = False,
+        msc4190_device_management: bool = False,
+        scopes: Iterable[str] = frozenset(),
+        proxy_prefix: str | None = None,
+        proxy_url: str | None = None,
     ):
         self.token = token
         self.url = (
             url.rstrip("/") if isinstance(url, str) else None
         )  # url must not end with a slash
+        self.proxy_prefix, self.proxy_url = self._parse_proxy_config(
+            proxy_prefix, proxy_url
+        )
         self.hs_token = hs_token
         # The full Matrix ID for this application service's sender.
         self.sender = sender
+        # The application service user should be part of the server's domain.
+        self.server_name = sender.domain  # nb must be called this for @cached
+
+        # Ideally we would require passing in the `HomeServer` `Clock` instance.
+        # However this is not currently possible as there are places which use
+        # `@cached` that aren't aware of the `HomeServer` instance.
+        # nb must be called this for @cached
+        self.clock = Clock(
+            cast(ISynapseThreadlessReactor, reactor), server_name=self.server_name
+        )  # type: ignore[multiple-internal-clocks]
+
         self.namespaces = self._check_namespaces(namespaces)
         self.id = id
         self.ip_range_whitelist = ip_range_whitelist
+        self.supports_unstable_ephemeral = supports_unstable_ephemeral
         self.supports_ephemeral = supports_ephemeral
         self.msc3202_transaction_extensions = msc3202_transaction_extensions
+        self.msc4190_device_management = msc4190_device_management
 
         if "|" in self.id:
             raise Exception("application service ID cannot contain '|' character")
@@ -110,11 +186,16 @@ class ApplicationService:
         else:
             self.protocols = set()
 
+        self.scopes = set(scopes)
+        unknown_scopes = self.scopes - frozenset(Scopes)
+        if unknown_scopes:
+            raise ValueError(f"Unknown application service scope(s): {unknown_scopes}")
+
         self.rate_limited = rate_limited
 
     def _check_namespaces(
-        self, namespaces: Optional[JsonDict]
-    ) -> Dict[str, List[Namespace]]:
+        self, namespaces: JsonDict | None
+    ) -> dict[str, list[Namespace]]:
         # Sanity check that it is of the form:
         # {
         #   users: [ {regex: "[A-z]+.*", exclusive: true}, ...],
@@ -124,7 +205,7 @@ class ApplicationService:
         if namespaces is None:
             namespaces = {}
 
-        result: Dict[str, List[Namespace]] = {}
+        result: dict[str, list[Namespace]] = {}
 
         for ns in ApplicationService.NS_LIST:
             result[ns] = []
@@ -150,9 +231,7 @@ class ApplicationService:
 
         return result
 
-    def _matches_regex(
-        self, namespace_key: str, test_string: str
-    ) -> Optional[Namespace]:
+    def _matches_regex(self, namespace_key: str, test_string: str) -> Namespace | None:
         for namespace in self.namespaces[namespace_key]:
             if namespace.regex.match(test_string):
                 return namespace
@@ -163,6 +242,39 @@ class ApplicationService:
         if namespace:
             return namespace.exclusive
         return False
+
+    @staticmethod
+    def _parse_proxy_config(
+        proxy_prefix: str | None, proxy_url: str | None
+    ) -> tuple[ProxyPrefix | None, str | None]:
+        """Validates the supplied proxy configuration.
+
+        Args:
+            proxy_prefix: The proxy_prefix value read from the registration file.
+            proxy_url: The proxy_url value read from the registration file.
+        Returns:
+            The matching entry from `ALLOWED_PROXY_PREFIXES` and the proxy URL
+            without a trailing slash, or `(None, None)` if proxying is not
+            configured.
+        Raises:
+            KeyError: if only one of `proxy_prefix` and `proxy_url` is set.
+            ValueError: if `proxy_prefix` or `proxy_url` is empty, or if
+                `proxy_prefix` is not an allowed prefix.
+        """
+        if (proxy_prefix is None) != (proxy_url is None):
+            raise KeyError("proxy_url and proxy_prefix must always be set together")
+        if proxy_prefix is None or proxy_url is None:
+            return None, None
+        if not proxy_prefix or not proxy_url:
+            raise ValueError("proxy_prefix and proxy_url must be non-empty strings")
+
+        # Strip the trailing slash per TODO (because it makes regex building later easier)
+        path = proxy_prefix.rstrip("/")
+        url = proxy_url.rstrip("/")  # must not end with a slash
+        for allowed_proxy_prefix in ApplicationService.ALLOWED_PROXY_PREFIXES:
+            if allowed_proxy_prefix.path_prefix == path:
+                return allowed_proxy_prefix, url
+        raise ValueError(f"cannot claim reserved proxy prefix {proxy_prefix!r}")
 
     @cached(num_args=1, cache_context=True)
     async def _matches_user_in_member_list(
@@ -221,7 +333,7 @@ class ApplicationService:
         """
         return (
             # User is the appservice's configured sender_localpart user
-            user_id == self.sender
+            user_id == self.sender.to_string()
             # User is in the appservice's user namespace
             or self.is_user_in_namespace(user_id)
         )
@@ -345,11 +457,14 @@ class ApplicationService:
     def is_exclusive_user(self, user_id: str) -> bool:
         return (
             self._is_exclusive(ApplicationService.NS_USERS, user_id)
-            or user_id == self.sender
+            or user_id == self.sender.to_string()
         )
 
     def is_interested_in_protocol(self, protocol: str) -> bool:
         return protocol in self.protocols
+
+    def has_scope(self, scope: Scopes) -> bool:
+        return scope in self.scopes
 
     def is_exclusive_alias(self, alias: str) -> bool:
         return self._is_exclusive(ApplicationService.NS_ALIASES, alias)
@@ -357,7 +472,7 @@ class ApplicationService:
     def is_exclusive_room(self, room_id: str) -> bool:
         return self._is_exclusive(ApplicationService.NS_ROOMS, room_id)
 
-    def get_exclusive_user_regexes(self) -> List[Pattern[str]]:
+    def get_exclusive_user_regexes(self) -> list[Pattern[str]]:
         """Get the list of regexes used to determine if a user is exclusively
         registered by the AS
         """
@@ -386,8 +501,8 @@ class AppServiceTransaction:
         service: ApplicationService,
         id: int,
         events: Sequence[EventBase],
-        ephemeral: List[JsonMapping],
-        to_device_messages: List[JsonMapping],
+        ephemeral: list[JsonMapping],
+        to_device_messages: list[JsonMapping],
         one_time_keys_count: TransactionOneTimeKeysCount,
         unused_fallback_keys: TransactionUnusedFallbackKeys,
         device_list_summary: DeviceListUpdates,

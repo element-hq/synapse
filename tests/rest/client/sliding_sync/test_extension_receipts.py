@@ -12,15 +12,19 @@
 # <https://www.gnu.org/licenses/agpl-3.0.html>.
 #
 import logging
+from http import HTTPStatus
 
-from twisted.test.proto_helpers import MemoryReactor
+from parameterized import parameterized, parameterized_class
+
+from twisted.internet.testing import MemoryReactor
 
 import synapse.rest.admin
-from synapse.api.constants import EduTypes, ReceiptTypes
-from synapse.rest.client import login, receipts, room, sync
+from synapse.api.constants import EduTypes, EventTypes, ReceiptTypes, RelationTypes
+from synapse.config.server_announcements import ServerAnnouncementRoom
+from synapse.rest.client import login, read_marker, receipts, room, sync
 from synapse.server import HomeServer
-from synapse.types import StreamKeyType
-from synapse.util import Clock
+from synapse.types import JsonDict, StreamKeyType
+from synapse.util.clock import Clock
 
 from tests.rest.client.sliding_sync.test_sliding_sync import SlidingSyncBase
 from tests.server import TimedOutException
@@ -28,6 +32,20 @@ from tests.server import TimedOutException
 logger = logging.getLogger(__name__)
 
 
+# FIXME: This can be removed once we bump `SCHEMA_COMPAT_VERSION` and run the
+# foreground update for
+# `sliding_sync_joined_rooms`/`sliding_sync_membership_snapshots` (tracked by
+# https://github.com/element-hq/synapse/issues/17623)
+@parameterized_class(
+    ("use_new_tables",),
+    [
+        (True,),
+        (False,),
+    ],
+    class_name_func=lambda cls,
+    num,
+    params_dict: f"{cls.__name__}_{'new' if params_dict['use_new_tables'] else 'fallback'}",
+)
 class SlidingSyncReceiptsExtensionTestCase(SlidingSyncBase):
     """Tests for the receipts sliding sync extension"""
 
@@ -41,6 +59,8 @@ class SlidingSyncReceiptsExtensionTestCase(SlidingSyncBase):
 
     def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
         self.store = hs.get_datastores().main
+
+        super().prepare(reactor, clock, hs)
 
     def test_no_data_initial_sync(self) -> None:
         """
@@ -782,3 +802,310 @@ class SlidingSyncReceiptsExtensionTestCase(SlidingSyncBase):
             {user2_id},
             exact=True,
         )
+
+    def test_return_own_read_receipts(self) -> None:
+        """Test that we always send the user's own read receipts in initial
+        rooms, even if the receipts don't match events in the timeline..
+        """
+
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+        user2_id = self.register_user("user2", "pass")
+        user2_tok = self.login(user2_id, "pass")
+
+        room_id1 = self.helper.create_room_as(user2_id, tok=user2_tok)
+        self.helper.join(room_id1, user1_id, tok=user1_tok)
+
+        # Send a message and read receipts into room1
+        event_response = self.helper.send(room_id1, body="new event", tok=user2_tok)
+        room1_event_id = event_response["event_id"]
+
+        self.helper.send_read_receipt(room_id1, room1_event_id, tok=user1_tok)
+        self.helper.send_read_receipt(room_id1, room1_event_id, tok=user2_tok)
+
+        # Now send a message so the above message is not in the timeline.
+        self.helper.send(room_id1, body="new event", tok=user2_tok)
+
+        # Make a SS request for only the latest message.
+        sync_body = {
+            "lists": {
+                "main": {
+                    "ranges": [[0, 0]],
+                    "required_state": [],
+                    "timeline_limit": 1,
+                }
+            },
+            "extensions": {
+                "receipts": {
+                    "enabled": True,
+                }
+            },
+        }
+        response_body, _ = self.do_sync(sync_body, tok=user1_tok)
+
+        # We should get our own receipt in room1, even though its not in the
+        # timeline limit.
+        self.assertIncludes(
+            response_body["extensions"]["receipts"].get("rooms").keys(),
+            {room_id1},
+            exact=True,
+        )
+
+        # We should only see our read receipt, not the other user's.
+        receipt = response_body["extensions"]["receipts"]["rooms"][room_id1]
+        self.assertIncludes(
+            receipt["content"][room1_event_id][ReceiptTypes.READ].keys(),
+            {user1_id},
+            exact=True,
+        )
+
+    def test_read_receipts_expanded_timeline(self) -> None:
+        """Test that we get read receipts when we expand the timeline limit (`unstable_expanded_timeline`)."""
+
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+        user2_id = self.register_user("user2", "pass")
+        user2_tok = self.login(user2_id, "pass")
+
+        room_id1 = self.helper.create_room_as(user2_id, tok=user2_tok)
+        self.helper.join(room_id1, user1_id, tok=user1_tok)
+
+        # Send a message and read receipt into room1
+        event_response = self.helper.send(room_id1, body="new event", tok=user2_tok)
+        room1_event_id = event_response["event_id"]
+
+        self.helper.send_read_receipt(room_id1, room1_event_id, tok=user2_tok)
+
+        # Now send a message so the above message is not in the timeline.
+        self.helper.send(room_id1, body="new event", tok=user2_tok)
+
+        # Make a SS request for only the latest message.
+        sync_body = {
+            "lists": {
+                "main": {
+                    "ranges": [[0, 0]],
+                    "required_state": [],
+                    "timeline_limit": 1,
+                }
+            },
+            "extensions": {
+                "receipts": {
+                    "enabled": True,
+                }
+            },
+        }
+        response_body, from_token = self.do_sync(sync_body, tok=user1_tok)
+
+        # We shouldn't see user2 read receipt, as its not in the timeline
+        self.assertIncludes(
+            response_body["extensions"]["receipts"].get("rooms").keys(),
+            set(),
+            exact=True,
+        )
+
+        # Now do another request with a room subscription with an increased timeline limit
+        sync_body["room_subscriptions"] = {
+            room_id1: {
+                "required_state": [],
+                "timeline_limit": 2,
+            }
+        }
+
+        response_body, from_token = self.do_sync(
+            sync_body, since=from_token, tok=user1_tok
+        )
+
+        # Assert that we did actually get an expanded timeline
+        room_response = response_body["rooms"][room_id1]
+        self.assertNotIn("initial", room_response)
+        self.assertEqual(room_response["unstable_expanded_timeline"], True)
+
+        # We should now see user2 read receipt, as its in the expanded timeline
+        self.assertIncludes(
+            response_body["extensions"]["receipts"].get("rooms").keys(),
+            {room_id1},
+            exact=True,
+        )
+
+        # We should only see our read receipt, not the other user's.
+        receipt = response_body["extensions"]["receipts"]["rooms"][room_id1]
+        self.assertIncludes(
+            receipt["content"][room1_event_id][ReceiptTypes.READ].keys(),
+            {user2_id},
+            exact=True,
+        )
+
+
+# The ways a receipt can be set, see `_set_receipt`.
+RECEIPT_KINDS = [("read",), ("private",), ("threaded",), ("read_markers",)]
+
+
+@parameterized_class(
+    ("use_new_tables",),
+    [
+        (True,),
+        (False,),
+    ],
+    class_name_func=lambda cls,
+    num,
+    params_dict: f"{cls.__name__}_{'new' if params_dict['use_new_tables'] else 'fallback'}",
+)
+class SlidingSyncReceiptsExtensionServerAnnouncementsTestCase(SlidingSyncBase):
+    """Tests that receipts in server announcement rooms are only sent to the
+    user who set them, whatever their type.
+    """
+
+    servlets = [
+        synapse.rest.admin.register_servlets,
+        login.register_servlets,
+        read_marker.register_servlets,
+        receipts.register_servlets,
+        room.register_servlets,
+        sync.register_servlets,
+    ]
+
+    def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
+        super().prepare(reactor, clock, hs)
+
+        self.alice = self.register_user("alice", "pass")
+        self.alice_tok = self.login("alice", "pass")
+        self.alice_other_tok = self.login("alice", "pass")
+        self.bob = self.register_user("bob", "pass")
+        self.bob_tok = self.login("bob", "pass")
+
+        # Configured senders are joined to the room when it is reconciled.
+        hs.config.serverannouncements.rooms = [
+            ServerAnnouncementRoom(
+                config_id="news",
+                room_name="Server News",
+                room_topic="News from the server",
+                room_avatar_url=None,
+                room_avatar_path=None,
+                allowed_user_ids=[self.alice, self.bob],
+            )
+        ]
+        store = hs.get_datastores().main
+        self.get_success(hs.get_server_announcements_handler().reconcile_rooms())
+        room_id = self.get_success(store.get_server_announcement_room("news"))
+        assert room_id is not None
+        self.room_id = room_id
+
+    def _announce(self) -> tuple[str, str]:
+        """Send an announcement and a reply in its thread, and return the IDs
+        of the thread root and of the reply.
+        """
+        root_id = self.helper.send(self.room_id, "hello", tok=self.bob_tok)["event_id"]
+        reply_id = self.helper.send_event(
+            self.room_id,
+            EventTypes.Message,
+            content={
+                "msgtype": "m.text",
+                "body": "reply",
+                "m.relates_to": {"rel_type": RelationTypes.THREAD, "event_id": root_id},
+            },
+            tok=self.bob_tok,
+        )["event_id"]
+        return root_id, reply_id
+
+    def _set_receipt(self, kind: str, root_id: str, reply_id: str, tok: str) -> None:
+        if kind == "read_markers":
+            channel = self.make_request(
+                "POST",
+                f"/rooms/{self.room_id}/read_markers",
+                {ReceiptTypes.FULLY_READ: reply_id, ReceiptTypes.READ: reply_id},
+                access_token=tok,
+            )
+        else:
+            receipt_type = (
+                ReceiptTypes.READ_PRIVATE if kind == "private" else ReceiptTypes.READ
+            )
+            channel = self.make_request(
+                "POST",
+                f"/rooms/{self.room_id}/receipt/{receipt_type}/{reply_id}",
+                {"thread_id": root_id} if kind == "threaded" else {},
+                access_token=tok,
+            )
+        self.assertEqual(channel.code, HTTPStatus.OK, channel.json_body)
+
+    def _receipts_sync_body(self) -> JsonDict:
+        return {
+            "lists": {
+                "main": {
+                    "ranges": [[0, 9]],
+                    "required_state": [],
+                    "timeline_limit": 10,
+                }
+            },
+            "extensions": {"receipts": {"enabled": True}},
+        }
+
+    def _receipt_readers(
+        self, response_body: JsonDict, kind: str, event_id: str
+    ) -> set[str]:
+        """Return the users with a receipt of the given kind on `event_id` in
+        the announcement room's receipts of a sliding sync response.
+        """
+        receipt_type = (
+            ReceiptTypes.READ_PRIVATE if kind == "private" else ReceiptTypes.READ
+        )
+        receipt = (
+            response_body["extensions"]["receipts"].get("rooms", {}).get(self.room_id)
+        )
+        if receipt is None:
+            return set()
+        self.assertEqual(receipt["type"], EduTypes.RECEIPT)
+        return set(receipt["content"].get(event_id, {}).get(receipt_type, {}))
+
+    @parameterized.expand(RECEIPT_KINDS)
+    def test_member_receipt_hidden_on_initial_sync(self, kind: str) -> None:
+        """Another member's receipt is not sent on a new connection, while the
+        user's own receipt from another device is.
+        """
+        root_id, reply_id = self._announce()
+        self._set_receipt(kind, root_id, reply_id, self.bob_tok)
+        self._set_receipt(kind, root_id, reply_id, self.alice_tok)
+
+        response_body, _ = self.do_sync(
+            self._receipts_sync_body(), tok=self.alice_other_tok
+        )
+        self.assertIn(self.room_id, response_body["rooms"])
+        self.assertEqual(
+            self._receipt_readers(response_body, kind, reply_id), {self.alice}
+        )
+
+    @parameterized.expand(RECEIPT_KINDS)
+    def test_member_receipt_hidden_on_incremental_sync(self, kind: str) -> None:
+        """Another member's receipt is not sent on an existing connection,
+        while the user's own receipt from another device is.
+        """
+        root_id, reply_id = self._announce()
+        sync_body = self._receipts_sync_body()
+        _, from_token = self.do_sync(sync_body, tok=self.alice_other_tok)
+
+        self._set_receipt(kind, root_id, reply_id, self.bob_tok)
+        self._set_receipt(kind, root_id, reply_id, self.alice_tok)
+
+        response_body, _ = self.do_sync(
+            sync_body, since=from_token, tok=self.alice_other_tok
+        )
+        self.assertEqual(
+            self._receipt_readers(response_body, kind, reply_id), {self.alice}
+        )
+
+    @parameterized.expand(RECEIPT_KINDS)
+    def test_member_receipt_hidden_without_own_receipt(self, kind: str) -> None:
+        """Another member's receipt is not sent on a new or existing connection
+        of a member who has set no receipt.
+        """
+        root_id, reply_id = self._announce()
+        sync_body = self._receipts_sync_body()
+        _, from_token = self.do_sync(sync_body, tok=self.alice_tok)
+
+        self._set_receipt(kind, root_id, reply_id, self.bob_tok)
+
+        response_body, _ = self.do_sync(sync_body, since=from_token, tok=self.alice_tok)
+        self.assertEqual(self._receipt_readers(response_body, kind, reply_id), set())
+
+        response_body, _ = self.do_sync(sync_body, tok=self.alice_other_tok)
+        self.assertIn(self.room_id, response_body["rooms"])
+        self.assertEqual(self._receipt_readers(response_body, kind, reply_id), set())

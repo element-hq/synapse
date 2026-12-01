@@ -20,17 +20,21 @@
 #
 
 import logging
-from typing import List, Tuple
 from unittest.mock import AsyncMock, patch
 
 from immutabledict import immutabledict
 
-from twisted.test.proto_helpers import MemoryReactor
+from twisted.internet.testing import MemoryReactor
 
-from synapse.api.constants import Direction, EventTypes, Membership, RelationTypes
+from synapse.api.constants import (
+    Direction,
+    EventTypes,
+    JoinRules,
+    Membership,
+    RelationTypes,
+)
 from synapse.api.filtering import Filter
 from synapse.crypto.event_signing import add_hashes_and_signatures
-from synapse.events import FrozenEventV3
 from synapse.federation.federation_client import SendJoinResult
 from synapse.rest import admin
 from synapse.rest.client import login, room
@@ -43,8 +47,9 @@ from synapse.types import (
     UserID,
     create_requester,
 )
-from synapse.util import Clock
+from synapse.util.clock import Clock
 
+from tests.test_utils.event_builders import make_test_pdu_event
 from tests.test_utils.event_injection import create_event
 from tests.unittest import FederatingHomeserverTestCase, HomeserverTestCase
 
@@ -144,10 +149,10 @@ class PaginationTestCase(HomeserverTestCase):
         )
         self.event_id_none = res["event_id"]
 
-    def _filter_messages(self, filter: JsonDict) -> List[str]:
+    def _filter_messages(self, filter: JsonDict) -> list[str]:
         """Make a request to /messages with a filter, returns the chunk of events."""
 
-        events, next_key = self.get_success(
+        events, next_key, _ = self.get_success(
             self.hs.get_datastores().main.paginate_room_events_by_topological_ordering(
                 room_id=self.room_id,
                 from_key=self.from_token.room_key,
@@ -318,7 +323,7 @@ class GetLastEventInRoomBeforeStreamOrderingTestCase(HomeserverTestCase):
 
     def _send_event_on_instance(
         self, instance_name: str, room_id: str, access_token: str
-    ) -> Tuple[JsonDict, PersistedEventPosition]:
+    ) -> tuple[JsonDict, PersistedEventPosition]:
         """
         Send an event in a room and mimic that it was persisted by a specific
         instance/worker.
@@ -685,7 +690,6 @@ class GetCurrentStateDeltaMembershipChangesForUserTestCase(HomeserverTestCase):
             extra_content={
                 "power_level_content_override": {
                     "users": {
-                        user2_id: 100,
                         # Allow user1 to send state in the room
                         user1_id: 100,
                     }
@@ -856,7 +860,6 @@ class GetCurrentStateDeltaMembershipChangesForUserTestCase(HomeserverTestCase):
             extra_content={
                 "power_level_content_override": {
                     "users": {
-                        user2_id: 100,
                         # Allow user1 to send state in the room
                         user1_id: 100,
                     }
@@ -1154,10 +1157,79 @@ class GetCurrentStateDeltaMembershipChangesForUserTestCase(HomeserverTestCase):
                     room_id=room_id1,
                     event_id=None,
                     event_pos=dummy_state_pos,
-                    membership="leave",
+                    membership=Membership.LEAVE,
                     sender=None,  # user1_id,
                     prev_event_id=join_response1["event_id"],
                     prev_event_pos=join_pos1,
+                    prev_membership="join",
+                    prev_sender=user1_id,
+                ),
+            ],
+        )
+
+    def test_state_reset2(self) -> None:
+        """
+        Test a state reset scenario where the user gets removed from the room (when
+        there is no corresponding leave event)
+        """
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+        user2_id = self.register_user("user2", "pass")
+        user2_tok = self.login(user2_id, "pass")
+
+        room_id1 = self.helper.create_room_as(user2_id, is_public=True, tok=user2_tok)
+
+        event_response = self.helper.send(room_id1, "test", tok=user2_tok)
+        event_id = event_response["event_id"]
+
+        user1_join_response = self.helper.join(room_id1, user1_id, tok=user1_tok)
+        user1_join_pos = self.get_success(
+            self.store.get_position_for_event(user1_join_response["event_id"])
+        )
+
+        before_reset_token = self.event_sources.get_current_token()
+
+        # Trigger a state reset
+        join_rule_event, join_rule_context = self.get_success(
+            create_event(
+                self.hs,
+                prev_event_ids=[event_id],
+                type=EventTypes.JoinRules,
+                state_key="",
+                content={"join_rule": JoinRules.INVITE},
+                sender=user2_id,
+                room_id=room_id1,
+                room_version=self.get_success(self.store.get_room_version_id(room_id1)),
+            )
+        )
+        _, join_rule_event_pos, _ = self.get_success(
+            self.persistence.persist_event(join_rule_event, join_rule_context)
+        )
+
+        after_reset_token = self.event_sources.get_current_token()
+
+        membership_changes = self.get_success(
+            self.store.get_current_state_delta_membership_changes_for_user(
+                user1_id,
+                from_key=before_reset_token.room_key,
+                to_key=after_reset_token.room_key,
+            )
+        )
+
+        # Let the whole diff show on failure
+        self.maxDiff = None
+        self.assertEqual(
+            membership_changes,
+            [
+                CurrentStateDeltaMembership(
+                    room_id=room_id1,
+                    event_id=None,
+                    # The position where the state reset happened
+                    event_pos=join_rule_event_pos,
+                    membership=Membership.LEAVE,
+                    sender=None,
+                    prev_event_id=user1_join_response["event_id"],
+                    prev_event_pos=user1_join_pos,
                     prev_membership="join",
                     prev_sender=user1_id,
                 ),
@@ -1276,6 +1348,7 @@ class GetCurrentStateDeltaMembershipChangesForUserFederationTestCase(
         self.store = self.hs.get_datastores().main
         self.event_sources = hs.get_event_sources()
         self.room_member_handler = hs.get_room_member_handler()
+        self.room_version = self.hs.config.server.default_room_version
 
     def test_remote_join(self) -> None:
         """
@@ -1287,123 +1360,127 @@ class GetCurrentStateDeltaMembershipChangesForUserFederationTestCase(
 
         before_join_token = self.event_sources.get_current_token()
 
-        intially_unjoined_room_id = f"!example:{self.OTHER_SERVER_NAME}"
-
         # Remotely join a room on another homeserver.
         #
         # To do this we have to mock the responses from the remote homeserver. We also
         # patch out a bunch of event checks on our end.
-        create_event_source = {
+        creation_event_source = {
             "auth_events": [],
             "content": {
-                "creator": f"@creator:{self.OTHER_SERVER_NAME}",
-                "room_version": self.hs.config.server.default_room_version.identifier,
+                "room_version": self.room_version.identifier,
             },
-            "depth": 0,
+            "depth": 1,
             "origin_server_ts": 0,
             "prev_events": [],
-            "room_id": intially_unjoined_room_id,
             "sender": f"@creator:{self.OTHER_SERVER_NAME}",
             "state_key": "",
             "type": EventTypes.Create,
         }
+
         self.add_hashes_and_signatures_from_other_server(
-            create_event_source,
-            self.hs.config.server.default_room_version,
+            creation_event_source,
+            self.room_version,
         )
-        create_event = FrozenEventV3(
-            create_event_source,
-            self.hs.config.server.default_room_version,
-            {},
-            None,
+        # This handles FrozenEvent* creation for us, and will create the room_id if this
+        # is a msc4291 room
+        creation_event = make_test_pdu_event(
+            creation_event_source,
+            self.room_version,
         )
+
+        initially_unjoined_room_id = creation_event.room_id
+
         creator_join_event_source = {
-            "auth_events": [create_event.event_id],
+            "auth_events": [],
             "content": {
                 "membership": "join",
             },
-            "depth": 1,
+            "depth": 2,
             "origin_server_ts": 1,
             "prev_events": [],
-            "room_id": intially_unjoined_room_id,
+            "room_id": initially_unjoined_room_id,
             "sender": f"@creator:{self.OTHER_SERVER_NAME}",
             "state_key": f"@creator:{self.OTHER_SERVER_NAME}",
             "type": EventTypes.Member,
         }
+
         self.add_hashes_and_signatures_from_other_server(
             creator_join_event_source,
-            self.hs.config.server.default_room_version,
+            self.room_version,
         )
-        creator_join_event = FrozenEventV3(
+        creator_join_event = make_test_pdu_event(
             creator_join_event_source,
-            self.hs.config.server.default_room_version,
-            {},
-            None,
+            self.room_version,
         )
 
         # Our local user is going to remote join the room
         join_event_source = {
-            "auth_events": [create_event.event_id],
+            "auth_events": [],
             "content": {"membership": "join"},
-            "depth": 1,
+            "depth": 3,
             "origin_server_ts": 100,
             "prev_events": [creator_join_event.event_id],
             "sender": user1_id,
             "state_key": user1_id,
-            "room_id": intially_unjoined_room_id,
+            "room_id": initially_unjoined_room_id,
             "type": EventTypes.Member,
         }
+
         add_hashes_and_signatures(
-            self.hs.config.server.default_room_version,
+            self.room_version,
             join_event_source,
             self.hs.hostname,
             self.hs.signing_key,
         )
-        join_event = FrozenEventV3(
+        join_event = make_test_pdu_event(
             join_event_source,
-            self.hs.config.server.default_room_version,
-            {},
-            None,
+            self.room_version,
         )
 
         mock_make_membership_event = AsyncMock(
             return_value=(
                 self.OTHER_SERVER_NAME,
                 join_event,
-                self.hs.config.server.default_room_version,
+                self.room_version,
             )
         )
         mock_send_join = AsyncMock(
             return_value=SendJoinResult(
                 join_event,
                 self.OTHER_SERVER_NAME,
-                state=[create_event, creator_join_event],
-                auth_chain=[create_event, creator_join_event],
+                state=[creation_event, creator_join_event],
+                auth_chain=[creation_event, creator_join_event],
                 partial_state=False,
                 servers_in_room=frozenset(),
+                state_dag=None,
             )
         )
 
-        with patch.object(
-            self.room_member_handler.federation_handler.federation_client,
-            "make_membership_event",
-            mock_make_membership_event,
-        ), patch.object(
-            self.room_member_handler.federation_handler.federation_client,
-            "send_join",
-            mock_send_join,
-        ), patch(
-            "synapse.event_auth._is_membership_change_allowed",
-            return_value=None,
-        ), patch(
-            "synapse.handlers.federation_event.check_state_dependent_auth_rules",
-            return_value=None,
+        with (
+            patch.object(
+                self.room_member_handler.federation_handler.federation_client,
+                "make_membership_event",
+                mock_make_membership_event,
+            ),
+            patch.object(
+                self.room_member_handler.federation_handler.federation_client,
+                "send_join",
+                mock_send_join,
+            ),
+            patch(
+                "synapse.event_auth._is_membership_change_allowed",
+                return_value=None,
+            ),
+            patch(
+                "synapse.handlers.federation_event.check_state_dependent_auth_rules",
+                return_value=None,
+            ),
         ):
             self.get_success(
                 self.room_member_handler.update_membership(
                     requester=create_requester(user1_id),
                     target=UserID.from_string(user1_id),
-                    room_id=intially_unjoined_room_id,
+                    room_id=initially_unjoined_room_id,
                     action=Membership.JOIN,
                     remote_room_hosts=[self.OTHER_SERVER_NAME],
                 )
@@ -1440,7 +1517,7 @@ class GetCurrentStateDeltaMembershipChangesForUserFederationTestCase(
             membership_changes,
             [
                 CurrentStateDeltaMembership(
-                    room_id=intially_unjoined_room_id,
+                    room_id=initially_unjoined_room_id,
                     event_id=join_event.event_id,
                     event_pos=join_pos,
                     membership="join",

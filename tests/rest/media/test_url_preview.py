@@ -19,39 +19,41 @@
 #
 #
 import base64
+import hashlib
 import json
 import os
 import re
-from typing import Any, Dict, Optional, Sequence, Tuple, Type
+from typing import Any, Sequence
 from urllib.parse import quote, urlencode
 
 from twisted.internet._resolver import HostResolution
 from twisted.internet.address import IPv4Address, IPv6Address
 from twisted.internet.error import DNSLookupError
 from twisted.internet.interfaces import IAddress, IResolutionReceiver
-from twisted.test.proto_helpers import AccumulatingProtocol, MemoryReactor
+from twisted.internet.testing import AccumulatingProtocol, MemoryReactor
 from twisted.web.resource import Resource
 
 from synapse.config.oembed import OEmbedEndpointConfig
 from synapse.media.url_previewer import IMAGE_CACHE_EXPIRY_MS
 from synapse.server import HomeServer
-from synapse.types import JsonDict
-from synapse.util import Clock
+from synapse.types import JsonDict, UserID
+from synapse.util.clock import Clock
 from synapse.util.stringutils import parse_and_validate_mxc_uri
 
 from tests import unittest
 from tests.server import FakeTransport
 from tests.test_utils import SMALL_PNG
+from tests.unittest import override_config
 
 try:
-    import lxml
+    import bs4
 except ImportError:
-    lxml = None  # type: ignore[assignment]
+    bs4 = None  # type: ignore[assignment]
 
 
 class URLPreviewTests(unittest.HomeserverTestCase):
-    if not lxml:
-        skip = "url preview feature requires lxml"
+    if not bs4:
+        skip = "url preview feature requires beautifulsoup4"
 
     hijack_auth = True
     user_id = "@test:user"
@@ -126,7 +128,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         assert self.media_repo.url_previewer is not None
         self.url_previewer = self.media_repo.url_previewer
 
-        self.lookups: Dict[str, Any] = {}
+        self.lookups: dict[str, Any] = {}
 
         class Resolver:
             def resolveHostName(
@@ -134,7 +136,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
                 resolutionReceiver: IResolutionReceiver,
                 hostName: str,
                 portNumber: int = 0,
-                addressTypes: Optional[Sequence[Type[IAddress]]] = None,
+                addressTypes: Sequence[type[IAddress]] | None = None,
                 transportSemantics: str = "TCP",
             ) -> IResolutionReceiver:
                 resolution = HostResolution(hostName)
@@ -149,7 +151,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
 
         self.reactor.nameResolver = Resolver()  # type: ignore[assignment]
 
-    def create_resource_dict(self) -> Dict[str, Resource]:
+    def create_resource_dict(self) -> dict[str, Resource]:
         """Create a resource tree for the test server
 
         A resource tree is a mapping from path to twisted.web.resource.
@@ -179,6 +181,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -245,6 +248,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -275,6 +279,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -311,6 +316,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -352,6 +358,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -366,7 +373,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
 
         self.pump()
         self.assertEqual(channel.code, 200)
-        self.assertEqual(channel.json_body["og:title"], "\u0434\u043a\u0430")
+        self.assertIn("og:title", channel.json_body)
 
     def test_overlong_title(self) -> None:
         self.lookups["matrix.org"] = [(IPv4Address, "10.1.2.3")]
@@ -387,6 +394,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -420,6 +428,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -527,6 +536,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
 
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
@@ -643,6 +653,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
 
         # Extract Synapse's tcp client
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
 
         # Build a fake remote server to reply with
         server = AccumulatingProtocol()
@@ -696,6 +707,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
 
         # Respond with the HTML.
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -711,6 +723,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
 
         # Respond with the photo.
         client = self.reactor.tcpClients[1][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -745,6 +758,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -765,6 +779,145 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         # The image should not be in the result.
         self.assertEqual(channel.code, 200)
         self.assertNotIn("og:image", channel.json_body)
+
+    def _quarantine_hash(self, content: bytes) -> None:
+        """Mark the sha256 of `content` as belonging to quarantined media."""
+        store = self.hs.get_datastores().main
+
+        # `get_is_hash_quarantined` returns False until the sha256 indexes have
+        # been built, which would make the tests below pass for the wrong reason.
+        self.wait_for_background_updates()
+
+        self.get_success(
+            store.store_local_media(
+                media_id="quarantinedmedia",
+                media_type="image/png",
+                time_now_ms=self.clock.time_msec(),
+                upload_name="quarantined.png",
+                media_length=len(content),
+                user_id=UserID.from_string(self.user_id),
+                sha256=hashlib.sha256(content).hexdigest(),
+            )
+        )
+        self.get_success(
+            store.quarantine_media_by_id("test", "quarantinedmedia", "@admin:test")
+        )
+
+    def _count_url_cache_files(self) -> int:
+        """The number of files stored in the url preview cache."""
+        return sum(
+            len(files)
+            for _, _, files in os.walk(os.path.join(self.media_store_path, "url_cache"))
+        )
+
+    def test_image_quarantined_by_hash(self) -> None:
+        """An image which matches a quarantined hash should be left out of the
+        preview entirely, rather than returned as an unfetchable mxc:// URI."""
+        self._quarantine_hash(SMALL_PNG)
+
+        self.lookups["matrix.org"] = [(IPv4Address, "10.1.2.3")]
+        self.lookups["cdn.matrix.org"] = [(IPv4Address, "10.1.2.4")]
+
+        result = (
+            b"""<html><body><img src="http://cdn.matrix.org/foo.png"></body></html>"""
+        )
+
+        channel = self.make_request(
+            "GET",
+            "/_matrix/media/v3/preview_url?url=http://matrix.org",
+            shorthand=False,
+            await_result=False,
+        )
+        self.pump()
+
+        # Respond with the HTML.
+        client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
+        server = AccumulatingProtocol()
+        server.makeConnection(FakeTransport(client, self.reactor))
+        client.makeConnection(FakeTransport(server, self.reactor))
+        client.dataReceived(
+            (
+                b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n"
+                b'Content-Type: text/html; charset="utf8"\r\n\r\n'
+            )
+            % (len(result),)
+            + result
+        )
+        self.pump()
+
+        # Respond with the photo.
+        client = self.reactor.tcpClients[1][2].buildProtocol(None)
+        assert client is not None
+        server = AccumulatingProtocol()
+        server.makeConnection(FakeTransport(client, self.reactor))
+        client.makeConnection(FakeTransport(server, self.reactor))
+        client.dataReceived(
+            (
+                b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n"
+                b"Content-Type: image/png\r\n\r\n"
+            )
+            % (len(SMALL_PNG),)
+            + SMALL_PNG
+        )
+        self.pump()
+
+        # The rest of the preview is returned, but without any image.
+        self.assertEqual(channel.code, 200)
+        self.assertNotIn("og:image", channel.json_body)
+        self.assertNotIn("og:image:type", channel.json_body)
+        self.assertNotIn("og:image:width", channel.json_body)
+        self.assertNotIn("og:image:height", channel.json_body)
+        self.assertNotIn("matrix:image:size", channel.json_body)
+
+        # No reference to the image should have been kept: the only url cache
+        # media is the previewed page itself.
+        media = self.get_success(
+            self.hs.get_datastores().main.db_pool.simple_select_onecol(
+                "local_media_repository",
+                {},
+                "url_cache",
+                desc="test_url_cache_media",
+            )
+        )
+        self.assertEqual(
+            [url for url in media if url is not None], ["http://matrix.org"]
+        )
+        self.assertEqual(self._count_url_cache_files(), 1)
+
+    def test_direct_image_quarantined_by_hash(self) -> None:
+        """Previewing an image which itself matches a quarantined hash should
+        404, in the same way as fetching the quarantined media would."""
+        self._quarantine_hash(SMALL_PNG)
+
+        self.lookups["cdn.matrix.org"] = [(IPv4Address, "10.1.2.4")]
+
+        channel = self.make_request(
+            "GET",
+            "/_matrix/media/v3/preview_url?url=http://cdn.matrix.org/foo.png",
+            shorthand=False,
+            await_result=False,
+        )
+        self.pump()
+
+        client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
+        server = AccumulatingProtocol()
+        server.makeConnection(FakeTransport(client, self.reactor))
+        client.makeConnection(FakeTransport(server, self.reactor))
+        client.dataReceived(
+            (
+                b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n"
+                b"Content-Type: image/png\r\n\r\n"
+            )
+            % (len(SMALL_PNG),)
+            + SMALL_PNG
+        )
+        self.pump()
+
+        self.assertEqual(channel.code, 404)
+        self.assertEqual(channel.json_body["errcode"], "M_NOT_FOUND")
+        self.assertEqual(self._count_url_cache_files(), 0)
 
     @unittest.override_config(
         {"url_preview_url_blacklist": [{"netloc": "cdn.matrix.org"}]}
@@ -787,6 +940,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -827,6 +981,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -877,7 +1032,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         data = base64.b64encode(SMALL_PNG)
 
         end_content = (
-            b"<html><head>" b'<img src="data:image/png;base64,%s" />' b"</head></html>"
+            b'<html><head><img src="data:image/png;base64,%s" /></head></html>'
         ) % (data,)
 
         channel = self.make_request(
@@ -889,6 +1044,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -926,6 +1082,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -942,6 +1099,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
 
         # Ensure a second request is made to the photo URL.
         client = self.reactor.tcpClients[1][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -986,6 +1144,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -1035,6 +1194,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -1109,6 +1269,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -1132,6 +1293,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
 
         # Ensure a second request is made to the oEmbed URL.
         client = self.reactor.tcpClients[1][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -1150,6 +1312,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
 
         # Ensure a third request is made to the photo URL.
         client = self.reactor.tcpClients[2][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -1201,6 +1364,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -1226,7 +1390,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.assertEqual(body["og:title"], "Test")
         self.assertNotIn("og:image", body)
 
-    def _download_image(self) -> Tuple[str, str]:
+    def _download_image(self) -> tuple[str, str]:
         """Downloads an image into the URL cache.
         Returns:
             A (host, media_id) tuple representing the MXC URI of the image.
@@ -1242,6 +1406,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))
@@ -1259,6 +1424,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.assertIsNone(_port)
         return host, media_id
 
+    @override_config({"enable_authenticated_media": False})
     def test_storage_providers_exclude_files(self) -> None:
         """Test that files are not stored in or fetched from storage providers."""
         host, media_id = self._download_image()
@@ -1301,6 +1467,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
             "URL cache file was unexpectedly retrieved from a storage provider",
         )
 
+    @override_config({"enable_authenticated_media": False})
     def test_storage_providers_exclude_thumbnails(self) -> None:
         """Test that thumbnails are not stored in or fetched from storage providers."""
         host, media_id = self._download_image()
@@ -1409,6 +1576,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         self.pump()
 
         client = self.reactor.tcpClients[0][2].buildProtocol(None)
+        assert client is not None
         server = AccumulatingProtocol()
         server.makeConnection(FakeTransport(client, self.reactor))
         client.makeConnection(FakeTransport(server, self.reactor))

@@ -20,7 +20,8 @@
 #
 
 import logging
-from typing import TYPE_CHECKING, Collection, Counter, List, Tuple
+from collections import Counter
+from typing import TYPE_CHECKING, Collection
 
 from synapse.api.errors import SynapseError
 from synapse.storage.database import LoggingTransaction
@@ -39,7 +40,7 @@ class StatsController:
     def __init__(self, hs: "HomeServer", stores: Databases):
         self.stores = stores
 
-    async def get_room_db_size_estimate(self) -> List[Tuple[str, int]]:
+    async def get_room_db_size_estimate(self) -> list[tuple[str, int]]:
         """Get an estimate of the largest rooms and how much database space they
         use, in bytes.
 
@@ -91,9 +92,15 @@ class StatsController:
 
                 txn.execute(column_sql, (table,))
                 row = txn.fetchone()
-                assert row is not None
-                vals, freqs = row
 
+                # There are no stats for a table that is empty or hasn't been
+                # analyzed yet, and Postgres leaves `most_common_vals` NULL when
+                # no value is more common than the others, e.g. if every
+                # `room_id` in the table is NULL.
+                if row is None or row[0] is None:
+                    continue
+
+                vals, freqs = row
                 for room_id, freq in zip(vals, freqs):
                     room_estimates[room_id] += int(freq * table_size)
 

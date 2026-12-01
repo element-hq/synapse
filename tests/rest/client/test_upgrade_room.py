@@ -18,17 +18,17 @@
 # [This file includes modifications made by New Vector Limited]
 #
 #
-from typing import Optional
 from unittest.mock import patch
 
-from twisted.test.proto_helpers import MemoryReactor
+from twisted.internet.testing import MemoryReactor
 
-from synapse.api.constants import EventContentFields, EventTypes, RoomTypes
+from synapse.api.constants import EventContentFields, EventTypes, Membership, RoomTypes
+from synapse.api.room_versions import RoomVersions
 from synapse.config.server import DEFAULT_ROOM_VERSION
 from synapse.rest import admin
 from synapse.rest.client import login, room, room_upgrade_rest_servlet
 from synapse.server import HomeServer
-from synapse.util import Clock
+from synapse.util.clock import Clock
 
 from tests import unittest
 from tests.server import FakeChannel
@@ -56,9 +56,10 @@ class UpgradeRoomTest(unittest.HomeserverTestCase):
 
     def _upgrade_room(
         self,
-        token: Optional[str] = None,
-        room_id: Optional[str] = None,
+        token: str | None = None,
+        room_id: str | None = None,
         expire_cache: bool = True,
+        new_version: str = DEFAULT_ROOM_VERSION,
     ) -> FakeChannel:
         if expire_cache:
             # We don't want a cached response.
@@ -71,7 +72,7 @@ class UpgradeRoomTest(unittest.HomeserverTestCase):
             "POST",
             f"/_matrix/client/r0/rooms/{room_id}/upgrade",
             # This will upgrade a room to the same version, but that's fine.
-            content={"new_version": DEFAULT_ROOM_VERSION},
+            content={"new_version": new_version},
             access_token=token or self.creator_token,
         )
 
@@ -133,7 +134,9 @@ class UpgradeRoomTest(unittest.HomeserverTestCase):
             "m.room.power_levels",
             tok=self.creator_token,
         )
-        power_levels["users"][self.other] = 100
+        # In the Matrix Spec v1.16, m.room.tombstone events are MUST explicitly be
+        # higher than `state_default` per MSC4289.
+        power_levels["users"][self.other] = 150
         self.helper.send_state(
             self.room_id,
             "m.room.power_levels",
@@ -159,7 +162,9 @@ class UpgradeRoomTest(unittest.HomeserverTestCase):
             "m.room.power_levels",
             tok=self.creator_token,
         )
-        power_levels["users_default"] = 100
+        # In the Matrix Spec v1.16, m.room.tombstone events are MUST explicitly be
+        # higher than `state_default` per MSC4289.
+        power_levels["users_default"] = 150
         self.helper.send_state(
             self.room_id,
             "m.room.power_levels",
@@ -219,8 +224,8 @@ class UpgradeRoomTest(unittest.HomeserverTestCase):
             tok=self.creator_token,
         )
 
-        # Set creator's power level to the string "100" instead of the integer `100`.
-        power_levels["users"][self.creator] = "100"
+        # Set other's power level to the string "100" instead of the integer `100`.
+        power_levels["users"][self.other] = "100"
 
         # Synapse refuses to accept new stringy power level events. Bypass this by
         # neutering the validation.
@@ -251,7 +256,7 @@ class UpgradeRoomTest(unittest.HomeserverTestCase):
         )
 
         # We should now have an integer power level.
-        self.assertEqual(new_power_levels["users"][self.creator], 100, new_power_levels)
+        self.assertEqual(new_power_levels["users"][self.other], 100, new_power_levels)
 
     def test_events_field_missing(self) -> None:
         """Regression test for https://github.com/matrix-org/synapse/issues/16715."""
@@ -336,6 +341,36 @@ class UpgradeRoomTest(unittest.HomeserverTestCase):
         # The child that was removed should not be copied over.
         self.assertNotIn((EventTypes.SpaceChild, old_room_id), state_ids)
 
+    def test_rtc_slots(self) -> None:
+        """Test that MatrixRTC slots are copied over during a room upgrade (MSC4143)."""
+
+        # Prepare the room with slot events.
+        slot_content = {"application": {"type": "m.call"}}
+        for state_key in ("m.call#room", "m.call#other"):
+            self.helper.send_state(
+                self.room_id,
+                event_type=EventTypes.RtcSlot,
+                body=slot_content,
+                tok=self.creator_token,
+                state_key=state_key,
+            )
+
+        # Upgrade the room.
+        channel = self._upgrade_room()
+        self.assertEqual(200, channel.code, channel.result)
+        new_room_id = channel.json_body["replacement_room"]
+        state_ids = self.get_success(
+            self.store.get_partial_current_state_ids(new_room_id)
+        )
+
+        # Both slots should have been copied over with their content intact.
+        for state_key in ("m.call#room", "m.call#other"):
+            self.assertIn((EventTypes.RtcSlot, state_key), state_ids)
+            event = self.get_success(
+                self.store.get_event(state_ids[(EventTypes.RtcSlot, state_key)])
+            )
+            self.assertEqual(event.content, slot_content)
+
     def test_custom_room_type(self) -> None:
         """Test upgrading a room that has a custom room type set."""
         test_room_type = "com.example.my_custom_room_type"
@@ -411,3 +446,72 @@ class UpgradeRoomTest(unittest.HomeserverTestCase):
 
         channel = self._upgrade_room(expire_cache=False)
         self.assertEqual(200, channel.code, channel.result)
+
+    def test_bans(self) -> None:
+        """
+        Test that bans get copied over when upgrading a room.
+        """
+
+        users_to_ban = ["@user2:test", "@user3:test", "@user4:test"]
+        for user in users_to_ban:
+            self.helper.ban(self.room_id, self.creator, user, tok=self.creator_token)
+
+        channel = self._upgrade_room(self.creator_token)
+        self.assertEqual(200, channel.code, channel.result)
+
+        for user in users_to_ban:
+            content = self.helper.get_state(
+                self.room_id,
+                event_type=EventTypes.Member,
+                state_key=user,
+                tok=self.creator_token,
+            )
+            self.assertEqual(content[EventContentFields.MEMBERSHIP], Membership.BAN)
+
+    def test_creator_removed_from_powerlevels_v12(self) -> None:
+        """
+        Test that the creator is removed from the power levels users map when
+        upgrading to a room version with MSC4289.
+        """
+        # Create a room on room version 11, which doesn't have MSC4289.
+        room_id = self.helper.create_room_as(
+            self.creator, tok=self.creator_token, room_version="11"
+        )
+        self.helper.join(room_id, self.other, tok=self.other_token)
+
+        # Retrieve the room's current power levels.
+        old_power_level_event = self.get_success(
+            self.hs.get_storage_controllers().state.get_current_state_event(
+                room_id, "m.room.power_levels", ""
+            )
+        )
+        assert old_power_level_event is not None
+
+        # The creator should be in the users map with power level 100.
+        self.assertEqual(old_power_level_event.content["users"][self.creator], 100)
+
+        # Upgrade the room to version 12, which has MSC4289.
+        channel = self._upgrade_room(
+            room_id=room_id, new_version=RoomVersions.V12.identifier
+        )
+        self.assertEqual(200, channel.code, channel.result)
+
+        # Extract the new room ID.
+        new_room_id = channel.json_body["replacement_room"]
+
+        # Fetch the new room's power level event.
+        new_power_levels = self.helper.get_state(
+            new_room_id,
+            "m.room.power_levels",
+            tok=self.creator_token,
+        )
+
+        # The creator should no longer be in the users map.
+        self.assertNotIn(self.creator, new_power_levels["users"])
+
+        # The creator should still be in the old power levels event with power
+        # level 100.
+        #
+        # This is a regression test where previously Synapse would accidentally
+        # mutate the old power levels event.
+        self.assertEqual(old_power_level_event.content["users"][self.creator], 100)

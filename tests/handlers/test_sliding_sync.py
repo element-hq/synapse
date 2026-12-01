@@ -18,39 +18,43 @@
 #
 #
 import logging
-from copy import deepcopy
-from typing import Dict, List, Optional
-from unittest.mock import patch
+from typing import AbstractSet
 
-from parameterized import parameterized
+import attr
+from parameterized import parameterized, parameterized_class
 
-from twisted.test.proto_helpers import MemoryReactor
+from twisted.internet.testing import MemoryReactor
 
 from synapse.api.constants import (
-    AccountDataTypes,
-    EventContentFields,
     EventTypes,
     JoinRules,
     Membership,
-    RoomTypes,
 )
 from synapse.api.room_versions import RoomVersions
-from synapse.events import StrippedStateEvent, make_event_from_dict
-from synapse.events.snapshot import EventContext
 from synapse.handlers.sliding_sync import (
+    MAX_NUMBER_PREVIOUS_STATE_KEYS_TO_REMEMBER,
+    RoomsForUserType,
     RoomSyncConfig,
     StateValues,
-    _RoomMembershipForUser,
+    _required_state_changes,
+    _RequiredStateChangesReturn,
 )
 from synapse.rest import admin
 from synapse.rest.client import knock, login, room
 from synapse.server import HomeServer
 from synapse.storage.util.id_generators import MultiWriterIdGenerator
-from synapse.types import JsonDict, StreamToken, UserID
-from synapse.types.handlers import SlidingSyncConfig
-from synapse.util import Clock
+from synapse.types import JsonDict, StateMap, StreamToken, UserID, create_requester
+from synapse.types.handlers.sliding_sync import (
+    PerConnectionState,
+    SlidingSyncConfig,
+)
+from synapse.types.state import StateFilter
+from synapse.util.clock import Clock
 
+from tests import unittest
 from tests.replication._base import BaseMultiWorkerStreamTestCase
+from tests.rest.client.sliding_sync.test_sliding_sync import SlidingSyncBase
+from tests.test_utils.event_injection import create_event
 from tests.unittest import HomeserverTestCase, TestCase
 
 logger = logging.getLogger(__name__)
@@ -61,7 +65,7 @@ class RoomSyncConfigTestCase(TestCase):
         self,
         actual: RoomSyncConfig,
         expected: RoomSyncConfig,
-        message_prefix: Optional[str] = None,
+        message_prefix: str | None = None,
     ) -> None:
         self.assertEqual(actual.timeline_limit, expected.timeline_limit, message_prefix)
 
@@ -566,30 +570,146 @@ class RoomSyncConfigTestCase(TestCase):
         """
         Combine A into B and B into A to make sure we get the same result.
         """
-        # Since we're mutating these in place, make a copy for each of our trials
-        room_sync_config_a = deepcopy(a)
-        room_sync_config_b = deepcopy(b)
+        combined_config = a.combine_room_sync_config(b)
+        self._assert_room_config_equal(combined_config, expected, "B into A")
 
-        # Combine B into A
-        room_sync_config_a.combine_room_sync_config(room_sync_config_b)
+        combined_config = a.combine_room_sync_config(b)
+        self._assert_room_config_equal(combined_config, expected, "A into B")
 
-        self._assert_room_config_equal(room_sync_config_a, expected, "B into A")
+    @parameterized.expand(
+        [
+            (
+                "same",
+                RoomSyncConfig(
+                    timeline_limit=10,
+                    required_state_map={EventTypes.Name: {""}},
+                ),
+                RoomSyncConfig(
+                    timeline_limit=10,
+                    required_state_map={EventTypes.Name: {""}},
+                ),
+                False,
+            ),
+            (
+                "higher_timeline_limit",
+                RoomSyncConfig(
+                    timeline_limit=11,
+                    required_state_map={EventTypes.Name: {""}},
+                ),
+                RoomSyncConfig(
+                    timeline_limit=10,
+                    required_state_map={EventTypes.Name: {""}},
+                ),
+                True,
+            ),
+            (
+                "lower_timeline_limit",
+                RoomSyncConfig(
+                    timeline_limit=9,
+                    required_state_map={EventTypes.Name: {""}},
+                ),
+                RoomSyncConfig(
+                    timeline_limit=10,
+                    required_state_map={EventTypes.Name: {""}},
+                ),
+                False,
+            ),
+            (
+                "more_required_state",
+                RoomSyncConfig(
+                    timeline_limit=10,
+                    required_state_map={
+                        EventTypes.Name: {""},
+                        EventTypes.Member: {"@foo"},
+                    },
+                ),
+                RoomSyncConfig(
+                    timeline_limit=10,
+                    required_state_map={EventTypes.Name: {""}},
+                ),
+                True,
+            ),
+            (
+                "less_required_state",
+                RoomSyncConfig(
+                    timeline_limit=10,
+                    required_state_map={EventTypes.Name: {""}},
+                ),
+                RoomSyncConfig(
+                    timeline_limit=10,
+                    required_state_map={
+                        EventTypes.Name: {""},
+                        EventTypes.Member: {"@foo"},
+                    },
+                ),
+                False,
+            ),
+            (
+                "required_state_covered_by_wildcard",
+                RoomSyncConfig(
+                    timeline_limit=10,
+                    required_state_map={EventTypes.Member: {"@foo"}},
+                ),
+                RoomSyncConfig(
+                    timeline_limit=10,
+                    required_state_map={EventTypes.Member: {StateValues.WILDCARD}},
+                ),
+                False,
+            ),
+            (
+                "sticky_events_only",
+                RoomSyncConfig(
+                    timeline_limit=10,
+                    required_state_map={EventTypes.Name: {""}},
+                    sticky_events=True,
+                ),
+                RoomSyncConfig(
+                    timeline_limit=10,
+                    required_state_map={EventTypes.Name: {""}},
+                ),
+                False,
+            ),
+        ]
+    )
+    def test_requests_more_than(
+        self,
+        _test_label: str,
+        requested: RoomSyncConfig,
+        previous: RoomSyncConfig,
+        expected: bool,
+    ) -> None:
+        """
+        Test that `requested.requests_more_than(previous)` only reports an expansion
+        when `requested` asks for more timeline or state than `previous`.
+        """
+        self.assertEqual(requested.requests_more_than(previous), expected)
 
-        # Since we're mutating these in place, make a copy for each of our trials
-        room_sync_config_a = deepcopy(a)
-        room_sync_config_b = deepcopy(b)
 
-        # Combine A into B
-        room_sync_config_b.combine_room_sync_config(room_sync_config_a)
-
-        self._assert_room_config_equal(room_sync_config_b, expected, "A into B")
-
-
-class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
+# FIXME: This can be removed once we bump `SCHEMA_COMPAT_VERSION` and run the
+# foreground update for
+# `sliding_sync_joined_rooms`/`sliding_sync_membership_snapshots` (tracked by
+# https://github.com/element-hq/synapse/issues/17623)
+@parameterized_class(
+    ("use_new_tables",),
+    [
+        (True,),
+        (False,),
+    ],
+    class_name_func=lambda cls,
+    num,
+    params_dict: f"{cls.__name__}_{'new' if params_dict['use_new_tables'] else 'fallback'}",
+)
+class ComputeInterestedRoomsTestCase(SlidingSyncBase):
     """
-    Tests Sliding Sync handler `get_room_membership_for_user_at_to_token()` to make sure it returns
+    Tests Sliding Sync handler `compute_interested_rooms()` to make sure it returns
     the correct list of rooms IDs.
     """
+
+    # FIXME: We should refactor these tests to run against `compute_interested_rooms(...)`
+    # instead of just `get_room_membership_for_user_at_to_token(...)` which is only used
+    # in the fallback path (`_compute_interested_rooms_fallback(...)`). These scenarios do
+    # well to stress that logic and we shouldn't remove them just because we're removing
+    # the fallback path (tracked by https://github.com/element-hq/synapse/issues/17623).
 
     servlets = [
         admin.register_servlets,
@@ -609,6 +729,11 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
         self.store = self.hs.get_datastores().main
         self.event_sources = hs.get_event_sources()
         self.storage_controllers = hs.get_storage_controllers()
+        persistence = self.hs.get_storage_controllers().persistence
+        assert persistence is not None
+        self.persistence = persistence
+
+        super().prepare(reactor, clock, hs)
 
     def test_no_rooms(self) -> None:
         """
@@ -619,15 +744,28 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
 
         now_token = self.event_sources.get_current_token()
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=now_token,
                 to_token=now_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
 
-        self.assertEqual(room_id_results.keys(), set())
+        self.assertIncludes(room_id_results, set(), exact=True)
 
     def test_get_newly_joined_room(self) -> None:
         """
@@ -646,26 +784,48 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
 
         after_room_token = self.event_sources.get_current_token()
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=before_room_token,
                 to_token=after_room_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
 
-        self.assertEqual(room_id_results.keys(), {room_id})
+        self.assertIncludes(
+            room_id_results,
+            {room_id},
+            exact=True,
+        )
         # It should be pointing to the join event (latest membership event in the
         # from/to range)
         self.assertEqual(
-            room_id_results[room_id].event_id,
+            interested_rooms.room_membership_for_user_map[room_id].event_id,
             join_response["event_id"],
         )
-        self.assertEqual(room_id_results[room_id].membership, Membership.JOIN)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[room_id].membership,
+            Membership.JOIN,
+        )
         # We should be considered `newly_joined` because we joined during the token
         # range
-        self.assertEqual(room_id_results[room_id].newly_joined, True)
-        self.assertEqual(room_id_results[room_id].newly_left, False)
+        self.assertTrue(room_id in newly_joined)
+        self.assertTrue(room_id not in newly_left)
 
     def test_get_already_joined_room(self) -> None:
         """
@@ -681,25 +841,43 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
 
         after_room_token = self.event_sources.get_current_token()
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=after_room_token,
                 to_token=after_room_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
 
-        self.assertEqual(room_id_results.keys(), {room_id})
+        self.assertIncludes(room_id_results, {room_id}, exact=True)
         # It should be pointing to the join event (latest membership event in the
         # from/to range)
         self.assertEqual(
-            room_id_results[room_id].event_id,
+            interested_rooms.room_membership_for_user_map[room_id].event_id,
             join_response["event_id"],
         )
-        self.assertEqual(room_id_results[room_id].membership, Membership.JOIN)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[room_id].membership,
+            Membership.JOIN,
+        )
         # We should *NOT* be `newly_joined` because we joined before the token range
-        self.assertEqual(room_id_results[room_id].newly_joined, False)
-        self.assertEqual(room_id_results[room_id].newly_left, False)
+        self.assertTrue(room_id not in newly_joined)
+        self.assertTrue(room_id not in newly_left)
 
     def test_get_invited_banned_knocked_room(self) -> None:
         """
@@ -755,48 +933,73 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
 
         after_room_token = self.event_sources.get_current_token()
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=before_room_token,
                 to_token=after_room_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
 
         # Ensure that the invited, ban, and knock rooms show up
-        self.assertEqual(
-            room_id_results.keys(),
+        self.assertIncludes(
+            room_id_results,
             {
                 invited_room_id,
                 ban_room_id,
                 knock_room_id,
             },
+            exact=True,
         )
         # It should be pointing to the the respective membership event (latest
         # membership event in the from/to range)
         self.assertEqual(
-            room_id_results[invited_room_id].event_id,
+            interested_rooms.room_membership_for_user_map[invited_room_id].event_id,
             invite_response["event_id"],
         )
-        self.assertEqual(room_id_results[invited_room_id].membership, Membership.INVITE)
-        self.assertEqual(room_id_results[invited_room_id].newly_joined, False)
-        self.assertEqual(room_id_results[invited_room_id].newly_left, False)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[invited_room_id].membership,
+            Membership.INVITE,
+        )
+        self.assertTrue(invited_room_id not in newly_joined)
+        self.assertTrue(invited_room_id not in newly_left)
 
         self.assertEqual(
-            room_id_results[ban_room_id].event_id,
+            interested_rooms.room_membership_for_user_map[ban_room_id].event_id,
             ban_response["event_id"],
         )
-        self.assertEqual(room_id_results[ban_room_id].membership, Membership.BAN)
-        self.assertEqual(room_id_results[ban_room_id].newly_joined, False)
-        self.assertEqual(room_id_results[ban_room_id].newly_left, False)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[ban_room_id].membership,
+            Membership.BAN,
+        )
+        self.assertTrue(ban_room_id not in newly_joined)
+        self.assertTrue(ban_room_id not in newly_left)
 
         self.assertEqual(
-            room_id_results[knock_room_id].event_id,
+            interested_rooms.room_membership_for_user_map[knock_room_id].event_id,
             knock_room_membership_state_event.event_id,
         )
-        self.assertEqual(room_id_results[knock_room_id].membership, Membership.KNOCK)
-        self.assertEqual(room_id_results[knock_room_id].newly_joined, False)
-        self.assertEqual(room_id_results[knock_room_id].newly_left, False)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[knock_room_id].membership,
+            Membership.KNOCK,
+        )
+        self.assertTrue(knock_room_id not in newly_joined)
+        self.assertTrue(knock_room_id not in newly_left)
 
     def test_get_kicked_room(self) -> None:
         """
@@ -827,27 +1030,47 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
 
         after_kick_token = self.event_sources.get_current_token()
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=after_kick_token,
                 to_token=after_kick_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
 
         # The kicked room should show up
-        self.assertEqual(room_id_results.keys(), {kick_room_id})
+        self.assertIncludes(room_id_results, {kick_room_id}, exact=True)
         # It should be pointing to the latest membership event in the from/to range
         self.assertEqual(
-            room_id_results[kick_room_id].event_id,
+            interested_rooms.room_membership_for_user_map[kick_room_id].event_id,
             kick_response["event_id"],
         )
-        self.assertEqual(room_id_results[kick_room_id].membership, Membership.LEAVE)
-        self.assertNotEqual(room_id_results[kick_room_id].sender, user1_id)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[kick_room_id].membership,
+            Membership.LEAVE,
+        )
+        self.assertNotEqual(
+            interested_rooms.room_membership_for_user_map[kick_room_id].sender, user1_id
+        )
         # We should *NOT* be `newly_joined` because we were not joined at the the time
         # of the `to_token`.
-        self.assertEqual(room_id_results[kick_room_id].newly_joined, False)
-        self.assertEqual(room_id_results[kick_room_id].newly_left, False)
+        self.assertTrue(kick_room_id not in newly_joined)
+        self.assertTrue(kick_room_id not in newly_left)
 
     def test_forgotten_rooms(self) -> None:
         """
@@ -920,16 +1143,29 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
         )
         self.assertEqual(channel.code, 200, channel.result)
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=before_room_forgets,
                 to_token=before_room_forgets,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
 
         # We shouldn't see the room because it was forgotten
-        self.assertEqual(room_id_results.keys(), set())
+        self.assertIncludes(room_id_results, set(), exact=True)
 
     def test_newly_left_rooms(self) -> None:
         """
@@ -940,7 +1176,7 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
 
         # Leave before we calculate the `from_token`
         room_id1 = self.helper.create_room_as(user1_id, tok=user1_tok)
-        leave_response1 = self.helper.leave(room_id1, user1_id, tok=user1_tok)
+        _leave_response1 = self.helper.leave(room_id1, user1_id, tok=user1_tok)
 
         after_room1_token = self.event_sources.get_current_token()
 
@@ -950,34 +1186,55 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
 
         after_room2_token = self.event_sources.get_current_token()
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=after_room1_token,
                 to_token=after_room2_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
 
-        self.assertEqual(room_id_results.keys(), {room_id1, room_id2})
-
-        self.assertEqual(
-            room_id_results[room_id1].event_id,
-            leave_response1["event_id"],
+        # `room_id1` should not show up because it was left before the token range.
+        # `room_id2` should show up because it is `newly_left` within the token range.
+        self.assertIncludes(
+            room_id_results,
+            {room_id2},
+            exact=True,
+            message="Corresponding map to disambiguate the opaque room IDs: "
+            + str(
+                {
+                    "room_id1": room_id1,
+                    "room_id2": room_id2,
+                }
+            ),
         )
-        self.assertEqual(room_id_results[room_id1].membership, Membership.LEAVE)
-        # We should *NOT* be `newly_joined` or `newly_left` because that happened before
-        # the from/to range
-        self.assertEqual(room_id_results[room_id1].newly_joined, False)
-        self.assertEqual(room_id_results[room_id1].newly_left, False)
 
         self.assertEqual(
-            room_id_results[room_id2].event_id,
+            interested_rooms.room_membership_for_user_map[room_id2].event_id,
             leave_response2["event_id"],
         )
-        self.assertEqual(room_id_results[room_id2].membership, Membership.LEAVE)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[room_id2].membership,
+            Membership.LEAVE,
+        )
         # We should *NOT* be `newly_joined` because we are instead `newly_left`
-        self.assertEqual(room_id_results[room_id2].newly_joined, False)
-        self.assertEqual(room_id_results[room_id2].newly_left, True)
+        self.assertTrue(room_id2 not in newly_joined)
+        self.assertTrue(room_id2 in newly_left)
 
     def test_no_joins_after_to_token(self) -> None:
         """
@@ -1000,24 +1257,42 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
         room_id2 = self.helper.create_room_as(user2_id, tok=user2_tok)
         self.helper.join(room_id2, user1_id, tok=user1_tok)
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=before_room1_token,
                 to_token=after_room1_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
 
-        self.assertEqual(room_id_results.keys(), {room_id1})
+        self.assertIncludes(room_id_results, {room_id1}, exact=True)
         # It should be pointing to the latest membership event in the from/to range
         self.assertEqual(
-            room_id_results[room_id1].event_id,
+            interested_rooms.room_membership_for_user_map[room_id1].event_id,
             join_response1["event_id"],
         )
-        self.assertEqual(room_id_results[room_id1].membership, Membership.JOIN)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[room_id1].membership,
+            Membership.JOIN,
+        )
         # We should be `newly_joined` because we joined during the token range
-        self.assertEqual(room_id_results[room_id1].newly_joined, True)
-        self.assertEqual(room_id_results[room_id1].newly_left, False)
+        self.assertTrue(room_id1 in newly_joined)
+        self.assertTrue(room_id1 not in newly_left)
 
     def test_join_during_range_and_left_room_after_to_token(self) -> None:
         """
@@ -1040,20 +1315,35 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
         # Leave the room after we already have our tokens
         leave_response = self.helper.leave(room_id1, user1_id, tok=user1_tok)
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=before_room1_token,
                 to_token=after_room1_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
 
         # We should still see the room because we were joined during the
         # from_token/to_token time period.
-        self.assertEqual(room_id_results.keys(), {room_id1})
+        self.assertIncludes(room_id_results, {room_id1}, exact=True)
         # It should be pointing to the latest membership event in the from/to range
         self.assertEqual(
-            room_id_results[room_id1].event_id,
+            interested_rooms.room_membership_for_user_map[room_id1].event_id,
             join_response["event_id"],
             "Corresponding map to disambiguate the opaque event IDs: "
             + str(
@@ -1063,10 +1353,13 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
                 }
             ),
         )
-        self.assertEqual(room_id_results[room_id1].membership, Membership.JOIN)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[room_id1].membership,
+            Membership.JOIN,
+        )
         # We should be `newly_joined` because we joined during the token range
-        self.assertEqual(room_id_results[room_id1].newly_joined, True)
-        self.assertEqual(room_id_results[room_id1].newly_left, False)
+        self.assertTrue(room_id1 in newly_joined)
+        self.assertTrue(room_id1 not in newly_left)
 
     def test_join_before_range_and_left_room_after_to_token(self) -> None:
         """
@@ -1087,19 +1380,34 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
         # Leave the room after we already have our tokens
         leave_response = self.helper.leave(room_id1, user1_id, tok=user1_tok)
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=after_room1_token,
                 to_token=after_room1_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
 
         # We should still see the room because we were joined before the `from_token`
-        self.assertEqual(room_id_results.keys(), {room_id1})
+        self.assertIncludes(room_id_results, {room_id1}, exact=True)
         # It should be pointing to the latest membership event in the from/to range
         self.assertEqual(
-            room_id_results[room_id1].event_id,
+            interested_rooms.room_membership_for_user_map[room_id1].event_id,
             join_response["event_id"],
             "Corresponding map to disambiguate the opaque event IDs: "
             + str(
@@ -1109,10 +1417,13 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
                 }
             ),
         )
-        self.assertEqual(room_id_results[room_id1].membership, Membership.JOIN)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[room_id1].membership,
+            Membership.JOIN,
+        )
         # We should *NOT* be `newly_joined` because we joined before the token range
-        self.assertEqual(room_id_results[room_id1].newly_joined, False)
-        self.assertEqual(room_id_results[room_id1].newly_left, False)
+        self.assertTrue(room_id1 not in newly_joined)
+        self.assertTrue(room_id1 not in newly_left)
 
     def test_kicked_before_range_and_left_after_to_token(self) -> None:
         """
@@ -1151,19 +1462,34 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
         join_response2 = self.helper.join(kick_room_id, user1_id, tok=user1_tok)
         leave_response = self.helper.leave(kick_room_id, user1_id, tok=user1_tok)
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=after_kick_token,
                 to_token=after_kick_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
 
         # We shouldn't see the room because it was forgotten
-        self.assertEqual(room_id_results.keys(), {kick_room_id})
+        self.assertIncludes(room_id_results, {kick_room_id}, exact=True)
         # It should be pointing to the latest membership event in the from/to range
         self.assertEqual(
-            room_id_results[kick_room_id].event_id,
+            interested_rooms.room_membership_for_user_map[kick_room_id].event_id,
             kick_response["event_id"],
             "Corresponding map to disambiguate the opaque event IDs: "
             + str(
@@ -1175,11 +1501,16 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
                 }
             ),
         )
-        self.assertEqual(room_id_results[kick_room_id].membership, Membership.LEAVE)
-        self.assertNotEqual(room_id_results[kick_room_id].sender, user1_id)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[kick_room_id].membership,
+            Membership.LEAVE,
+        )
+        self.assertNotEqual(
+            interested_rooms.room_membership_for_user_map[kick_room_id].sender, user1_id
+        )
         # We should *NOT* be `newly_joined` because we were kicked
-        self.assertEqual(room_id_results[kick_room_id].newly_joined, False)
-        self.assertEqual(room_id_results[kick_room_id].newly_left, False)
+        self.assertTrue(kick_room_id not in newly_joined)
+        self.assertTrue(kick_room_id not in newly_left)
 
     def test_newly_left_during_range_and_join_leave_after_to_token(self) -> None:
         """
@@ -1207,19 +1538,34 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
         join_response2 = self.helper.join(room_id1, user1_id, tok=user1_tok)
         leave_response2 = self.helper.leave(room_id1, user1_id, tok=user1_tok)
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=before_room1_token,
                 to_token=after_room1_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
 
         # Room should still show up because it's newly_left during the from/to range
-        self.assertEqual(room_id_results.keys(), {room_id1})
+        self.assertIncludes(room_id_results, {room_id1}, exact=True)
         # It should be pointing to the latest membership event in the from/to range
         self.assertEqual(
-            room_id_results[room_id1].event_id,
+            interested_rooms.room_membership_for_user_map[room_id1].event_id,
             leave_response1["event_id"],
             "Corresponding map to disambiguate the opaque event IDs: "
             + str(
@@ -1231,11 +1577,14 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
                 }
             ),
         )
-        self.assertEqual(room_id_results[room_id1].membership, Membership.LEAVE)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[room_id1].membership,
+            Membership.LEAVE,
+        )
         # We should *NOT* be `newly_joined` because we are actually `newly_left` during
         # the token range
-        self.assertEqual(room_id_results[room_id1].newly_joined, False)
-        self.assertEqual(room_id_results[room_id1].newly_left, True)
+        self.assertTrue(room_id1 not in newly_joined)
+        self.assertTrue(room_id1 in newly_left)
 
     def test_newly_left_during_range_and_join_after_to_token(self) -> None:
         """
@@ -1262,19 +1611,34 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
         # Join the room after we already have our tokens
         join_response2 = self.helper.join(room_id1, user1_id, tok=user1_tok)
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=before_room1_token,
                 to_token=after_room1_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
 
         # Room should still show up because it's newly_left during the from/to range
-        self.assertEqual(room_id_results.keys(), {room_id1})
+        self.assertIncludes(room_id_results, {room_id1}, exact=True)
         # It should be pointing to the latest membership event in the from/to range
         self.assertEqual(
-            room_id_results[room_id1].event_id,
+            interested_rooms.room_membership_for_user_map[room_id1].event_id,
             leave_response1["event_id"],
             "Corresponding map to disambiguate the opaque event IDs: "
             + str(
@@ -1285,11 +1649,14 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
                 }
             ),
         )
-        self.assertEqual(room_id_results[room_id1].membership, Membership.LEAVE)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[room_id1].membership,
+            Membership.LEAVE,
+        )
         # We should *NOT* be `newly_joined` because we are actually `newly_left` during
         # the token range
-        self.assertEqual(room_id_results[room_id1].newly_joined, False)
-        self.assertEqual(room_id_results[room_id1].newly_left, True)
+        self.assertTrue(room_id1 not in newly_joined)
+        self.assertTrue(room_id1 in newly_left)
 
     def test_no_from_token(self) -> None:
         """
@@ -1314,47 +1681,53 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
 
         # Join and leave the room2 before the `to_token`
         self.helper.join(room_id2, user1_id, tok=user1_tok)
-        leave_response2 = self.helper.leave(room_id2, user1_id, tok=user1_tok)
+        _leave_response2 = self.helper.leave(room_id2, user1_id, tok=user1_tok)
 
         after_room1_token = self.event_sources.get_current_token()
 
         # Join the room2 after we already have our tokens
         self.helper.join(room_id2, user1_id, tok=user1_tok)
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=None,
                 to_token=after_room1_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
 
         # Only rooms we were joined to before the `to_token` should show up
-        self.assertEqual(room_id_results.keys(), {room_id1, room_id2})
+        self.assertIncludes(room_id_results, {room_id1}, exact=True)
 
         # Room1
         # It should be pointing to the latest membership event in the from/to range
         self.assertEqual(
-            room_id_results[room_id1].event_id,
+            interested_rooms.room_membership_for_user_map[room_id1].event_id,
             join_response1["event_id"],
         )
-        self.assertEqual(room_id_results[room_id1].membership, Membership.JOIN)
-        # We should *NOT* be `newly_joined`/`newly_left` because there is no
-        # `from_token` to define a "live" range to compare against
-        self.assertEqual(room_id_results[room_id1].newly_joined, False)
-        self.assertEqual(room_id_results[room_id1].newly_left, False)
-
-        # Room2
-        # It should be pointing to the latest membership event in the from/to range
         self.assertEqual(
-            room_id_results[room_id2].event_id,
-            leave_response2["event_id"],
+            interested_rooms.room_membership_for_user_map[room_id1].membership,
+            Membership.JOIN,
         )
-        self.assertEqual(room_id_results[room_id2].membership, Membership.LEAVE)
         # We should *NOT* be `newly_joined`/`newly_left` because there is no
         # `from_token` to define a "live" range to compare against
-        self.assertEqual(room_id_results[room_id2].newly_joined, False)
-        self.assertEqual(room_id_results[room_id2].newly_left, False)
+        self.assertTrue(room_id1 not in newly_joined)
+        self.assertTrue(room_id1 not in newly_left)
 
     def test_from_token_ahead_of_to_token(self) -> None:
         """
@@ -1378,7 +1751,7 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
 
         # Join and leave the room2 before `to_token`
         _join_room2_response1 = self.helper.join(room_id2, user1_id, tok=user1_tok)
-        leave_room2_response1 = self.helper.leave(room_id2, user1_id, tok=user1_tok)
+        _leave_room2_response1 = self.helper.leave(room_id2, user1_id, tok=user1_tok)
 
         # Note: These are purposely swapped. The `from_token` should come after
         # the `to_token` in this test
@@ -1403,54 +1776,69 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
         # Join the room4 after we already have our tokens
         self.helper.join(room_id4, user1_id, tok=user1_tok)
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=from_token,
                 to_token=to_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
 
         # In the "current" state snapshot, we're joined to all of the rooms but in the
         # from/to token range...
         self.assertIncludes(
-            room_id_results.keys(),
+            room_id_results,
             {
                 # Included because we were joined before both tokens
                 room_id1,
-                # Included because we had membership before the to_token
-                room_id2,
+                # Excluded because we left before the `from_token` and `to_token`
+                # room_id2,
                 # Excluded because we joined after the `to_token`
                 # room_id3,
                 # Excluded because we joined after the `to_token`
                 # room_id4,
             },
             exact=True,
+            message="Corresponding map to disambiguate the opaque room IDs: "
+            + str(
+                {
+                    "room_id1": room_id1,
+                    "room_id2": room_id2,
+                    "room_id3": room_id3,
+                    "room_id4": room_id4,
+                }
+            ),
         )
 
         # Room1
         # It should be pointing to the latest membership event in the from/to range
         self.assertEqual(
-            room_id_results[room_id1].event_id,
+            interested_rooms.room_membership_for_user_map[room_id1].event_id,
             join_room1_response1["event_id"],
         )
-        self.assertEqual(room_id_results[room_id1].membership, Membership.JOIN)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[room_id1].membership,
+            Membership.JOIN,
+        )
         # We should *NOT* be `newly_joined`/`newly_left` because we joined `room1`
         # before either of the tokens
-        self.assertEqual(room_id_results[room_id1].newly_joined, False)
-        self.assertEqual(room_id_results[room_id1].newly_left, False)
-
-        # Room2
-        # It should be pointing to the latest membership event in the from/to range
-        self.assertEqual(
-            room_id_results[room_id2].event_id,
-            leave_room2_response1["event_id"],
-        )
-        self.assertEqual(room_id_results[room_id2].membership, Membership.LEAVE)
-        # We should *NOT* be `newly_joined`/`newly_left` because we joined and left
-        # `room1` before either of the tokens
-        self.assertEqual(room_id_results[room_id2].newly_joined, False)
-        self.assertEqual(room_id_results[room_id2].newly_left, False)
+        self.assertTrue(room_id1 not in newly_joined)
+        self.assertTrue(room_id1 not in newly_left)
 
     def test_leave_before_range_and_join_leave_after_to_token(self) -> None:
         """
@@ -1468,7 +1856,7 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
         room_id1 = self.helper.create_room_as(user2_id, tok=user2_tok, is_public=True)
         # Join and leave the room before the from/to range
         self.helper.join(room_id1, user1_id, tok=user1_tok)
-        leave_response = self.helper.leave(room_id1, user1_id, tok=user1_tok)
+        self.helper.leave(room_id1, user1_id, tok=user1_tok)
 
         after_room1_token = self.event_sources.get_current_token()
 
@@ -1476,25 +1864,28 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
         self.helper.join(room_id1, user1_id, tok=user1_tok)
         self.helper.leave(room_id1, user1_id, tok=user1_tok)
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=after_room1_token,
                 to_token=after_room1_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
 
-        self.assertEqual(room_id_results.keys(), {room_id1})
-        # It should be pointing to the latest membership event in the from/to range
-        self.assertEqual(
-            room_id_results[room_id1].event_id,
-            leave_response["event_id"],
-        )
-        self.assertEqual(room_id_results[room_id1].membership, Membership.LEAVE)
-        # We should *NOT* be `newly_joined`/`newly_left` because we joined and left
-        # `room1` before either of the tokens
-        self.assertEqual(room_id_results[room_id1].newly_joined, False)
-        self.assertEqual(room_id_results[room_id1].newly_left, False)
+        self.assertIncludes(room_id_results, set(), exact=True)
 
     def test_leave_before_range_and_join_after_to_token(self) -> None:
         """
@@ -1512,32 +1903,35 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
         room_id1 = self.helper.create_room_as(user2_id, tok=user2_tok, is_public=True)
         # Join and leave the room before the from/to range
         self.helper.join(room_id1, user1_id, tok=user1_tok)
-        leave_response = self.helper.leave(room_id1, user1_id, tok=user1_tok)
+        self.helper.leave(room_id1, user1_id, tok=user1_tok)
 
         after_room1_token = self.event_sources.get_current_token()
 
         # Join the room after we already have our tokens
         self.helper.join(room_id1, user1_id, tok=user1_tok)
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=after_room1_token,
                 to_token=after_room1_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
 
-        self.assertEqual(room_id_results.keys(), {room_id1})
-        # It should be pointing to the latest membership event in the from/to range
-        self.assertEqual(
-            room_id_results[room_id1].event_id,
-            leave_response["event_id"],
-        )
-        self.assertEqual(room_id_results[room_id1].membership, Membership.LEAVE)
-        # We should *NOT* be `newly_joined`/`newly_left` because we joined and left
-        # `room1` before either of the tokens
-        self.assertEqual(room_id_results[room_id1].newly_joined, False)
-        self.assertEqual(room_id_results[room_id1].newly_left, False)
+        self.assertIncludes(room_id_results, set(), exact=True)
 
     def test_join_leave_multiple_times_during_range_and_after_to_token(
         self,
@@ -1569,19 +1963,34 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
         join_response3 = self.helper.join(room_id1, user1_id, tok=user1_tok)
         leave_response3 = self.helper.leave(room_id1, user1_id, tok=user1_tok)
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=before_room1_token,
                 to_token=after_room1_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
 
         # Room should show up because it was newly_left and joined during the from/to range
-        self.assertEqual(room_id_results.keys(), {room_id1})
+        self.assertIncludes(room_id_results, {room_id1}, exact=True)
         # It should be pointing to the latest membership event in the from/to range
         self.assertEqual(
-            room_id_results[room_id1].event_id,
+            interested_rooms.room_membership_for_user_map[room_id1].event_id,
             join_response2["event_id"],
             "Corresponding map to disambiguate the opaque event IDs: "
             + str(
@@ -1595,12 +2004,15 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
                 }
             ),
         )
-        self.assertEqual(room_id_results[room_id1].membership, Membership.JOIN)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[room_id1].membership,
+            Membership.JOIN,
+        )
         # We should be `newly_joined` because we joined during the token range
-        self.assertEqual(room_id_results[room_id1].newly_joined, True)
+        self.assertTrue(room_id1 in newly_joined)
         # We should *NOT* be `newly_left` because we joined during the token range and
         # was still joined at the end of the range
-        self.assertEqual(room_id_results[room_id1].newly_left, False)
+        self.assertTrue(room_id1 not in newly_left)
 
     def test_join_leave_multiple_times_before_range_and_after_to_token(
         self,
@@ -1631,19 +2043,34 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
         join_response3 = self.helper.join(room_id1, user1_id, tok=user1_tok)
         leave_response3 = self.helper.leave(room_id1, user1_id, tok=user1_tok)
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=after_room1_token,
                 to_token=after_room1_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
 
         # Room should show up because we were joined before the from/to range
-        self.assertEqual(room_id_results.keys(), {room_id1})
+        self.assertIncludes(room_id_results, {room_id1}, exact=True)
         # It should be pointing to the latest membership event in the from/to range
         self.assertEqual(
-            room_id_results[room_id1].event_id,
+            interested_rooms.room_membership_for_user_map[room_id1].event_id,
             join_response2["event_id"],
             "Corresponding map to disambiguate the opaque event IDs: "
             + str(
@@ -1657,10 +2084,13 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
                 }
             ),
         )
-        self.assertEqual(room_id_results[room_id1].membership, Membership.JOIN)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[room_id1].membership,
+            Membership.JOIN,
+        )
         # We should *NOT* be `newly_joined` because we joined before the token range
-        self.assertEqual(room_id_results[room_id1].newly_joined, False)
-        self.assertEqual(room_id_results[room_id1].newly_left, False)
+        self.assertTrue(room_id1 not in newly_joined)
+        self.assertTrue(room_id1 not in newly_left)
 
     def test_invite_before_range_and_join_leave_after_to_token(
         self,
@@ -1690,19 +2120,34 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
         join_respsonse = self.helper.join(room_id1, user1_id, tok=user1_tok)
         leave_response = self.helper.leave(room_id1, user1_id, tok=user1_tok)
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=after_room1_token,
                 to_token=after_room1_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
 
         # Room should show up because we were invited before the from/to range
-        self.assertEqual(room_id_results.keys(), {room_id1})
+        self.assertIncludes(room_id_results, {room_id1}, exact=True)
         # It should be pointing to the latest membership event in the from/to range
         self.assertEqual(
-            room_id_results[room_id1].event_id,
+            interested_rooms.room_membership_for_user_map[room_id1].event_id,
             invite_response["event_id"],
             "Corresponding map to disambiguate the opaque event IDs: "
             + str(
@@ -1713,11 +2158,14 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
                 }
             ),
         )
-        self.assertEqual(room_id_results[room_id1].membership, Membership.INVITE)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[room_id1].membership,
+            Membership.INVITE,
+        )
         # We should *NOT* be `newly_joined` because we were only invited before the
         # token range
-        self.assertEqual(room_id_results[room_id1].newly_joined, False)
-        self.assertEqual(room_id_results[room_id1].newly_left, False)
+        self.assertTrue(room_id1 not in newly_joined)
+        self.assertTrue(room_id1 not in newly_left)
 
     def test_join_and_display_name_changes_in_token_range(
         self,
@@ -1764,19 +2212,34 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
             tok=user1_tok,
         )
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=before_room1_token,
                 to_token=after_room1_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
 
         # Room should show up because we were joined during the from/to range
-        self.assertEqual(room_id_results.keys(), {room_id1})
+        self.assertIncludes(room_id_results, {room_id1}, exact=True)
         # It should be pointing to the latest membership event in the from/to range
         self.assertEqual(
-            room_id_results[room_id1].event_id,
+            interested_rooms.room_membership_for_user_map[room_id1].event_id,
             displayname_change_during_token_range_response["event_id"],
             "Corresponding map to disambiguate the opaque event IDs: "
             + str(
@@ -1791,10 +2254,13 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
                 }
             ),
         )
-        self.assertEqual(room_id_results[room_id1].membership, Membership.JOIN)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[room_id1].membership,
+            Membership.JOIN,
+        )
         # We should be `newly_joined` because we joined during the token range
-        self.assertEqual(room_id_results[room_id1].newly_joined, True)
-        self.assertEqual(room_id_results[room_id1].newly_left, False)
+        self.assertTrue(room_id1 in newly_joined)
+        self.assertTrue(room_id1 not in newly_left)
 
     def test_display_name_changes_in_token_range(
         self,
@@ -1829,19 +2295,34 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
 
         after_change1_token = self.event_sources.get_current_token()
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=after_room1_token,
                 to_token=after_change1_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
 
         # Room should show up because we were joined during the from/to range
-        self.assertEqual(room_id_results.keys(), {room_id1})
+        self.assertIncludes(room_id_results, {room_id1}, exact=True)
         # It should be pointing to the latest membership event in the from/to range
         self.assertEqual(
-            room_id_results[room_id1].event_id,
+            interested_rooms.room_membership_for_user_map[room_id1].event_id,
             displayname_change_during_token_range_response["event_id"],
             "Corresponding map to disambiguate the opaque event IDs: "
             + str(
@@ -1853,10 +2334,75 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
                 }
             ),
         )
-        self.assertEqual(room_id_results[room_id1].membership, Membership.JOIN)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[room_id1].membership,
+            Membership.JOIN,
+        )
         # We should *NOT* be `newly_joined` because we joined before the token range
-        self.assertEqual(room_id_results[room_id1].newly_joined, False)
-        self.assertEqual(room_id_results[room_id1].newly_left, False)
+        self.assertTrue(room_id1 not in newly_joined)
+        self.assertTrue(room_id1 not in newly_left)
+
+    def test_display_name_change_is_not_newly_joined_room(
+        self,
+    ) -> None:
+        """
+        Regression test that a displayname change is not considered a newly-joined room.
+        """
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+        user2_id = self.register_user("user2", "pass")
+        user2_tok = self.login(user2_id, "pass")
+
+        room_id1 = self.helper.create_room_as(user2_id, tok=user2_tok, is_public=True)
+        self.helper.join(room_id1, user1_id, tok=user1_tok)
+
+        after_room_join_token = self.event_sources.get_current_token()
+
+        # Our bug was only triggered if the displayname change's `prev_events` didn't
+        # include the member's actual previous memberships, so for that reason we
+        # add a dummy event here, even though it appears meaningless for the test.
+        self.helper.send(room_id1, "test", tok=user2_tok)
+
+        # Update the displayname during the token range
+        self.helper.send_state(
+            room_id1,
+            event_type=EventTypes.Member,
+            state_key=user1_id,
+            body={
+                "membership": Membership.JOIN,
+                "displayname": "displayname during token range",
+            },
+            tok=user1_tok,
+        )
+
+        after_change1_token = self.event_sources.get_current_token()
+
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
+                from_token=after_room_join_token,
+                to_token=after_change1_token,
+            )
+        )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+
+        self.assertEqual(room_id_results, {room_id1})
+        # We must NOT be `newly_joined` (or `newly_left`, for that matter)
+        # because this was just a displayname change (and we were joined before the token range)
+        self.assertEqual(interested_rooms.newly_joined_rooms, set())
+        self.assertEqual(interested_rooms.newly_left_rooms, set())
 
     def test_display_name_changes_before_and_after_token_range(
         self,
@@ -1901,19 +2447,34 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
             tok=user1_tok,
         )
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=after_room1_token,
                 to_token=after_room1_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
 
         # Room should show up because we were joined before the from/to range
-        self.assertEqual(room_id_results.keys(), {room_id1})
+        self.assertIncludes(room_id_results, {room_id1}, exact=True)
         # It should be pointing to the latest membership event in the from/to range
         self.assertEqual(
-            room_id_results[room_id1].event_id,
+            interested_rooms.room_membership_for_user_map[room_id1].event_id,
             displayname_change_before_token_range_response["event_id"],
             "Corresponding map to disambiguate the opaque event IDs: "
             + str(
@@ -1928,18 +2489,22 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
                 }
             ),
         )
-        self.assertEqual(room_id_results[room_id1].membership, Membership.JOIN)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[room_id1].membership,
+            Membership.JOIN,
+        )
         # We should *NOT* be `newly_joined` because we joined before the token range
-        self.assertEqual(room_id_results[room_id1].newly_joined, False)
-        self.assertEqual(room_id_results[room_id1].newly_left, False)
+        self.assertTrue(room_id1 not in newly_joined)
+        self.assertTrue(room_id1 not in newly_left)
 
-    def test_display_name_changes_leave_after_token_range(
+    def test_newly_joined_display_name_changes_leave_after_token_range(
         self,
     ) -> None:
         """
         Test that we point to the correct membership event within the from/to range even
-        if there are multiple `join` membership events in a row indicating
-        `displayname`/`avatar_url` updates and we leave after the `to_token`.
+        if we are `newly_joined` and there are multiple `join` membership events in a
+        row indicating `displayname`/`avatar_url` updates and we leave after the
+        `to_token`.
 
         See condition "1a)" comments in the `get_room_membership_for_user_at_to_token()` method.
         """
@@ -1954,6 +2519,7 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
         # leave and can still re-join.
         room_id1 = self.helper.create_room_as(user2_id, tok=user2_tok, is_public=True)
         join_response = self.helper.join(room_id1, user1_id, tok=user1_tok)
+
         # Update the displayname during the token range
         displayname_change_during_token_range_response = self.helper.send_state(
             room_id1,
@@ -1983,19 +2549,34 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
         # Leave after the token
         self.helper.leave(room_id1, user1_id, tok=user1_tok)
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=before_room1_token,
                 to_token=after_room1_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
 
         # Room should show up because we were joined during the from/to range
-        self.assertEqual(room_id_results.keys(), {room_id1})
+        self.assertIncludes(room_id_results, {room_id1}, exact=True)
         # It should be pointing to the latest membership event in the from/to range
         self.assertEqual(
-            room_id_results[room_id1].event_id,
+            interested_rooms.room_membership_for_user_map[room_id1].event_id,
             displayname_change_during_token_range_response["event_id"],
             "Corresponding map to disambiguate the opaque event IDs: "
             + str(
@@ -2010,10 +2591,117 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
                 }
             ),
         )
-        self.assertEqual(room_id_results[room_id1].membership, Membership.JOIN)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[room_id1].membership,
+            Membership.JOIN,
+        )
         # We should be `newly_joined` because we joined during the token range
-        self.assertEqual(room_id_results[room_id1].newly_joined, True)
-        self.assertEqual(room_id_results[room_id1].newly_left, False)
+        self.assertTrue(room_id1 in newly_joined)
+        self.assertTrue(room_id1 not in newly_left)
+
+    def test_display_name_changes_leave_after_token_range(
+        self,
+    ) -> None:
+        """
+        Test that we point to the correct membership event within the from/to range even
+        if there are multiple `join` membership events in a row indicating
+        `displayname`/`avatar_url` updates and we leave after the `to_token`.
+
+        See condition "1a)" comments in the `get_room_membership_for_user_at_to_token()` method.
+        """
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+        user2_id = self.register_user("user2", "pass")
+        user2_tok = self.login(user2_id, "pass")
+
+        _before_room1_token = self.event_sources.get_current_token()
+
+        # We create the room with user2 so the room isn't left with no members when we
+        # leave and can still re-join.
+        room_id1 = self.helper.create_room_as(user2_id, tok=user2_tok, is_public=True)
+        join_response = self.helper.join(room_id1, user1_id, tok=user1_tok)
+
+        after_join_token = self.event_sources.get_current_token()
+
+        # Update the displayname during the token range
+        displayname_change_during_token_range_response = self.helper.send_state(
+            room_id1,
+            event_type=EventTypes.Member,
+            state_key=user1_id,
+            body={
+                "membership": Membership.JOIN,
+                "displayname": "displayname during token range",
+            },
+            tok=user1_tok,
+        )
+
+        after_display_name_change_token = self.event_sources.get_current_token()
+
+        # Update the displayname after the token range
+        displayname_change_after_token_range_response = self.helper.send_state(
+            room_id1,
+            event_type=EventTypes.Member,
+            state_key=user1_id,
+            body={
+                "membership": Membership.JOIN,
+                "displayname": "displayname after token range",
+            },
+            tok=user1_tok,
+        )
+
+        # Leave after the token
+        self.helper.leave(room_id1, user1_id, tok=user1_tok)
+
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
+                from_token=after_join_token,
+                to_token=after_display_name_change_token,
+            )
+        )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
+
+        # Room should show up because we were joined during the from/to range
+        self.assertIncludes(room_id_results, {room_id1}, exact=True)
+        # It should be pointing to the latest membership event in the from/to range
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[room_id1].event_id,
+            displayname_change_during_token_range_response["event_id"],
+            "Corresponding map to disambiguate the opaque event IDs: "
+            + str(
+                {
+                    "join_response": join_response["event_id"],
+                    "displayname_change_during_token_range_response": displayname_change_during_token_range_response[
+                        "event_id"
+                    ],
+                    "displayname_change_after_token_range_response": displayname_change_after_token_range_response[
+                        "event_id"
+                    ],
+                }
+            ),
+        )
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[room_id1].membership,
+            Membership.JOIN,
+        )
+        # We only changed our display name during the token range so we shouldn't be
+        # considered `newly_joined` or `newly_left`
+        self.assertTrue(room_id1 not in newly_joined)
+        self.assertTrue(room_id1 not in newly_left)
 
     def test_display_name_changes_join_after_token_range(
         self,
@@ -2051,16 +2739,29 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
             tok=user1_tok,
         )
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=before_room1_token,
                 to_token=after_room1_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
 
         # Room shouldn't show up because we joined after the from/to range
-        self.assertEqual(room_id_results.keys(), set())
+        self.assertIncludes(room_id_results, set(), exact=True)
 
     def test_newly_joined_with_leave_join_in_token_range(
         self,
@@ -2087,26 +2788,44 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
 
         after_more_changes_token = self.event_sources.get_current_token()
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=after_room1_token,
                 to_token=after_more_changes_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
 
         # Room should show up because we were joined during the from/to range
-        self.assertEqual(room_id_results.keys(), {room_id1})
+        self.assertIncludes(room_id_results, {room_id1}, exact=True)
         # It should be pointing to the latest membership event in the from/to range
         self.assertEqual(
-            room_id_results[room_id1].event_id,
+            interested_rooms.room_membership_for_user_map[room_id1].event_id,
             join_response2["event_id"],
         )
-        self.assertEqual(room_id_results[room_id1].membership, Membership.JOIN)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[room_id1].membership,
+            Membership.JOIN,
+        )
         # We should be considered `newly_joined` because there is some non-join event in
         # between our latest join event.
-        self.assertEqual(room_id_results[room_id1].newly_joined, True)
-        self.assertEqual(room_id_results[room_id1].newly_left, False)
+        self.assertTrue(room_id1 in newly_joined)
+        self.assertTrue(room_id1 not in newly_left)
 
     def test_newly_joined_only_joins_during_token_range(
         self,
@@ -2152,19 +2871,34 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
 
         after_room1_token = self.event_sources.get_current_token()
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=before_room1_token,
                 to_token=after_room1_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
 
         # Room should show up because it was newly_left and joined during the from/to range
-        self.assertEqual(room_id_results.keys(), {room_id1})
+        self.assertIncludes(room_id_results, {room_id1}, exact=True)
         # It should be pointing to the latest membership event in the from/to range
         self.assertEqual(
-            room_id_results[room_id1].event_id,
+            interested_rooms.room_membership_for_user_map[room_id1].event_id,
             displayname_change_during_token_range_response2["event_id"],
             "Corresponding map to disambiguate the opaque event IDs: "
             + str(
@@ -2179,10 +2913,13 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
                 }
             ),
         )
-        self.assertEqual(room_id_results[room_id1].membership, Membership.JOIN)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[room_id1].membership,
+            Membership.JOIN,
+        )
         # We should be `newly_joined` because we first joined during the token range
-        self.assertEqual(room_id_results[room_id1].newly_joined, True)
-        self.assertEqual(room_id_results[room_id1].newly_left, False)
+        self.assertTrue(room_id1 in newly_joined)
+        self.assertTrue(room_id1 not in newly_left)
 
     def test_multiple_rooms_are_not_confused(
         self,
@@ -2205,7 +2942,7 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
 
         # Invited and left the room before the token
         self.helper.invite(room_id1, src=user2_id, targ=user1_id, tok=user2_tok)
-        leave_room1_response = self.helper.leave(room_id1, user1_id, tok=user1_tok)
+        _leave_room1_response = self.helper.leave(room_id1, user1_id, tok=user1_tok)
         # Invited to room2
         invite_room2_response = self.helper.invite(
             room_id2, src=user2_id, targ=user1_id, tok=user2_tok
@@ -2228,61 +2965,71 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
         # Leave room3
         self.helper.leave(room_id3, user1_id, tok=user1_tok)
 
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=before_room3_token,
                 to_token=after_room3_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
 
-        self.assertEqual(
-            room_id_results.keys(),
+        self.assertIncludes(
+            room_id_results,
             {
-                # Left before the from/to range
-                room_id1,
+                #  Excluded because we left before the from/to range
+                # room_id1,
                 # Invited before the from/to range
                 room_id2,
                 # `newly_left` during the from/to range
                 room_id3,
             },
+            exact=True,
         )
-
-        # Room1
-        # It should be pointing to the latest membership event in the from/to range
-        self.assertEqual(
-            room_id_results[room_id1].event_id,
-            leave_room1_response["event_id"],
-        )
-        self.assertEqual(room_id_results[room_id1].membership, Membership.LEAVE)
-        # We should *NOT* be `newly_joined`/`newly_left` because we were invited and left
-        # before the token range
-        self.assertEqual(room_id_results[room_id1].newly_joined, False)
-        self.assertEqual(room_id_results[room_id1].newly_left, False)
 
         # Room2
         # It should be pointing to the latest membership event in the from/to range
         self.assertEqual(
-            room_id_results[room_id2].event_id,
+            interested_rooms.room_membership_for_user_map[room_id2].event_id,
             invite_room2_response["event_id"],
         )
-        self.assertEqual(room_id_results[room_id2].membership, Membership.INVITE)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[room_id2].membership,
+            Membership.INVITE,
+        )
         # We should *NOT* be `newly_joined`/`newly_left` because we were invited before
         # the token range
-        self.assertEqual(room_id_results[room_id2].newly_joined, False)
-        self.assertEqual(room_id_results[room_id2].newly_left, False)
+        self.assertTrue(room_id2 not in newly_joined)
+        self.assertTrue(room_id2 not in newly_left)
 
         # Room3
         # It should be pointing to the latest membership event in the from/to range
         self.assertEqual(
-            room_id_results[room_id3].event_id,
+            interested_rooms.room_membership_for_user_map[room_id3].event_id,
             leave_room3_response["event_id"],
         )
-        self.assertEqual(room_id_results[room_id3].membership, Membership.LEAVE)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[room_id3].membership,
+            Membership.LEAVE,
+        )
         # We should be `newly_left` because we were invited and left during
         # the token range
-        self.assertEqual(room_id_results[room_id3].newly_joined, False)
-        self.assertEqual(room_id_results[room_id3].newly_left, True)
+        self.assertTrue(room_id3 not in newly_joined)
+        self.assertTrue(room_id3 in newly_left)
 
     def test_state_reset(self) -> None:
         """
@@ -2295,7 +3042,16 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
         user2_tok = self.login(user2_id, "pass")
 
         # The room where the state reset will happen
-        room_id1 = self.helper.create_room_as(user2_id, tok=user2_tok)
+        room_id1 = self.helper.create_room_as(
+            user2_id,
+            is_public=True,
+            tok=user2_tok,
+        )
+        # Create a dummy event for us to point back to for the state reset
+        dummy_event_response = self.helper.send(room_id1, "test", tok=user2_tok)
+        dummy_event_id = dummy_event_response["event_id"]
+
+        # Join after the dummy event
         join_response1 = self.helper.join(room_id1, user1_id, tok=user1_tok)
 
         # Join another room so we don't hit the short-circuit and return early if they
@@ -2305,94 +3061,105 @@ class GetRoomMembershipForUserAtToTokenTestCase(HomeserverTestCase):
 
         before_reset_token = self.event_sources.get_current_token()
 
-        # Send another state event to make a position for the state reset to happen at
-        dummy_state_response = self.helper.send_state(
-            room_id1,
-            event_type="foobarbaz",
-            state_key="",
-            body={"foo": "bar"},
-            tok=user2_tok,
+        # Trigger a state reset
+        join_rule_event, join_rule_context = self.get_success(
+            create_event(
+                self.hs,
+                prev_event_ids=[dummy_event_id],
+                type=EventTypes.JoinRules,
+                state_key="",
+                content={"join_rule": JoinRules.INVITE},
+                sender=user2_id,
+                room_id=room_id1,
+                room_version=self.get_success(self.store.get_room_version_id(room_id1)),
+            )
         )
-        dummy_state_pos = self.get_success(
-            self.store.get_position_for_event(dummy_state_response["event_id"])
+        _, join_rule_event_pos, _ = self.get_success(
+            self.persistence.persist_event(join_rule_event, join_rule_context)
         )
 
-        # Mock a state reset removing the membership for user1 in the current state
-        self.get_success(
-            self.store.db_pool.simple_delete(
-                table="current_state_events",
-                keyvalues={
-                    "room_id": room_id1,
-                    "type": EventTypes.Member,
-                    "state_key": user1_id,
-                },
-                desc="state reset user in current_state_events",
-            )
-        )
-        self.get_success(
-            self.store.db_pool.simple_delete(
-                table="local_current_membership",
-                keyvalues={
-                    "room_id": room_id1,
-                    "user_id": user1_id,
-                },
-                desc="state reset user in local_current_membership",
-            )
-        )
-        self.get_success(
-            self.store.db_pool.simple_insert(
-                table="current_state_delta_stream",
-                values={
-                    "stream_id": dummy_state_pos.stream,
-                    "room_id": room_id1,
-                    "type": EventTypes.Member,
-                    "state_key": user1_id,
-                    "event_id": None,
-                    "prev_event_id": join_response1["event_id"],
-                    "instance_name": dummy_state_pos.instance_name,
-                },
-                desc="state reset user in current_state_delta_stream",
-            )
-        )
-
-        # Manually bust the cache since we we're just manually messing with the database
-        # and not causing an actual state reset.
-        self.store._membership_stream_cache.entity_has_changed(
-            user1_id, dummy_state_pos.stream
-        )
+        # Ensure that the state reset worked and only user2 is in the room now
+        users_in_room = self.get_success(self.store.get_users_in_room(room_id1))
+        self.assertIncludes(set(users_in_room), {user2_id}, exact=True)
 
         after_reset_token = self.event_sources.get_current_token()
 
         # The function under test
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=before_reset_token,
                 to_token=after_reset_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
 
         # Room1 should show up because it was `newly_left` via state reset during the from/to range
-        self.assertEqual(room_id_results.keys(), {room_id1, room_id2})
+        self.assertIncludes(room_id_results, {room_id1, room_id2}, exact=True)
         # It should be pointing to no event because we were removed from the room
         # without a corresponding leave event
         self.assertEqual(
-            room_id_results[room_id1].event_id,
+            interested_rooms.room_membership_for_user_map[room_id1].event_id,
             None,
+            "Corresponding map to disambiguate the opaque event IDs: "
+            + str(
+                {
+                    "join_response1": join_response1["event_id"],
+                }
+            ),
         )
         # State reset caused us to leave the room and there is no corresponding leave event
-        self.assertEqual(room_id_results[room_id1].membership, Membership.LEAVE)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[room_id1].membership,
+            Membership.LEAVE,
+        )
         # We should *NOT* be `newly_joined` because we joined before the token range
-        self.assertEqual(room_id_results[room_id1].newly_joined, False)
+        self.assertTrue(room_id1 not in newly_joined)
         # We should be `newly_left` because we were removed via state reset during the from/to range
-        self.assertEqual(room_id_results[room_id1].newly_left, True)
+        self.assertTrue(room_id1 in newly_left)
 
 
-class GetRoomMembershipForUserAtToTokenShardTestCase(BaseMultiWorkerStreamTestCase):
+# FIXME: This can be removed once we bump `SCHEMA_COMPAT_VERSION` and run the
+# foreground update for
+# `sliding_sync_joined_rooms`/`sliding_sync_membership_snapshots` (tracked by
+# https://github.com/element-hq/synapse/issues/17623)
+@parameterized_class(
+    ("use_new_tables",),
+    [
+        (True,),
+        (False,),
+    ],
+    class_name_func=lambda cls,
+    num,
+    params_dict: f"{cls.__name__}_{'new' if params_dict['use_new_tables'] else 'fallback'}",
+)
+class ComputeInterestedRoomsShardTestCase(
+    BaseMultiWorkerStreamTestCase, SlidingSyncBase
+):
     """
-    Tests Sliding Sync handler `get_room_membership_for_user_at_to_token()` to make sure it works with
+    Tests Sliding Sync handler `compute_interested_rooms()` to make sure it works with
     sharded event stream_writers enabled
     """
+
+    # FIXME: We should refactor these tests to run against `compute_interested_rooms(...)`
+    # instead of just `get_room_membership_for_user_at_to_token(...)` which is only used
+    # in the fallback path (`_compute_interested_rooms_fallback(...)`). These scenarios do
+    # well to stress that logic and we shouldn't remove them just because we're removing
+    # the fallback path (tracked by https://github.com/element-hq/synapse/issues/17623).
 
     servlets = [
         admin.register_servlets_for_client_rest_resource,
@@ -2419,21 +3186,6 @@ class GetRoomMembershipForUserAtToTokenShardTestCase(BaseMultiWorkerStreamTestCa
         self.sliding_sync_handler = self.hs.get_sliding_sync_handler()
         self.store = self.hs.get_datastores().main
         self.event_sources = hs.get_event_sources()
-
-    def _create_room(self, room_id: str, user_id: str, tok: str) -> None:
-        """
-        Create a room with a specific room_id. We use this so that that we have a
-        consistent room_id across test runs that hashes to the same value and will be
-        sharded to a known worker in the tests.
-        """
-
-        # We control the room ID generation by patching out the
-        # `_generate_room_id` method
-        with patch(
-            "synapse.handlers.room.RoomCreationHandler._generate_room_id"
-        ) as mock:
-            mock.side_effect = lambda: room_id
-            self.helper.create_room_as(user_id, tok=tok)
 
     def test_sharded_event_persisters(self) -> None:
         """
@@ -2472,23 +3224,19 @@ class GetRoomMembershipForUserAtToTokenShardTestCase(BaseMultiWorkerStreamTestCa
             {"worker_name": "worker3"},
         )
 
-        # Specially crafted room IDs that get persisted on different workers.
-        #
-        # Sharded to worker1
-        room_id1 = "!fooo:test"
-        # Sharded to worker2
-        room_id2 = "!bar:test"
-        # Sharded to worker3
-        room_id3 = "!quux:test"
+        # 3 different rooms, each on a different worker. Match them up based on the
+        # trailing number.
+        room_results = self._generate_rooms_on_worker(
+            user2_id, user2_tok, ["worker1", "worker2", "worker3"]
+        )
+        room_id1 = room_results["worker1"]
+        room_id2 = room_results["worker2"]
+        room_id3 = room_results["worker3"]
 
-        # Create rooms on the different workers.
-        self._create_room(room_id1, user2_id, user2_tok)
-        self._create_room(room_id2, user2_id, user2_tok)
-        self._create_room(room_id3, user2_id, user2_tok)
         join_response1 = self.helper.join(room_id1, user1_id, tok=user1_tok)
         join_response2 = self.helper.join(room_id2, user1_id, tok=user1_tok)
         # Leave room2
-        leave_room2_response = self.helper.leave(room_id2, user1_id, tok=user1_tok)
+        _leave_room2_response = self.helper.leave(room_id2, user1_id, tok=user1_tok)
         join_response3 = self.helper.join(room_id3, user1_id, tok=user1_tok)
         # Leave room3
         self.helper.leave(room_id3, user1_id, tok=user1_tok)
@@ -2578,60 +3326,77 @@ class GetRoomMembershipForUserAtToTokenShardTestCase(BaseMultiWorkerStreamTestCa
         self.get_success(actx.__aexit__(None, None, None))
 
         # The function under test
-        room_id_results = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                UserID.from_string(user1_id),
+        interested_rooms = self.get_success(
+            self.sliding_sync_handler.room_lists.compute_interested_rooms(
+                SlidingSyncConfig(
+                    user=UserID.from_string(user1_id),
+                    requester=create_requester(user_id=user1_id),
+                    lists={
+                        "foo-list": SlidingSyncConfig.SlidingSyncList(
+                            ranges=[(0, 99)],
+                            required_state=[],
+                            timeline_limit=1,
+                        )
+                    },
+                    conn_id=None,
+                ),
+                PerConnectionState(),
                 from_token=before_stuck_activity_token,
                 to_token=stuck_activity_token,
             )
         )
+        room_id_results = set(interested_rooms.lists["foo-list"].ops[0].room_ids)
+        newly_joined = interested_rooms.newly_joined_rooms
+        newly_left = interested_rooms.newly_left_rooms
 
-        self.assertEqual(
-            room_id_results.keys(),
+        self.assertIncludes(
+            room_id_results,
             {
                 room_id1,
-                room_id2,
+                # Excluded because we left before the from/to range and the second join
+                # event happened while worker2 was stuck and technically occurs after
+                # the `stuck_activity_token`.
+                # room_id2,
                 room_id3,
             },
+            exact=True,
+            message="Corresponding map to disambiguate the opaque room IDs: "
+            + str(
+                {
+                    "room_id1": room_id1,
+                    "room_id2": room_id2,
+                    "room_id3": room_id3,
+                }
+            ),
         )
 
         # Room1
         # It should be pointing to the latest membership event in the from/to range
         self.assertEqual(
-            room_id_results[room_id1].event_id,
+            interested_rooms.room_membership_for_user_map[room_id1].event_id,
             join_room1_response["event_id"],
         )
-        self.assertEqual(room_id_results[room_id1].membership, Membership.JOIN)
-        # We should be `newly_joined` because we joined during the token range
-        self.assertEqual(room_id_results[room_id1].newly_joined, True)
-        self.assertEqual(room_id_results[room_id1].newly_left, False)
-
-        # Room2
-        # It should be pointing to the latest membership event in the from/to range
         self.assertEqual(
-            room_id_results[room_id2].event_id,
-            leave_room2_response["event_id"],
+            interested_rooms.room_membership_for_user_map[room_id1].membership,
+            Membership.JOIN,
         )
-        self.assertEqual(room_id_results[room_id2].membership, Membership.LEAVE)
-        # room_id2 should *NOT* be considered `newly_left` because we left before the
-        # from/to range and the join event during the range happened while worker2 was
-        # stuck. This means that from the perspective of the master, where the
-        # `stuck_activity_token` is generated, the stream position for worker2 wasn't
-        # advanced to the join yet. Looking at the `instance_map`, the join technically
-        # comes after `stuck_activity_token`.
-        self.assertEqual(room_id_results[room_id2].newly_joined, False)
-        self.assertEqual(room_id_results[room_id2].newly_left, False)
+        # We should be `newly_joined` because we joined during the token range
+        self.assertTrue(room_id1 in newly_joined)
+        self.assertTrue(room_id1 not in newly_left)
 
         # Room3
         # It should be pointing to the latest membership event in the from/to range
         self.assertEqual(
-            room_id_results[room_id3].event_id,
+            interested_rooms.room_membership_for_user_map[room_id3].event_id,
             join_on_worker3_response["event_id"],
         )
-        self.assertEqual(room_id_results[room_id3].membership, Membership.JOIN)
+        self.assertEqual(
+            interested_rooms.room_membership_for_user_map[room_id3].membership,
+            Membership.JOIN,
+        )
         # We should be `newly_joined` because we joined during the token range
-        self.assertEqual(room_id_results[room_id3].newly_joined, True)
-        self.assertEqual(room_id_results[room_id3].newly_left, False)
+        self.assertTrue(room_id3 in newly_joined)
+        self.assertTrue(room_id3 not in newly_left)
 
 
 class FilterRoomsRelevantForSyncTestCase(HomeserverTestCase):
@@ -2658,31 +3423,35 @@ class FilterRoomsRelevantForSyncTestCase(HomeserverTestCase):
         self.store = self.hs.get_datastores().main
         self.event_sources = hs.get_event_sources()
         self.storage_controllers = hs.get_storage_controllers()
+        persistence = self.hs.get_storage_controllers().persistence
+        assert persistence is not None
+        self.persistence = persistence
 
     def _get_sync_room_ids_for_user(
         self,
         user: UserID,
         to_token: StreamToken,
-        from_token: Optional[StreamToken],
-    ) -> Dict[str, _RoomMembershipForUser]:
+        from_token: StreamToken | None,
+    ) -> tuple[dict[str, RoomsForUserType], AbstractSet[str], AbstractSet[str]]:
         """
         Get the rooms the user should be syncing with
         """
-        room_membership_for_user_map = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
+        room_membership_for_user_map, newly_joined, newly_left = self.get_success(
+            self.sliding_sync_handler.room_lists.get_room_membership_for_user_at_to_token(
                 user=user,
                 from_token=from_token,
                 to_token=to_token,
             )
         )
         filtered_sync_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms_relevant_for_sync(
+            self.sliding_sync_handler.room_lists.filter_rooms_relevant_for_sync(
                 user=user,
                 room_membership_for_user_map=room_membership_for_user_map,
+                newly_left_room_ids=newly_left,
             )
         )
 
-        return filtered_sync_room_map
+        return filtered_sync_room_map, newly_joined, newly_left
 
     def test_no_rooms(self) -> None:
         """
@@ -2693,13 +3462,13 @@ class FilterRoomsRelevantForSyncTestCase(HomeserverTestCase):
 
         now_token = self.event_sources.get_current_token()
 
-        room_id_results = self._get_sync_room_ids_for_user(
+        room_id_results, newly_joined, newly_left = self._get_sync_room_ids_for_user(
             UserID.from_string(user1_id),
             from_token=now_token,
             to_token=now_token,
         )
 
-        self.assertEqual(room_id_results.keys(), set())
+        self.assertIncludes(room_id_results.keys(), set(), exact=True)
 
     def test_basic_rooms(self) -> None:
         """
@@ -2758,14 +3527,14 @@ class FilterRoomsRelevantForSyncTestCase(HomeserverTestCase):
 
         after_room_token = self.event_sources.get_current_token()
 
-        room_id_results = self._get_sync_room_ids_for_user(
+        room_id_results, newly_joined, newly_left = self._get_sync_room_ids_for_user(
             UserID.from_string(user1_id),
             from_token=before_room_token,
             to_token=after_room_token,
         )
 
         # Ensure that the invited, ban, and knock rooms show up
-        self.assertEqual(
+        self.assertIncludes(
             room_id_results.keys(),
             {
                 join_room_id,
@@ -2773,6 +3542,7 @@ class FilterRoomsRelevantForSyncTestCase(HomeserverTestCase):
                 ban_room_id,
                 knock_room_id,
             },
+            exact=True,
         )
         # It should be pointing to the the respective membership event (latest
         # membership event in the from/to range)
@@ -2781,32 +3551,32 @@ class FilterRoomsRelevantForSyncTestCase(HomeserverTestCase):
             join_response["event_id"],
         )
         self.assertEqual(room_id_results[join_room_id].membership, Membership.JOIN)
-        self.assertEqual(room_id_results[join_room_id].newly_joined, True)
-        self.assertEqual(room_id_results[join_room_id].newly_left, False)
+        self.assertTrue(join_room_id in newly_joined)
+        self.assertTrue(join_room_id not in newly_left)
 
         self.assertEqual(
             room_id_results[invited_room_id].event_id,
             invite_response["event_id"],
         )
         self.assertEqual(room_id_results[invited_room_id].membership, Membership.INVITE)
-        self.assertEqual(room_id_results[invited_room_id].newly_joined, False)
-        self.assertEqual(room_id_results[invited_room_id].newly_left, False)
+        self.assertTrue(invited_room_id not in newly_joined)
+        self.assertTrue(invited_room_id not in newly_left)
 
         self.assertEqual(
             room_id_results[ban_room_id].event_id,
             ban_response["event_id"],
         )
         self.assertEqual(room_id_results[ban_room_id].membership, Membership.BAN)
-        self.assertEqual(room_id_results[ban_room_id].newly_joined, False)
-        self.assertEqual(room_id_results[ban_room_id].newly_left, False)
+        self.assertTrue(ban_room_id not in newly_joined)
+        self.assertTrue(ban_room_id not in newly_left)
 
         self.assertEqual(
             room_id_results[knock_room_id].event_id,
             knock_room_membership_state_event.event_id,
         )
         self.assertEqual(room_id_results[knock_room_id].membership, Membership.KNOCK)
-        self.assertEqual(room_id_results[knock_room_id].newly_joined, False)
-        self.assertEqual(room_id_results[knock_room_id].newly_left, False)
+        self.assertTrue(knock_room_id not in newly_joined)
+        self.assertTrue(knock_room_id not in newly_left)
 
     def test_only_newly_left_rooms_show_up(self) -> None:
         """
@@ -2829,21 +3599,21 @@ class FilterRoomsRelevantForSyncTestCase(HomeserverTestCase):
 
         after_room2_token = self.event_sources.get_current_token()
 
-        room_id_results = self._get_sync_room_ids_for_user(
+        room_id_results, newly_joined, newly_left = self._get_sync_room_ids_for_user(
             UserID.from_string(user1_id),
             from_token=after_room1_token,
             to_token=after_room2_token,
         )
 
         # Only the `newly_left` room should show up
-        self.assertEqual(room_id_results.keys(), {room_id2})
+        self.assertIncludes(room_id_results.keys(), {room_id2}, exact=True)
         self.assertEqual(
             room_id_results[room_id2].event_id,
             _leave_response2["event_id"],
         )
         # We should *NOT* be `newly_joined` because we are instead `newly_left`
-        self.assertEqual(room_id_results[room_id2].newly_joined, False)
-        self.assertEqual(room_id_results[room_id2].newly_left, True)
+        self.assertTrue(room_id2 not in newly_joined)
+        self.assertTrue(room_id2 in newly_left)
 
     def test_get_kicked_room(self) -> None:
         """
@@ -2874,14 +3644,14 @@ class FilterRoomsRelevantForSyncTestCase(HomeserverTestCase):
 
         after_kick_token = self.event_sources.get_current_token()
 
-        room_id_results = self._get_sync_room_ids_for_user(
+        room_id_results, newly_joined, newly_left = self._get_sync_room_ids_for_user(
             UserID.from_string(user1_id),
             from_token=after_kick_token,
             to_token=after_kick_token,
         )
 
         # The kicked room should show up
-        self.assertEqual(room_id_results.keys(), {kick_room_id})
+        self.assertIncludes(room_id_results.keys(), {kick_room_id}, exact=True)
         # It should be pointing to the latest membership event in the from/to range
         self.assertEqual(
             room_id_results[kick_room_id].event_id,
@@ -2891,8 +3661,8 @@ class FilterRoomsRelevantForSyncTestCase(HomeserverTestCase):
         self.assertNotEqual(room_id_results[kick_room_id].sender, user1_id)
         # We should *NOT* be `newly_joined` because we were not joined at the the time
         # of the `to_token`.
-        self.assertEqual(room_id_results[kick_room_id].newly_joined, False)
-        self.assertEqual(room_id_results[kick_room_id].newly_left, False)
+        self.assertTrue(kick_room_id not in newly_joined)
+        self.assertTrue(kick_room_id not in newly_left)
 
     def test_state_reset(self) -> None:
         """
@@ -2905,8 +3675,17 @@ class FilterRoomsRelevantForSyncTestCase(HomeserverTestCase):
         user2_tok = self.login(user2_id, "pass")
 
         # The room where the state reset will happen
-        room_id1 = self.helper.create_room_as(user2_id, tok=user2_tok)
-        join_response1 = self.helper.join(room_id1, user1_id, tok=user1_tok)
+        room_id1 = self.helper.create_room_as(
+            user2_id,
+            is_public=True,
+            tok=user2_tok,
+        )
+        # Create a dummy event for us to point back to for the state reset
+        dummy_event_response = self.helper.send(room_id1, "test", tok=user2_tok)
+        dummy_event_id = dummy_event_response["event_id"]
+
+        # Join after the dummy event
+        self.helper.join(room_id1, user1_id, tok=user1_tok)
 
         # Join another room so we don't hit the short-circuit and return early if they
         # have no room membership
@@ -2915,73 +3694,38 @@ class FilterRoomsRelevantForSyncTestCase(HomeserverTestCase):
 
         before_reset_token = self.event_sources.get_current_token()
 
-        # Send another state event to make a position for the state reset to happen at
-        dummy_state_response = self.helper.send_state(
-            room_id1,
-            event_type="foobarbaz",
-            state_key="",
-            body={"foo": "bar"},
-            tok=user2_tok,
+        # Trigger a state reset
+        join_rule_event, join_rule_context = self.get_success(
+            create_event(
+                self.hs,
+                prev_event_ids=[dummy_event_id],
+                type=EventTypes.JoinRules,
+                state_key="",
+                content={"join_rule": JoinRules.INVITE},
+                sender=user2_id,
+                room_id=room_id1,
+                room_version=self.get_success(self.store.get_room_version_id(room_id1)),
+            )
         )
-        dummy_state_pos = self.get_success(
-            self.store.get_position_for_event(dummy_state_response["event_id"])
+        _, join_rule_event_pos, _ = self.get_success(
+            self.persistence.persist_event(join_rule_event, join_rule_context)
         )
 
-        # Mock a state reset removing the membership for user1 in the current state
-        self.get_success(
-            self.store.db_pool.simple_delete(
-                table="current_state_events",
-                keyvalues={
-                    "room_id": room_id1,
-                    "type": EventTypes.Member,
-                    "state_key": user1_id,
-                },
-                desc="state reset user in current_state_events",
-            )
-        )
-        self.get_success(
-            self.store.db_pool.simple_delete(
-                table="local_current_membership",
-                keyvalues={
-                    "room_id": room_id1,
-                    "user_id": user1_id,
-                },
-                desc="state reset user in local_current_membership",
-            )
-        )
-        self.get_success(
-            self.store.db_pool.simple_insert(
-                table="current_state_delta_stream",
-                values={
-                    "stream_id": dummy_state_pos.stream,
-                    "room_id": room_id1,
-                    "type": EventTypes.Member,
-                    "state_key": user1_id,
-                    "event_id": None,
-                    "prev_event_id": join_response1["event_id"],
-                    "instance_name": dummy_state_pos.instance_name,
-                },
-                desc="state reset user in current_state_delta_stream",
-            )
-        )
-
-        # Manually bust the cache since we we're just manually messing with the database
-        # and not causing an actual state reset.
-        self.store._membership_stream_cache.entity_has_changed(
-            user1_id, dummy_state_pos.stream
-        )
+        # Ensure that the state reset worked and only user2 is in the room now
+        users_in_room = self.get_success(self.store.get_users_in_room(room_id1))
+        self.assertIncludes(set(users_in_room), {user2_id}, exact=True)
 
         after_reset_token = self.event_sources.get_current_token()
 
         # The function under test
-        room_id_results = self._get_sync_room_ids_for_user(
+        room_id_results, newly_joined, newly_left = self._get_sync_room_ids_for_user(
             UserID.from_string(user1_id),
             from_token=before_reset_token,
             to_token=after_reset_token,
         )
 
         # Room1 should show up because it was `newly_left` via state reset during the from/to range
-        self.assertEqual(room_id_results.keys(), {room_id1, room_id2})
+        self.assertIncludes(room_id_results.keys(), {room_id1, room_id2}, exact=True)
         # It should be pointing to no event because we were removed from the room
         # without a corresponding leave event
         self.assertEqual(
@@ -2991,1345 +3735,9 @@ class FilterRoomsRelevantForSyncTestCase(HomeserverTestCase):
         # State reset caused us to leave the room and there is no corresponding leave event
         self.assertEqual(room_id_results[room_id1].membership, Membership.LEAVE)
         # We should *NOT* be `newly_joined` because we joined before the token range
-        self.assertEqual(room_id_results[room_id1].newly_joined, False)
+        self.assertTrue(room_id1 not in newly_joined)
         # We should be `newly_left` because we were removed via state reset during the from/to range
-        self.assertEqual(room_id_results[room_id1].newly_left, True)
-
-
-class FilterRoomsTestCase(HomeserverTestCase):
-    """
-    Tests Sliding Sync handler `filter_rooms()` to make sure it includes/excludes rooms
-    correctly.
-    """
-
-    servlets = [
-        admin.register_servlets,
-        knock.register_servlets,
-        login.register_servlets,
-        room.register_servlets,
-    ]
-
-    def default_config(self) -> JsonDict:
-        config = super().default_config()
-        # Enable sliding sync
-        config["experimental_features"] = {"msc3575_enabled": True}
-        return config
-
-    def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
-        self.sliding_sync_handler = self.hs.get_sliding_sync_handler()
-        self.store = self.hs.get_datastores().main
-        self.event_sources = hs.get_event_sources()
-
-    def _get_sync_room_ids_for_user(
-        self,
-        user: UserID,
-        to_token: StreamToken,
-        from_token: Optional[StreamToken],
-    ) -> Dict[str, _RoomMembershipForUser]:
-        """
-        Get the rooms the user should be syncing with
-        """
-        room_membership_for_user_map = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
-                user=user,
-                from_token=from_token,
-                to_token=to_token,
-            )
-        )
-        filtered_sync_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms_relevant_for_sync(
-                user=user,
-                room_membership_for_user_map=room_membership_for_user_map,
-            )
-        )
-
-        return filtered_sync_room_map
-
-    def _create_dm_room(
-        self,
-        inviter_user_id: str,
-        inviter_tok: str,
-        invitee_user_id: str,
-        invitee_tok: str,
-    ) -> str:
-        """
-        Helper to create a DM room as the "inviter" and invite the "invitee" user to the room. The
-        "invitee" user also will join the room. The `m.direct` account data will be set
-        for both users.
-        """
-
-        # Create a room and send an invite the other user
-        room_id = self.helper.create_room_as(
-            inviter_user_id,
-            is_public=False,
-            tok=inviter_tok,
-        )
-        self.helper.invite(
-            room_id,
-            src=inviter_user_id,
-            targ=invitee_user_id,
-            tok=inviter_tok,
-            extra_data={"is_direct": True},
-        )
-        # Person that was invited joins the room
-        self.helper.join(room_id, invitee_user_id, tok=invitee_tok)
-
-        # Mimic the client setting the room as a direct message in the global account
-        # data
-        self.get_success(
-            self.store.add_account_data_for_user(
-                invitee_user_id,
-                AccountDataTypes.DIRECT,
-                {inviter_user_id: [room_id]},
-            )
-        )
-        self.get_success(
-            self.store.add_account_data_for_user(
-                inviter_user_id,
-                AccountDataTypes.DIRECT,
-                {invitee_user_id: [room_id]},
-            )
-        )
-
-        return room_id
-
-    _remote_invite_count: int = 0
-
-    def _create_remote_invite_room_for_user(
-        self,
-        invitee_user_id: str,
-        unsigned_invite_room_state: Optional[List[StrippedStateEvent]],
-    ) -> str:
-        """
-        Create a fake invite for a remote room and persist it.
-
-        We don't have any state for these kind of rooms and can only rely on the
-        stripped state included in the unsigned portion of the invite event to identify
-        the room.
-
-        Args:
-            invitee_user_id: The person being invited
-            unsigned_invite_room_state: List of stripped state events to assist the
-                receiver in identifying the room.
-
-        Returns:
-            The room ID of the remote invite room
-        """
-        invite_room_id = f"!test_room{self._remote_invite_count}:remote_server"
-
-        invite_event_dict = {
-            "room_id": invite_room_id,
-            "sender": "@inviter:remote_server",
-            "state_key": invitee_user_id,
-            "depth": 1,
-            "origin_server_ts": 1,
-            "type": EventTypes.Member,
-            "content": {"membership": Membership.INVITE},
-            "auth_events": [],
-            "prev_events": [],
-        }
-        if unsigned_invite_room_state is not None:
-            serialized_stripped_state_events = []
-            for stripped_event in unsigned_invite_room_state:
-                serialized_stripped_state_events.append(
-                    {
-                        "type": stripped_event.type,
-                        "state_key": stripped_event.state_key,
-                        "sender": stripped_event.sender,
-                        "content": stripped_event.content,
-                    }
-                )
-
-            invite_event_dict["unsigned"] = {
-                "invite_room_state": serialized_stripped_state_events
-            }
-
-        invite_event = make_event_from_dict(
-            invite_event_dict,
-            room_version=RoomVersions.V10,
-        )
-        invite_event.internal_metadata.outlier = True
-        invite_event.internal_metadata.out_of_band_membership = True
-
-        self.get_success(
-            self.store.maybe_store_room_on_outlier_membership(
-                room_id=invite_room_id, room_version=invite_event.room_version
-            )
-        )
-        context = EventContext.for_outlier(self.hs.get_storage_controllers())
-        persist_controller = self.hs.get_storage_controllers().persistence
-        assert persist_controller is not None
-        self.get_success(persist_controller.persist_event(invite_event, context))
-
-        self._remote_invite_count += 1
-
-        return invite_room_id
-
-    def test_filter_dm_rooms(self) -> None:
-        """
-        Test `filter.is_dm` for DM rooms
-        """
-        user1_id = self.register_user("user1", "pass")
-        user1_tok = self.login(user1_id, "pass")
-        user2_id = self.register_user("user2", "pass")
-        user2_tok = self.login(user2_id, "pass")
-
-        # Create a normal room
-        room_id = self.helper.create_room_as(user1_id, tok=user1_tok)
-
-        # Create a DM room
-        dm_room_id = self._create_dm_room(
-            inviter_user_id=user1_id,
-            inviter_tok=user1_tok,
-            invitee_user_id=user2_id,
-            invitee_tok=user2_tok,
-        )
-
-        after_rooms_token = self.event_sources.get_current_token()
-
-        # Get the rooms the user should be syncing with
-        sync_room_map = self._get_sync_room_ids_for_user(
-            UserID.from_string(user1_id),
-            from_token=None,
-            to_token=after_rooms_token,
-        )
-
-        # Try with `is_dm=True`
-        truthy_filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(
-                    is_dm=True,
-                ),
-                after_rooms_token,
-            )
-        )
-
-        self.assertEqual(truthy_filtered_room_map.keys(), {dm_room_id})
-
-        # Try with `is_dm=False`
-        falsy_filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(
-                    is_dm=False,
-                ),
-                after_rooms_token,
-            )
-        )
-
-        self.assertEqual(falsy_filtered_room_map.keys(), {room_id})
-
-    def test_filter_encrypted_rooms(self) -> None:
-        """
-        Test `filter.is_encrypted` for encrypted rooms
-        """
-        user1_id = self.register_user("user1", "pass")
-        user1_tok = self.login(user1_id, "pass")
-
-        # Create an unencrypted room
-        room_id = self.helper.create_room_as(user1_id, tok=user1_tok)
-
-        # Create an encrypted room
-        encrypted_room_id = self.helper.create_room_as(user1_id, tok=user1_tok)
-        self.helper.send_state(
-            encrypted_room_id,
-            EventTypes.RoomEncryption,
-            {EventContentFields.ENCRYPTION_ALGORITHM: "m.megolm.v1.aes-sha2"},
-            tok=user1_tok,
-        )
-
-        after_rooms_token = self.event_sources.get_current_token()
-
-        # Get the rooms the user should be syncing with
-        sync_room_map = self._get_sync_room_ids_for_user(
-            UserID.from_string(user1_id),
-            from_token=None,
-            to_token=after_rooms_token,
-        )
-
-        # Try with `is_encrypted=True`
-        truthy_filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(
-                    is_encrypted=True,
-                ),
-                after_rooms_token,
-            )
-        )
-
-        self.assertEqual(truthy_filtered_room_map.keys(), {encrypted_room_id})
-
-        # Try with `is_encrypted=False`
-        falsy_filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(
-                    is_encrypted=False,
-                ),
-                after_rooms_token,
-            )
-        )
-
-        self.assertEqual(falsy_filtered_room_map.keys(), {room_id})
-
-    def test_filter_encrypted_server_left_room(self) -> None:
-        """
-        Test that we can apply a `filter.is_encrypted` against a room that everyone has left.
-        """
-        user1_id = self.register_user("user1", "pass")
-        user1_tok = self.login(user1_id, "pass")
-
-        before_rooms_token = self.event_sources.get_current_token()
-
-        # Create an unencrypted room
-        room_id = self.helper.create_room_as(user1_id, tok=user1_tok)
-        # Leave the room
-        self.helper.leave(room_id, user1_id, tok=user1_tok)
-
-        # Create an encrypted room
-        encrypted_room_id = self.helper.create_room_as(user1_id, tok=user1_tok)
-        self.helper.send_state(
-            encrypted_room_id,
-            EventTypes.RoomEncryption,
-            {EventContentFields.ENCRYPTION_ALGORITHM: "m.megolm.v1.aes-sha2"},
-            tok=user1_tok,
-        )
-        # Leave the room
-        self.helper.leave(encrypted_room_id, user1_id, tok=user1_tok)
-
-        after_rooms_token = self.event_sources.get_current_token()
-
-        # Get the rooms the user should be syncing with
-        sync_room_map = self._get_sync_room_ids_for_user(
-            UserID.from_string(user1_id),
-            # We're using a `from_token` so that the room is considered `newly_left` and
-            # appears in our list of relevant sync rooms
-            from_token=before_rooms_token,
-            to_token=after_rooms_token,
-        )
-
-        # Try with `is_encrypted=True`
-        truthy_filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(
-                    is_encrypted=True,
-                ),
-                after_rooms_token,
-            )
-        )
-
-        self.assertEqual(truthy_filtered_room_map.keys(), {encrypted_room_id})
-
-        # Try with `is_encrypted=False`
-        falsy_filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(
-                    is_encrypted=False,
-                ),
-                after_rooms_token,
-            )
-        )
-
-        self.assertEqual(falsy_filtered_room_map.keys(), {room_id})
-
-    def test_filter_encrypted_server_left_room2(self) -> None:
-        """
-        Test that we can apply a `filter.is_encrypted` against a room that everyone has
-        left.
-
-        There is still someone local who is invited to the rooms but that doesn't affect
-        whether the server is participating in the room (users need to be joined).
-        """
-        user1_id = self.register_user("user1", "pass")
-        user1_tok = self.login(user1_id, "pass")
-        user2_id = self.register_user("user2", "pass")
-        _user2_tok = self.login(user2_id, "pass")
-
-        before_rooms_token = self.event_sources.get_current_token()
-
-        # Create an unencrypted room
-        room_id = self.helper.create_room_as(user1_id, tok=user1_tok)
-        # Invite user2
-        self.helper.invite(room_id, targ=user2_id, tok=user1_tok)
-        # User1 leaves the room
-        self.helper.leave(room_id, user1_id, tok=user1_tok)
-
-        # Create an encrypted room
-        encrypted_room_id = self.helper.create_room_as(user1_id, tok=user1_tok)
-        self.helper.send_state(
-            encrypted_room_id,
-            EventTypes.RoomEncryption,
-            {EventContentFields.ENCRYPTION_ALGORITHM: "m.megolm.v1.aes-sha2"},
-            tok=user1_tok,
-        )
-        # Invite user2
-        self.helper.invite(encrypted_room_id, targ=user2_id, tok=user1_tok)
-        # User1 leaves the room
-        self.helper.leave(encrypted_room_id, user1_id, tok=user1_tok)
-
-        after_rooms_token = self.event_sources.get_current_token()
-
-        # Get the rooms the user should be syncing with
-        sync_room_map = self._get_sync_room_ids_for_user(
-            UserID.from_string(user1_id),
-            # We're using a `from_token` so that the room is considered `newly_left` and
-            # appears in our list of relevant sync rooms
-            from_token=before_rooms_token,
-            to_token=after_rooms_token,
-        )
-
-        # Try with `is_encrypted=True`
-        truthy_filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(
-                    is_encrypted=True,
-                ),
-                after_rooms_token,
-            )
-        )
-
-        self.assertEqual(truthy_filtered_room_map.keys(), {encrypted_room_id})
-
-        # Try with `is_encrypted=False`
-        falsy_filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(
-                    is_encrypted=False,
-                ),
-                after_rooms_token,
-            )
-        )
-
-        self.assertEqual(falsy_filtered_room_map.keys(), {room_id})
-
-    def test_filter_encrypted_after_we_left(self) -> None:
-        """
-        Test that we can apply a `filter.is_encrypted` against a room that was encrypted
-        after we left the room (make sure we don't just use the current state)
-        """
-        user1_id = self.register_user("user1", "pass")
-        user1_tok = self.login(user1_id, "pass")
-        user2_id = self.register_user("user2", "pass")
-        user2_tok = self.login(user2_id, "pass")
-
-        before_rooms_token = self.event_sources.get_current_token()
-
-        # Create an unencrypted room
-        room_id = self.helper.create_room_as(user2_id, tok=user2_tok)
-        # Leave the room
-        self.helper.join(room_id, user1_id, tok=user1_tok)
-        self.helper.leave(room_id, user1_id, tok=user1_tok)
-
-        # Create a room that will be encrypted
-        encrypted_after_we_left_room_id = self.helper.create_room_as(
-            user2_id, tok=user2_tok
-        )
-        # Leave the room
-        self.helper.join(encrypted_after_we_left_room_id, user1_id, tok=user1_tok)
-        self.helper.leave(encrypted_after_we_left_room_id, user1_id, tok=user1_tok)
-
-        # Encrypt the room after we've left
-        self.helper.send_state(
-            encrypted_after_we_left_room_id,
-            EventTypes.RoomEncryption,
-            {EventContentFields.ENCRYPTION_ALGORITHM: "m.megolm.v1.aes-sha2"},
-            tok=user2_tok,
-        )
-
-        after_rooms_token = self.event_sources.get_current_token()
-
-        # Get the rooms the user should be syncing with
-        sync_room_map = self._get_sync_room_ids_for_user(
-            UserID.from_string(user1_id),
-            # We're using a `from_token` so that the room is considered `newly_left` and
-            # appears in our list of relevant sync rooms
-            from_token=before_rooms_token,
-            to_token=after_rooms_token,
-        )
-
-        # Try with `is_encrypted=True`
-        truthy_filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(
-                    is_encrypted=True,
-                ),
-                after_rooms_token,
-            )
-        )
-
-        # Even though we left the room before it was encrypted, we still see it because
-        # someone else on our server is still participating in the room and we "leak"
-        # the current state to the left user. But we consider the room encryption status
-        # to not be a secret given it's often set at the start of the room and it's one
-        # of the stripped state events that is normally handed out.
-        self.assertEqual(
-            truthy_filtered_room_map.keys(), {encrypted_after_we_left_room_id}
-        )
-
-        # Try with `is_encrypted=False`
-        falsy_filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(
-                    is_encrypted=False,
-                ),
-                after_rooms_token,
-            )
-        )
-
-        # Even though we left the room before it was encrypted... (see comment above)
-        self.assertEqual(falsy_filtered_room_map.keys(), {room_id})
-
-    def test_filter_encrypted_with_remote_invite_room_no_stripped_state(self) -> None:
-        """
-        Test that we can apply a `filter.is_encrypted` filter against a remote invite
-        room without any `unsigned.invite_room_state` (stripped state).
-        """
-        user1_id = self.register_user("user1", "pass")
-        user1_tok = self.login(user1_id, "pass")
-
-        # Create a remote invite room without any `unsigned.invite_room_state`
-        _remote_invite_room_id = self._create_remote_invite_room_for_user(
-            user1_id, None
-        )
-
-        # Create an unencrypted room
-        room_id = self.helper.create_room_as(user1_id, tok=user1_tok)
-
-        # Create an encrypted room
-        encrypted_room_id = self.helper.create_room_as(user1_id, tok=user1_tok)
-        self.helper.send_state(
-            encrypted_room_id,
-            EventTypes.RoomEncryption,
-            {EventContentFields.ENCRYPTION_ALGORITHM: "m.megolm.v1.aes-sha2"},
-            tok=user1_tok,
-        )
-
-        after_rooms_token = self.event_sources.get_current_token()
-
-        # Get the rooms the user should be syncing with
-        sync_room_map = self._get_sync_room_ids_for_user(
-            UserID.from_string(user1_id),
-            from_token=None,
-            to_token=after_rooms_token,
-        )
-
-        # Try with `is_encrypted=True`
-        truthy_filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(
-                    is_encrypted=True,
-                ),
-                after_rooms_token,
-            )
-        )
-
-        # `remote_invite_room_id` should not appear because we can't figure out whether
-        # it is encrypted or not (no stripped state, `unsigned.invite_room_state`).
-        self.assertEqual(truthy_filtered_room_map.keys(), {encrypted_room_id})
-
-        # Try with `is_encrypted=False`
-        falsy_filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(
-                    is_encrypted=False,
-                ),
-                after_rooms_token,
-            )
-        )
-
-        # `remote_invite_room_id` should not appear because we can't figure out whether
-        # it is encrypted or not (no stripped state, `unsigned.invite_room_state`).
-        self.assertEqual(falsy_filtered_room_map.keys(), {room_id})
-
-    def test_filter_encrypted_with_remote_invite_encrypted_room(self) -> None:
-        """
-        Test that we can apply a `filter.is_encrypted` filter against a remote invite
-        encrypted room with some `unsigned.invite_room_state` (stripped state).
-        """
-        user1_id = self.register_user("user1", "pass")
-        user1_tok = self.login(user1_id, "pass")
-
-        # Create a remote invite room with some `unsigned.invite_room_state`
-        # indicating that the room is encrypted.
-        remote_invite_room_id = self._create_remote_invite_room_for_user(
-            user1_id,
-            [
-                StrippedStateEvent(
-                    type=EventTypes.Create,
-                    state_key="",
-                    sender="@inviter:remote_server",
-                    content={
-                        EventContentFields.ROOM_CREATOR: "@inviter:remote_server",
-                        EventContentFields.ROOM_VERSION: RoomVersions.V10.identifier,
-                    },
-                ),
-                StrippedStateEvent(
-                    type=EventTypes.RoomEncryption,
-                    state_key="",
-                    sender="@inviter:remote_server",
-                    content={
-                        EventContentFields.ENCRYPTION_ALGORITHM: "m.megolm.v1.aes-sha2",
-                    },
-                ),
-            ],
-        )
-
-        # Create an unencrypted room
-        room_id = self.helper.create_room_as(user1_id, tok=user1_tok)
-
-        # Create an encrypted room
-        encrypted_room_id = self.helper.create_room_as(user1_id, tok=user1_tok)
-        self.helper.send_state(
-            encrypted_room_id,
-            EventTypes.RoomEncryption,
-            {EventContentFields.ENCRYPTION_ALGORITHM: "m.megolm.v1.aes-sha2"},
-            tok=user1_tok,
-        )
-
-        after_rooms_token = self.event_sources.get_current_token()
-
-        # Get the rooms the user should be syncing with
-        sync_room_map = self._get_sync_room_ids_for_user(
-            UserID.from_string(user1_id),
-            from_token=None,
-            to_token=after_rooms_token,
-        )
-
-        # Try with `is_encrypted=True`
-        truthy_filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(
-                    is_encrypted=True,
-                ),
-                after_rooms_token,
-            )
-        )
-
-        # `remote_invite_room_id` should appear here because it is encrypted
-        # according to the stripped state
-        self.assertEqual(
-            truthy_filtered_room_map.keys(), {encrypted_room_id, remote_invite_room_id}
-        )
-
-        # Try with `is_encrypted=False`
-        falsy_filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(
-                    is_encrypted=False,
-                ),
-                after_rooms_token,
-            )
-        )
-
-        # `remote_invite_room_id` should not appear here because it is encrypted
-        # according to the stripped state
-        self.assertEqual(falsy_filtered_room_map.keys(), {room_id})
-
-    def test_filter_encrypted_with_remote_invite_unencrypted_room(self) -> None:
-        """
-        Test that we can apply a `filter.is_encrypted` filter against a remote invite
-        unencrypted room with some `unsigned.invite_room_state` (stripped state).
-        """
-        user1_id = self.register_user("user1", "pass")
-        user1_tok = self.login(user1_id, "pass")
-
-        # Create a remote invite room with some `unsigned.invite_room_state`
-        # but don't set any room encryption event.
-        remote_invite_room_id = self._create_remote_invite_room_for_user(
-            user1_id,
-            [
-                StrippedStateEvent(
-                    type=EventTypes.Create,
-                    state_key="",
-                    sender="@inviter:remote_server",
-                    content={
-                        EventContentFields.ROOM_CREATOR: "@inviter:remote_server",
-                        EventContentFields.ROOM_VERSION: RoomVersions.V10.identifier,
-                    },
-                ),
-                # No room encryption event
-            ],
-        )
-
-        # Create an unencrypted room
-        room_id = self.helper.create_room_as(user1_id, tok=user1_tok)
-
-        # Create an encrypted room
-        encrypted_room_id = self.helper.create_room_as(user1_id, tok=user1_tok)
-        self.helper.send_state(
-            encrypted_room_id,
-            EventTypes.RoomEncryption,
-            {EventContentFields.ENCRYPTION_ALGORITHM: "m.megolm.v1.aes-sha2"},
-            tok=user1_tok,
-        )
-
-        after_rooms_token = self.event_sources.get_current_token()
-
-        # Get the rooms the user should be syncing with
-        sync_room_map = self._get_sync_room_ids_for_user(
-            UserID.from_string(user1_id),
-            from_token=None,
-            to_token=after_rooms_token,
-        )
-
-        # Try with `is_encrypted=True`
-        truthy_filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(
-                    is_encrypted=True,
-                ),
-                after_rooms_token,
-            )
-        )
-
-        # `remote_invite_room_id` should not appear here because it is unencrypted
-        # according to the stripped state
-        self.assertEqual(truthy_filtered_room_map.keys(), {encrypted_room_id})
-
-        # Try with `is_encrypted=False`
-        falsy_filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(
-                    is_encrypted=False,
-                ),
-                after_rooms_token,
-            )
-        )
-
-        # `remote_invite_room_id` should appear because it is unencrypted according to
-        # the stripped state
-        self.assertEqual(
-            falsy_filtered_room_map.keys(), {room_id, remote_invite_room_id}
-        )
-
-    def test_filter_invite_rooms(self) -> None:
-        """
-        Test `filter.is_invite` for rooms that the user has been invited to
-        """
-        user1_id = self.register_user("user1", "pass")
-        user1_tok = self.login(user1_id, "pass")
-        user2_id = self.register_user("user2", "pass")
-        user2_tok = self.login(user2_id, "pass")
-
-        # Create a normal room
-        room_id = self.helper.create_room_as(user2_id, tok=user2_tok)
-        self.helper.join(room_id, user1_id, tok=user1_tok)
-
-        # Create a room that user1 is invited to
-        invite_room_id = self.helper.create_room_as(user2_id, tok=user2_tok)
-        self.helper.invite(invite_room_id, src=user2_id, targ=user1_id, tok=user2_tok)
-
-        after_rooms_token = self.event_sources.get_current_token()
-
-        # Get the rooms the user should be syncing with
-        sync_room_map = self._get_sync_room_ids_for_user(
-            UserID.from_string(user1_id),
-            from_token=None,
-            to_token=after_rooms_token,
-        )
-
-        # Try with `is_invite=True`
-        truthy_filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(
-                    is_invite=True,
-                ),
-                after_rooms_token,
-            )
-        )
-
-        self.assertEqual(truthy_filtered_room_map.keys(), {invite_room_id})
-
-        # Try with `is_invite=False`
-        falsy_filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(
-                    is_invite=False,
-                ),
-                after_rooms_token,
-            )
-        )
-
-        self.assertEqual(falsy_filtered_room_map.keys(), {room_id})
-
-    def test_filter_room_types(self) -> None:
-        """
-        Test `filter.room_types` for different room types
-        """
-        user1_id = self.register_user("user1", "pass")
-        user1_tok = self.login(user1_id, "pass")
-
-        # Create a normal room (no room type)
-        room_id = self.helper.create_room_as(user1_id, tok=user1_tok)
-
-        # Create a space room
-        space_room_id = self.helper.create_room_as(
-            user1_id,
-            tok=user1_tok,
-            extra_content={
-                "creation_content": {EventContentFields.ROOM_TYPE: RoomTypes.SPACE}
-            },
-        )
-
-        # Create an arbitrarily typed room
-        foo_room_id = self.helper.create_room_as(
-            user1_id,
-            tok=user1_tok,
-            extra_content={
-                "creation_content": {
-                    EventContentFields.ROOM_TYPE: "org.matrix.foobarbaz"
-                }
-            },
-        )
-
-        after_rooms_token = self.event_sources.get_current_token()
-
-        # Get the rooms the user should be syncing with
-        sync_room_map = self._get_sync_room_ids_for_user(
-            UserID.from_string(user1_id),
-            from_token=None,
-            to_token=after_rooms_token,
-        )
-
-        # Try finding only normal rooms
-        filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(room_types=[None]),
-                after_rooms_token,
-            )
-        )
-
-        self.assertEqual(filtered_room_map.keys(), {room_id})
-
-        # Try finding only spaces
-        filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(room_types=[RoomTypes.SPACE]),
-                after_rooms_token,
-            )
-        )
-
-        self.assertEqual(filtered_room_map.keys(), {space_room_id})
-
-        # Try finding normal rooms and spaces
-        filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(
-                    room_types=[None, RoomTypes.SPACE]
-                ),
-                after_rooms_token,
-            )
-        )
-
-        self.assertEqual(filtered_room_map.keys(), {room_id, space_room_id})
-
-        # Try finding an arbitrary room type
-        filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(
-                    room_types=["org.matrix.foobarbaz"]
-                ),
-                after_rooms_token,
-            )
-        )
-
-        self.assertEqual(filtered_room_map.keys(), {foo_room_id})
-
-    def test_filter_not_room_types(self) -> None:
-        """
-        Test `filter.not_room_types` for different room types
-        """
-        user1_id = self.register_user("user1", "pass")
-        user1_tok = self.login(user1_id, "pass")
-
-        # Create a normal room (no room type)
-        room_id = self.helper.create_room_as(user1_id, tok=user1_tok)
-
-        # Create a space room
-        space_room_id = self.helper.create_room_as(
-            user1_id,
-            tok=user1_tok,
-            extra_content={
-                "creation_content": {EventContentFields.ROOM_TYPE: RoomTypes.SPACE}
-            },
-        )
-
-        # Create an arbitrarily typed room
-        foo_room_id = self.helper.create_room_as(
-            user1_id,
-            tok=user1_tok,
-            extra_content={
-                "creation_content": {
-                    EventContentFields.ROOM_TYPE: "org.matrix.foobarbaz"
-                }
-            },
-        )
-
-        after_rooms_token = self.event_sources.get_current_token()
-
-        # Get the rooms the user should be syncing with
-        sync_room_map = self._get_sync_room_ids_for_user(
-            UserID.from_string(user1_id),
-            from_token=None,
-            to_token=after_rooms_token,
-        )
-
-        # Try finding *NOT* normal rooms
-        filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(not_room_types=[None]),
-                after_rooms_token,
-            )
-        )
-
-        self.assertEqual(filtered_room_map.keys(), {space_room_id, foo_room_id})
-
-        # Try finding *NOT* spaces
-        filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(
-                    not_room_types=[RoomTypes.SPACE]
-                ),
-                after_rooms_token,
-            )
-        )
-
-        self.assertEqual(filtered_room_map.keys(), {room_id, foo_room_id})
-
-        # Try finding *NOT* normal rooms or spaces
-        filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(
-                    not_room_types=[None, RoomTypes.SPACE]
-                ),
-                after_rooms_token,
-            )
-        )
-
-        self.assertEqual(filtered_room_map.keys(), {foo_room_id})
-
-        # Test how it behaves when we have both `room_types` and `not_room_types`.
-        # `not_room_types` should win.
-        filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(
-                    room_types=[None], not_room_types=[None]
-                ),
-                after_rooms_token,
-            )
-        )
-
-        # Nothing matches because nothing is both a normal room and not a normal room
-        self.assertEqual(filtered_room_map.keys(), set())
-
-        # Test how it behaves when we have both `room_types` and `not_room_types`.
-        # `not_room_types` should win.
-        filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(
-                    room_types=[None, RoomTypes.SPACE], not_room_types=[None]
-                ),
-                after_rooms_token,
-            )
-        )
-
-        self.assertEqual(filtered_room_map.keys(), {space_room_id})
-
-    def test_filter_room_types_server_left_room(self) -> None:
-        """
-        Test that we can apply a `filter.room_types` against a room that everyone has left.
-        """
-        user1_id = self.register_user("user1", "pass")
-        user1_tok = self.login(user1_id, "pass")
-
-        before_rooms_token = self.event_sources.get_current_token()
-
-        # Create a normal room (no room type)
-        room_id = self.helper.create_room_as(user1_id, tok=user1_tok)
-        # Leave the room
-        self.helper.leave(room_id, user1_id, tok=user1_tok)
-
-        # Create a space room
-        space_room_id = self.helper.create_room_as(
-            user1_id,
-            tok=user1_tok,
-            extra_content={
-                "creation_content": {EventContentFields.ROOM_TYPE: RoomTypes.SPACE}
-            },
-        )
-        # Leave the room
-        self.helper.leave(space_room_id, user1_id, tok=user1_tok)
-
-        after_rooms_token = self.event_sources.get_current_token()
-
-        # Get the rooms the user should be syncing with
-        sync_room_map = self._get_sync_room_ids_for_user(
-            UserID.from_string(user1_id),
-            # We're using a `from_token` so that the room is considered `newly_left` and
-            # appears in our list of relevant sync rooms
-            from_token=before_rooms_token,
-            to_token=after_rooms_token,
-        )
-
-        # Try finding only normal rooms
-        filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(room_types=[None]),
-                after_rooms_token,
-            )
-        )
-
-        self.assertEqual(filtered_room_map.keys(), {room_id})
-
-        # Try finding only spaces
-        filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(room_types=[RoomTypes.SPACE]),
-                after_rooms_token,
-            )
-        )
-
-        self.assertEqual(filtered_room_map.keys(), {space_room_id})
-
-    def test_filter_room_types_server_left_room2(self) -> None:
-        """
-        Test that we can apply a `filter.room_types` against a room that everyone has left.
-
-        There is still someone local who is invited to the rooms but that doesn't affect
-        whether the server is participating in the room (users need to be joined).
-        """
-        user1_id = self.register_user("user1", "pass")
-        user1_tok = self.login(user1_id, "pass")
-        user2_id = self.register_user("user2", "pass")
-        _user2_tok = self.login(user2_id, "pass")
-
-        before_rooms_token = self.event_sources.get_current_token()
-
-        # Create a normal room (no room type)
-        room_id = self.helper.create_room_as(user1_id, tok=user1_tok)
-        # Invite user2
-        self.helper.invite(room_id, targ=user2_id, tok=user1_tok)
-        # User1 leaves the room
-        self.helper.leave(room_id, user1_id, tok=user1_tok)
-
-        # Create a space room
-        space_room_id = self.helper.create_room_as(
-            user1_id,
-            tok=user1_tok,
-            extra_content={
-                "creation_content": {EventContentFields.ROOM_TYPE: RoomTypes.SPACE}
-            },
-        )
-        # Invite user2
-        self.helper.invite(space_room_id, targ=user2_id, tok=user1_tok)
-        # User1 leaves the room
-        self.helper.leave(space_room_id, user1_id, tok=user1_tok)
-
-        after_rooms_token = self.event_sources.get_current_token()
-
-        # Get the rooms the user should be syncing with
-        sync_room_map = self._get_sync_room_ids_for_user(
-            UserID.from_string(user1_id),
-            # We're using a `from_token` so that the room is considered `newly_left` and
-            # appears in our list of relevant sync rooms
-            from_token=before_rooms_token,
-            to_token=after_rooms_token,
-        )
-
-        # Try finding only normal rooms
-        filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(room_types=[None]),
-                after_rooms_token,
-            )
-        )
-
-        self.assertEqual(filtered_room_map.keys(), {room_id})
-
-        # Try finding only spaces
-        filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(room_types=[RoomTypes.SPACE]),
-                after_rooms_token,
-            )
-        )
-
-        self.assertEqual(filtered_room_map.keys(), {space_room_id})
-
-    def test_filter_room_types_with_remote_invite_room_no_stripped_state(self) -> None:
-        """
-        Test that we can apply a `filter.room_types` filter against a remote invite
-        room without any `unsigned.invite_room_state` (stripped state).
-        """
-        user1_id = self.register_user("user1", "pass")
-        user1_tok = self.login(user1_id, "pass")
-
-        # Create a remote invite room without any `unsigned.invite_room_state`
-        _remote_invite_room_id = self._create_remote_invite_room_for_user(
-            user1_id, None
-        )
-
-        # Create a normal room (no room type)
-        room_id = self.helper.create_room_as(user1_id, tok=user1_tok)
-
-        # Create a space room
-        space_room_id = self.helper.create_room_as(
-            user1_id,
-            tok=user1_tok,
-            extra_content={
-                "creation_content": {EventContentFields.ROOM_TYPE: RoomTypes.SPACE}
-            },
-        )
-
-        after_rooms_token = self.event_sources.get_current_token()
-
-        # Get the rooms the user should be syncing with
-        sync_room_map = self._get_sync_room_ids_for_user(
-            UserID.from_string(user1_id),
-            from_token=None,
-            to_token=after_rooms_token,
-        )
-
-        # Try finding only normal rooms
-        filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(room_types=[None]),
-                after_rooms_token,
-            )
-        )
-
-        # `remote_invite_room_id` should not appear because we can't figure out what
-        # room type it is (no stripped state, `unsigned.invite_room_state`)
-        self.assertEqual(filtered_room_map.keys(), {room_id})
-
-        # Try finding only spaces
-        filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(room_types=[RoomTypes.SPACE]),
-                after_rooms_token,
-            )
-        )
-
-        # `remote_invite_room_id` should not appear because we can't figure out what
-        # room type it is (no stripped state, `unsigned.invite_room_state`)
-        self.assertEqual(filtered_room_map.keys(), {space_room_id})
-
-    def test_filter_room_types_with_remote_invite_space(self) -> None:
-        """
-        Test that we can apply a `filter.room_types` filter against a remote invite
-        to a space room with some `unsigned.invite_room_state` (stripped state).
-        """
-        user1_id = self.register_user("user1", "pass")
-        user1_tok = self.login(user1_id, "pass")
-
-        # Create a remote invite room with some `unsigned.invite_room_state` indicating
-        # that it is a space room
-        remote_invite_room_id = self._create_remote_invite_room_for_user(
-            user1_id,
-            [
-                StrippedStateEvent(
-                    type=EventTypes.Create,
-                    state_key="",
-                    sender="@inviter:remote_server",
-                    content={
-                        EventContentFields.ROOM_CREATOR: "@inviter:remote_server",
-                        EventContentFields.ROOM_VERSION: RoomVersions.V10.identifier,
-                        # Specify that it is a space room
-                        EventContentFields.ROOM_TYPE: RoomTypes.SPACE,
-                    },
-                ),
-            ],
-        )
-
-        # Create a normal room (no room type)
-        room_id = self.helper.create_room_as(user1_id, tok=user1_tok)
-
-        # Create a space room
-        space_room_id = self.helper.create_room_as(
-            user1_id,
-            tok=user1_tok,
-            extra_content={
-                "creation_content": {EventContentFields.ROOM_TYPE: RoomTypes.SPACE}
-            },
-        )
-
-        after_rooms_token = self.event_sources.get_current_token()
-
-        # Get the rooms the user should be syncing with
-        sync_room_map = self._get_sync_room_ids_for_user(
-            UserID.from_string(user1_id),
-            from_token=None,
-            to_token=after_rooms_token,
-        )
-
-        # Try finding only normal rooms
-        filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(room_types=[None]),
-                after_rooms_token,
-            )
-        )
-
-        # `remote_invite_room_id` should not appear here because it is a space room
-        # according to the stripped state
-        self.assertEqual(filtered_room_map.keys(), {room_id})
-
-        # Try finding only spaces
-        filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(room_types=[RoomTypes.SPACE]),
-                after_rooms_token,
-            )
-        )
-
-        # `remote_invite_room_id` should appear here because it is a space room
-        # according to the stripped state
-        self.assertEqual(
-            filtered_room_map.keys(), {space_room_id, remote_invite_room_id}
-        )
-
-    def test_filter_room_types_with_remote_invite_normal_room(self) -> None:
-        """
-        Test that we can apply a `filter.room_types` filter against a remote invite
-        to a normal room with some `unsigned.invite_room_state` (stripped state).
-        """
-        user1_id = self.register_user("user1", "pass")
-        user1_tok = self.login(user1_id, "pass")
-
-        # Create a remote invite room with some `unsigned.invite_room_state`
-        # but the create event does not specify a room type (normal room)
-        remote_invite_room_id = self._create_remote_invite_room_for_user(
-            user1_id,
-            [
-                StrippedStateEvent(
-                    type=EventTypes.Create,
-                    state_key="",
-                    sender="@inviter:remote_server",
-                    content={
-                        EventContentFields.ROOM_CREATOR: "@inviter:remote_server",
-                        EventContentFields.ROOM_VERSION: RoomVersions.V10.identifier,
-                        # No room type means this is a normal room
-                    },
-                ),
-            ],
-        )
-
-        # Create a normal room (no room type)
-        room_id = self.helper.create_room_as(user1_id, tok=user1_tok)
-
-        # Create a space room
-        space_room_id = self.helper.create_room_as(
-            user1_id,
-            tok=user1_tok,
-            extra_content={
-                "creation_content": {EventContentFields.ROOM_TYPE: RoomTypes.SPACE}
-            },
-        )
-
-        after_rooms_token = self.event_sources.get_current_token()
-
-        # Get the rooms the user should be syncing with
-        sync_room_map = self._get_sync_room_ids_for_user(
-            UserID.from_string(user1_id),
-            from_token=None,
-            to_token=after_rooms_token,
-        )
-
-        # Try finding only normal rooms
-        filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(room_types=[None]),
-                after_rooms_token,
-            )
-        )
-
-        # `remote_invite_room_id` should appear here because it is a normal room
-        # according to the stripped state (no room type)
-        self.assertEqual(filtered_room_map.keys(), {room_id, remote_invite_room_id})
-
-        # Try finding only spaces
-        filtered_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms(
-                UserID.from_string(user1_id),
-                sync_room_map,
-                SlidingSyncConfig.SlidingSyncList.Filters(room_types=[RoomTypes.SPACE]),
-                after_rooms_token,
-            )
-        )
-
-        # `remote_invite_room_id` should not appear here because it is a normal room
-        # according to the stripped state (no room type)
-        self.assertEqual(filtered_room_map.keys(), {space_room_id})
+        self.assertTrue(room_id1 in newly_left)
 
 
 class SortRoomsTestCase(HomeserverTestCase):
@@ -4360,26 +3768,27 @@ class SortRoomsTestCase(HomeserverTestCase):
         self,
         user: UserID,
         to_token: StreamToken,
-        from_token: Optional[StreamToken],
-    ) -> Dict[str, _RoomMembershipForUser]:
+        from_token: StreamToken | None,
+    ) -> tuple[dict[str, RoomsForUserType], AbstractSet[str], AbstractSet[str]]:
         """
         Get the rooms the user should be syncing with
         """
-        room_membership_for_user_map = self.get_success(
-            self.sliding_sync_handler.get_room_membership_for_user_at_to_token(
+        room_membership_for_user_map, newly_joined, newly_left = self.get_success(
+            self.sliding_sync_handler.room_lists.get_room_membership_for_user_at_to_token(
                 user=user,
                 from_token=from_token,
                 to_token=to_token,
             )
         )
         filtered_sync_room_map = self.get_success(
-            self.sliding_sync_handler.filter_rooms_relevant_for_sync(
+            self.sliding_sync_handler.room_lists.filter_rooms_relevant_for_sync(
                 user=user,
                 room_membership_for_user_map=room_membership_for_user_map,
+                newly_left_room_ids=newly_left,
             )
         )
 
-        return filtered_sync_room_map
+        return filtered_sync_room_map, newly_joined, newly_left
 
     def test_sort_activity_basic(self) -> None:
         """
@@ -4400,7 +3809,7 @@ class SortRoomsTestCase(HomeserverTestCase):
         after_rooms_token = self.event_sources.get_current_token()
 
         # Get the rooms the user should be syncing with
-        sync_room_map = self._get_sync_room_ids_for_user(
+        sync_room_map, newly_joined, newly_left = self._get_sync_room_ids_for_user(
             UserID.from_string(user1_id),
             from_token=None,
             to_token=after_rooms_token,
@@ -4408,7 +3817,7 @@ class SortRoomsTestCase(HomeserverTestCase):
 
         # Sort the rooms (what we're testing)
         sorted_sync_rooms = self.get_success(
-            self.sliding_sync_handler.sort_rooms(
+            self.sliding_sync_handler.room_lists.sort_rooms(
                 sync_room_map=sync_room_map,
                 to_token=after_rooms_token,
             )
@@ -4481,7 +3890,7 @@ class SortRoomsTestCase(HomeserverTestCase):
         self.helper.send(room_id3, "activity in room3", tok=user2_tok)
 
         # Get the rooms the user should be syncing with
-        sync_room_map = self._get_sync_room_ids_for_user(
+        sync_room_map, newly_joined, newly_left = self._get_sync_room_ids_for_user(
             UserID.from_string(user1_id),
             from_token=before_rooms_token,
             to_token=after_rooms_token,
@@ -4489,7 +3898,7 @@ class SortRoomsTestCase(HomeserverTestCase):
 
         # Sort the rooms (what we're testing)
         sorted_sync_rooms = self.get_success(
-            self.sliding_sync_handler.sort_rooms(
+            self.sliding_sync_handler.room_lists.sort_rooms(
                 sync_room_map=sync_room_map,
                 to_token=after_rooms_token,
             )
@@ -4545,7 +3954,7 @@ class SortRoomsTestCase(HomeserverTestCase):
         after_rooms_token = self.event_sources.get_current_token()
 
         # Get the rooms the user should be syncing with
-        sync_room_map = self._get_sync_room_ids_for_user(
+        sync_room_map, newly_joined, newly_left = self._get_sync_room_ids_for_user(
             UserID.from_string(user1_id),
             from_token=None,
             to_token=after_rooms_token,
@@ -4553,7 +3962,7 @@ class SortRoomsTestCase(HomeserverTestCase):
 
         # Sort the rooms (what we're testing)
         sorted_sync_rooms = self.get_success(
-            self.sliding_sync_handler.sort_rooms(
+            self.sliding_sync_handler.room_lists.sort_rooms(
                 sync_room_map=sync_room_map,
                 to_token=after_rooms_token,
             )
@@ -4564,4 +3973,1243 @@ class SortRoomsTestCase(HomeserverTestCase):
             # room1 sorts before room2 because it has the latest event (the reaction).
             # We only care about the *latest* event in the room.
             [room_id1, room_id2],
+        )
+
+
+@attr.s(slots=True, auto_attribs=True, frozen=True)
+class RequiredStateChangesTestParameters:
+    previous_required_state_map: dict[str, set[str]]
+    request_required_state_map: dict[str, set[str]]
+    state_deltas: StateMap[str]
+    expected_with_state_deltas: _RequiredStateChangesReturn
+    expected_without_state_deltas: _RequiredStateChangesReturn
+
+    previously_returned_lazy_user_ids: AbstractSet[str] = frozenset()
+    request_lazy_load_user_ids: AbstractSet[str] = frozenset()
+
+
+class RequiredStateChangesTestCase(unittest.TestCase):
+    """Test cases for `_required_state_changes`"""
+
+    @parameterized.expand(
+        [
+            (
+                "simple_no_change",
+                """Test no change to required state""",
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={"type1": {"state_key"}},
+                    request_required_state_map={"type1": {"state_key"}},
+                    state_deltas={("type1", "state_key"): "$event_id"},
+                    # No changes
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        None, StateFilter.none()
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        None, StateFilter.none()
+                    ),
+                ),
+            ),
+            (
+                "simple_add_type",
+                """Test adding a type to the config""",
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={"type1": {"state_key"}},
+                    request_required_state_map={
+                        "type1": {"state_key"},
+                        "type2": {"state_key"},
+                    },
+                    state_deltas={("type2", "state_key"): "$event_id"},
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        # We've added a type so we should persist the changed required state
+                        # config.
+                        {"type1": {"state_key"}, "type2": {"state_key"}},
+                        # We should see the new type added
+                        StateFilter.from_types([("type2", "state_key")]),
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        {"type1": {"state_key"}, "type2": {"state_key"}},
+                        StateFilter.from_types([("type2", "state_key")]),
+                    ),
+                ),
+            ),
+            (
+                "simple_add_type_from_nothing",
+                """Test adding a type to the config when previously requesting nothing""",
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={},
+                    request_required_state_map={
+                        "type1": {"state_key"},
+                        "type2": {"state_key"},
+                    },
+                    state_deltas={("type2", "state_key"): "$event_id"},
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        # We've added a type so we should persist the changed required state
+                        # config.
+                        {"type1": {"state_key"}, "type2": {"state_key"}},
+                        # We should see the new types added
+                        StateFilter.from_types(
+                            [("type1", "state_key"), ("type2", "state_key")]
+                        ),
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        {"type1": {"state_key"}, "type2": {"state_key"}},
+                        StateFilter.from_types(
+                            [("type1", "state_key"), ("type2", "state_key")]
+                        ),
+                    ),
+                ),
+            ),
+            (
+                "simple_add_state_key",
+                """Test adding a state key to the config""",
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={"type": {"state_key1"}},
+                    request_required_state_map={"type": {"state_key1", "state_key2"}},
+                    state_deltas={("type", "state_key2"): "$event_id"},
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        # We've added a key so we should persist the changed required state
+                        # config.
+                        {"type": {"state_key1", "state_key2"}},
+                        # We should see the new state_keys added
+                        StateFilter.from_types([("type", "state_key2")]),
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        {"type": {"state_key1", "state_key2"}},
+                        StateFilter.from_types([("type", "state_key2")]),
+                    ),
+                ),
+            ),
+            (
+                "simple_retain_previous_state_keys",
+                """Test adding a state key to the config and retaining a previously sent state_key""",
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={"type": {"state_key1"}},
+                    request_required_state_map={"type": {"state_key2", "state_key3"}},
+                    state_deltas={("type", "state_key2"): "$event_id"},
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        # We've added a key so we should persist the changed required state
+                        # config.
+                        #
+                        # Retain `state_key1` from the `previous_required_state_map`
+                        {"type": {"state_key1", "state_key2", "state_key3"}},
+                        # We should see the new state_keys added
+                        StateFilter.from_types(
+                            [("type", "state_key2"), ("type", "state_key3")]
+                        ),
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        {"type": {"state_key1", "state_key2", "state_key3"}},
+                        StateFilter.from_types(
+                            [("type", "state_key2"), ("type", "state_key3")]
+                        ),
+                    ),
+                ),
+            ),
+            (
+                "simple_remove_type",
+                """
+                Test removing a type from the config when there are a matching state
+                delta does cause the persisted required state config to change
+
+                Test removing a type from the config when there are no matching state
+                deltas does *not* cause the persisted required state config to change
+                """,
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={
+                        "type1": {"state_key"},
+                        "type2": {"state_key"},
+                    },
+                    request_required_state_map={"type1": {"state_key"}},
+                    state_deltas={("type2", "state_key"): "$event_id"},
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        # Remove `type2` since there's been a change to that state,
+                        # (persist the change to required state). That way next time,
+                        # they request `type2`, we see that we haven't sent it before
+                        # and send the new state. (we should still keep track that we've
+                        # sent `type1` before).
+                        {"type1": {"state_key"}},
+                        # We don't need to request anything more if they are requesting
+                        # less state now
+                        StateFilter.none(),
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        # `type2` is no longer requested but since that state hasn't
+                        # changed, nothing should change (we should still keep track
+                        # that we've sent `type2` before).
+                        None,
+                        # We don't need to request anything more if they are requesting
+                        # less state now
+                        StateFilter.none(),
+                    ),
+                ),
+            ),
+            (
+                "simple_remove_type_to_nothing",
+                """
+                Test removing a type from the config and no longer requesting any state
+                """,
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={
+                        "type1": {"state_key"},
+                        "type2": {"state_key"},
+                    },
+                    request_required_state_map={},
+                    state_deltas={("type2", "state_key"): "$event_id"},
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        # Remove `type2` since there's been a change to that state,
+                        # (persist the change to required state). That way next time,
+                        # they request `type2`, we see that we haven't sent it before
+                        # and send the new state. (we should still keep track that we've
+                        # sent `type1` before).
+                        {"type1": {"state_key"}},
+                        # We don't need to request anything more if they are requesting
+                        # less state now
+                        StateFilter.none(),
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        # `type2` is no longer requested but since that state hasn't
+                        # changed, nothing should change (we should still keep track
+                        # that we've sent `type2` before).
+                        None,
+                        # We don't need to request anything more if they are requesting
+                        # less state now
+                        StateFilter.none(),
+                    ),
+                ),
+            ),
+            (
+                "simple_remove_state_key",
+                """
+                Test removing a state_key from the config
+                """,
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={"type": {"state_key1", "state_key2"}},
+                    request_required_state_map={"type": {"state_key1"}},
+                    state_deltas={("type", "state_key2"): "$event_id"},
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        # Remove `(type, state_key2)` since there's been a change
+                        # to that state (persist the change to required state).
+                        # That way next time, they request `(type, state_key2)`, we see
+                        # that we haven't sent it before and send the new state. (we
+                        # should still keep track that we've sent `(type, state_key1)`
+                        # before).
+                        {"type": {"state_key1"}},
+                        # We don't need to request anything more if they are requesting
+                        # less state now
+                        StateFilter.none(),
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        # `(type, state_key2)` is no longer requested but since that
+                        # state hasn't changed, nothing should change (we should still
+                        # keep track that we've sent `(type, state_key1)` and `(type,
+                        # state_key2)` before).
+                        None,
+                        # We don't need to request anything more if they are requesting
+                        # less state now
+                        StateFilter.none(),
+                    ),
+                ),
+            ),
+            (
+                "type_wildcards_add",
+                """
+                Test adding a wildcard type causes the persisted required state config
+                to change and we request everything.
+
+                If a event type wildcard has been added or removed we don't try and do
+                anything fancy, and instead always update the effective room required
+                state config to match the request.
+                """,
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={"type1": {"state_key2"}},
+                    request_required_state_map={
+                        "type1": {"state_key2"},
+                        StateValues.WILDCARD: {"state_key"},
+                    },
+                    state_deltas={
+                        ("other_type", "state_key"): "$event_id",
+                    },
+                    # We've added a wildcard, so we persist the change and request everything
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        {"type1": {"state_key2"}, StateValues.WILDCARD: {"state_key"}},
+                        StateFilter.all(),
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        {"type1": {"state_key2"}, StateValues.WILDCARD: {"state_key"}},
+                        StateFilter.all(),
+                    ),
+                ),
+            ),
+            (
+                "type_wildcards_remove",
+                """
+                Test removing a wildcard type causes the persisted required state config
+                to change and request nothing.
+
+                If a event type wildcard has been added or removed we don't try and do
+                anything fancy, and instead always update the effective room required
+                state config to match the request.
+                """,
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={
+                        "type1": {"state_key2"},
+                        StateValues.WILDCARD: {"state_key"},
+                    },
+                    request_required_state_map={"type1": {"state_key2"}},
+                    state_deltas={
+                        ("other_type", "state_key"): "$event_id",
+                    },
+                    # We've removed a type wildcard, so we persist the change but don't request anything
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        {"type1": {"state_key2"}},
+                        # We don't need to request anything more if they are requesting
+                        # less state now
+                        StateFilter.none(),
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        {"type1": {"state_key2"}},
+                        # We don't need to request anything more if they are requesting
+                        # less state now
+                        StateFilter.none(),
+                    ),
+                ),
+            ),
+            (
+                "state_key_wildcards_add",
+                """Test adding a wildcard state_key""",
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={"type1": {"state_key"}},
+                    request_required_state_map={
+                        "type1": {"state_key"},
+                        "type2": {StateValues.WILDCARD},
+                    },
+                    state_deltas={("type2", "state_key"): "$event_id"},
+                    # We've added a wildcard state_key, so we persist the change and
+                    # request all of the state for that type
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        {"type1": {"state_key"}, "type2": {StateValues.WILDCARD}},
+                        StateFilter.from_types([("type2", None)]),
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        {"type1": {"state_key"}, "type2": {StateValues.WILDCARD}},
+                        StateFilter.from_types([("type2", None)]),
+                    ),
+                ),
+            ),
+            (
+                "state_key_wildcards_remove",
+                """Test removing a wildcard state_key""",
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={
+                        "type1": {"state_key"},
+                        "type2": {StateValues.WILDCARD},
+                    },
+                    request_required_state_map={"type1": {"state_key"}},
+                    state_deltas={("type2", "state_key"): "$event_id"},
+                    # We've removed a state_key wildcard, so we persist the change and
+                    # request nothing
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        {"type1": {"state_key"}},
+                        # We don't need to request anything more if they are requesting
+                        # less state now
+                        StateFilter.none(),
+                    ),
+                    # We've removed a state_key wildcard but there have been no matching
+                    # state changes, so no changes needed, just persist the
+                    # `request_required_state_map` as-is.
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        None,
+                        # We don't need to request anything more if they are requesting
+                        # less state now
+                        StateFilter.none(),
+                    ),
+                ),
+            ),
+            (
+                "state_key_remove_some",
+                """
+                Test that removing state keys work when only some of the state keys have
+                changed
+                """,
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={
+                        "type1": {"state_key1", "state_key2", "state_key3"}
+                    },
+                    request_required_state_map={"type1": {"state_key1"}},
+                    state_deltas={("type1", "state_key3"): "$event_id"},
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        # We've removed some state keys from the type, but only state_key3 was
+                        # changed so only that one should be removed.
+                        {"type1": {"state_key1", "state_key2"}},
+                        # We don't need to request anything more if they are requesting
+                        # less state now
+                        StateFilter.none(),
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        # No changes needed, just persist the
+                        # `request_required_state_map` as-is
+                        None,
+                        # We don't need to request anything more if they are requesting
+                        # less state now
+                        StateFilter.none(),
+                    ),
+                ),
+            ),
+            (
+                "state_key_me_add",
+                """
+                Test adding state keys work when using "$ME"
+                """,
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={},
+                    request_required_state_map={"type1": {StateValues.ME}},
+                    state_deltas={("type1", "@user:test"): "$event_id"},
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        # We've added a type so we should persist the changed required state
+                        # config.
+                        {"type1": {StateValues.ME}},
+                        # We should see the new state_keys added
+                        StateFilter.from_types([("type1", "@user:test")]),
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        {"type1": {StateValues.ME}},
+                        StateFilter.from_types([("type1", "@user:test")]),
+                    ),
+                ),
+            ),
+            (
+                "state_key_me_remove",
+                """
+                Test removing state keys work when using "$ME"
+                """,
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={"type1": {StateValues.ME}},
+                    request_required_state_map={},
+                    state_deltas={("type1", "@user:test"): "$event_id"},
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        # Remove `type1` since there's been a change to that state,
+                        # (persist the change to required state). That way next time,
+                        # they request `type1`, we see that we haven't sent it before
+                        # and send the new state. (if we were tracking that we sent any
+                        # other state, we should still keep track that).
+                        {},
+                        # We don't need to request anything more if they are requesting
+                        # less state now
+                        StateFilter.none(),
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        # `type1` is no longer requested but since that state hasn't
+                        # changed, nothing should change (we should still keep track
+                        # that we've sent `type1` before).
+                        None,
+                        # We don't need to request anything more if they are requesting
+                        # less state now
+                        StateFilter.none(),
+                    ),
+                ),
+            ),
+            (
+                "state_key_user_id_add",
+                """
+                Test adding state keys work when using your own user ID
+                """,
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={},
+                    request_required_state_map={"type1": {"@user:test"}},
+                    state_deltas={("type1", "@user:test"): "$event_id"},
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        # We've added a type so we should persist the changed required state
+                        # config.
+                        {"type1": {"@user:test"}},
+                        # We should see the new state_keys added
+                        StateFilter.from_types([("type1", "@user:test")]),
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        {"type1": {"@user:test"}},
+                        StateFilter.from_types([("type1", "@user:test")]),
+                    ),
+                ),
+            ),
+            (
+                "state_key_me_remove",
+                """
+                Test removing state keys work when using your own user ID
+                """,
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={"type1": {"@user:test"}},
+                    request_required_state_map={},
+                    state_deltas={("type1", "@user:test"): "$event_id"},
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        # Remove `type1` since there's been a change to that state,
+                        # (persist the change to required state). That way next time,
+                        # they request `type1`, we see that we haven't sent it before
+                        # and send the new state. (if we were tracking that we sent any
+                        # other state, we should still keep track that).
+                        {},
+                        # We don't need to request anything more if they are requesting
+                        # less state now
+                        StateFilter.none(),
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        # `type1` is no longer requested but since that state hasn't
+                        # changed, nothing should change (we should still keep track
+                        # that we've sent `type1` before).
+                        None,
+                        # We don't need to request anything more if they are requesting
+                        # less state now
+                        StateFilter.none(),
+                    ),
+                ),
+            ),
+            (
+                "state_key_lazy_add",
+                """
+                Test adding state keys work when using "$LAZY"
+                """,
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={},
+                    request_required_state_map={EventTypes.Member: {StateValues.LAZY}},
+                    state_deltas={(EventTypes.Member, "@user:test"): "$event_id"},
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        # If a "$LAZY" has been added or removed we always update the
+                        # required state to what was requested for simplicity.
+                        {EventTypes.Member: {StateValues.LAZY}},
+                        StateFilter.none(),
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        {EventTypes.Member: {StateValues.LAZY}},
+                        StateFilter.none(),
+                    ),
+                ),
+            ),
+            (
+                "state_key_lazy_remove",
+                """
+                Test removing state keys work when using "$LAZY"
+                """,
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={EventTypes.Member: {StateValues.LAZY}},
+                    request_required_state_map={},
+                    state_deltas={(EventTypes.Member, "@user:test"): "$event_id"},
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        # If a "$LAZY" has been added or removed we always update the
+                        # required state to what was requested for simplicity.
+                        {},
+                        # We don't need to request anything more if they are requesting
+                        # less state now
+                        StateFilter.none(),
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        # `EventTypes.Member` is no longer requested but since that
+                        # state hasn't changed, nothing should change (we should still
+                        # keep track that we've sent `EventTypes.Member` before).
+                        None,
+                        # We don't need to request anything more if they are requesting
+                        # less state now
+                        StateFilter.none(),
+                    ),
+                ),
+            ),
+            (
+                "state_key_lazy_keep_previous_memberships_and_no_new_memberships",
+                """
+                This test mimics a request with lazy-loading room members enabled where
+                we have previously sent down user2 and user3's membership events and now
+                we're sending down another response without any timeline events.
+                """,
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={EventTypes.Member: {StateValues.LAZY}},
+                    request_required_state_map={EventTypes.Member: {StateValues.LAZY}},
+                    previously_returned_lazy_user_ids={"@user2:test", "@user3:test"},
+                    request_lazy_load_user_ids=set(),
+                    state_deltas={(EventTypes.Member, "@user2:test"): "$event_id"},
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        # The `request_required_state_map` hasn't changed
+                        None,
+                        # We don't need to request anything more if they are requesting
+                        # less state now
+                        StateFilter.none(),
+                        # Previous request did not include any explicit members,
+                        # so there is no extra users to add to the lazy cache.
+                        extra_users_to_add_to_lazy_cache=frozenset(),
+                        # Remove "@user2:test" since that state has changed and is no
+                        # longer being requested anymore. Since something was removed,
+                        # we should persist the changed to required state. That way next
+                        # time, they request "@user2:test", we see that we haven't sent
+                        # it before and send the new state. (we should still keep track
+                        # that we've sent specific `EventTypes.Member` before)
+                        lazy_members_invalidated={"@user2:test"},
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        # The `request_required_state_map` hasn't changed
+                        None,
+                        # We don't need to request anything more if they are requesting
+                        # less state now
+                        StateFilter.none(),
+                        # Previous request did not include any explicit members,
+                        # so there is no extra users to add to the lazy cache.
+                        extra_users_to_add_to_lazy_cache=frozenset(),
+                        # Nothing should change (we should still keep track that
+                        # we've sent specific `EventTypes.Member` before).
+                        lazy_members_invalidated=frozenset(),
+                    ),
+                ),
+            ),
+            (
+                "state_key_lazy_keep_previous_memberships_with_new_memberships",
+                """
+                This test mimics a request with lazy-loading room members enabled where
+                we have previously sent down user2 and user3's membership events and now
+                we're sending down another response with a new event from user4.
+                """,
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={EventTypes.Member: {StateValues.LAZY}},
+                    request_required_state_map={EventTypes.Member: {StateValues.LAZY}},
+                    previously_returned_lazy_user_ids={"@user2:test", "@user3:test"},
+                    request_lazy_load_user_ids={"@user4:test"},
+                    state_deltas={(EventTypes.Member, "@user2:test"): "$event_id"},
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        # The `request_required_state_map` hasn't changed
+                        None,
+                        # We should see the new state_keys added
+                        StateFilter.from_types([(EventTypes.Member, "@user4:test")]),
+                        # Previous request did not include any explicit members,
+                        # so there is no extra users to add to the lazy cache.
+                        extra_users_to_add_to_lazy_cache=frozenset(),
+                        # Remove "@user2:test" since that state has changed and
+                        # is no longer being requested anymore. Since something
+                        # was removed, we also should persist the changed to
+                        # required state. That way next time, they request
+                        # "@user2:test", we see that we haven't sent it before
+                        # and send the new state. (we should still keep track
+                        # that we've sent specific `EventTypes.Member` before)
+                        lazy_members_invalidated={"@user2:test"},
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        # The `request_required_state_map` hasn't changed
+                        None,
+                        # We should see the new state_keys added
+                        StateFilter.from_types([(EventTypes.Member, "@user4:test")]),
+                        # Previous request did not include any explicit members,
+                        # so there is no extra users to add to the lazy cache.
+                        extra_users_to_add_to_lazy_cache=frozenset(),
+                        lazy_members_invalidated=frozenset(),
+                    ),
+                ),
+            ),
+            (
+                "state_key_expand_lazy_keep_previous_memberships",
+                """
+                Test expanding the `required_state` to lazy-loading room members.
+                """,
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={
+                        EventTypes.Member: {"@user2:test", "@user3:test"}
+                    },
+                    request_required_state_map={EventTypes.Member: {StateValues.LAZY}},
+                    previously_returned_lazy_user_ids=frozenset(),
+                    request_lazy_load_user_ids=frozenset(),
+                    state_deltas={(EventTypes.Member, "@user2:test"): "$event_id"},
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        # Since `StateValues.LAZY` was added, we should persist the
+                        # changed required state config.
+                        {EventTypes.Member: {StateValues.LAZY}},
+                        # No users are being lazy loaded, so nothing to request.
+                        StateFilter.none(),
+                        # Remember the fact that we've sent @user3 down before,
+                        # but not @user2 as that has been invalidated.
+                        extra_users_to_add_to_lazy_cache={"@user3:test"},
+                        # Nothing to invalidate as there are no existing lazy members.
+                        lazy_members_invalidated=frozenset(),
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        # Since `StateValues.LAZY` was added, we should persist the
+                        # changed required state config.
+                        {EventTypes.Member: {StateValues.LAZY}},
+                        # No users are being lazy loaded, so nothing to request.
+                        StateFilter.none(),
+                        # Remember the fact that we've sent the users down before.
+                        extra_users_to_add_to_lazy_cache={"@user2:test", "@user3:test"},
+                        # Nothing to invalidate as there are no existing lazy members.
+                        lazy_members_invalidated=frozenset(),
+                    ),
+                ),
+            ),
+            (
+                "state_key_expand_lazy_keep_previous_memberships_need_previous_sent",
+                """
+                Test expanding the `required_state` to lazy-loading room
+                members. If a previously explicit membership is requested then
+                we should not send it again (as it was already sent before).
+                """,
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={
+                        EventTypes.Member: {"@user2:test", "@user3:test"}
+                    },
+                    request_required_state_map={EventTypes.Member: {StateValues.LAZY}},
+                    previously_returned_lazy_user_ids=frozenset(),
+                    request_lazy_load_user_ids={"@user3:test"},
+                    state_deltas={(EventTypes.Member, "@user2:test"): "$event_id"},
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        # Since `StateValues.LAZY` was added, we should persist the
+                        # changed required state config.
+                        {EventTypes.Member: {StateValues.LAZY}},
+                        # We have already sent @user3 down before.
+                        #
+                        # `@user3:test` is required for lazy loading, but we've
+                        # already sent it down before (due to it being in
+                        # `previous_required_state_map`), so we don't need to
+                        # request it again.
+                        StateFilter.none(),
+                        # Remember the fact that we've sent @user3 down before,
+                        # but not @user2 as that has been invalidated.
+                        extra_users_to_add_to_lazy_cache={"@user3:test"},
+                        # Nothing to invalidate as there are no existing lazy members.
+                        lazy_members_invalidated=frozenset(),
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        # Since `StateValues.LAZY` was added, we should persist the
+                        # changed required state config.
+                        {EventTypes.Member: {StateValues.LAZY}},
+                        # We have already sent @user3 down before.
+                        #
+                        # `@user3:test` is required for lazy loading, but we've
+                        # already sent it down before (due to it being in
+                        # `previous_required_state_map`), so we don't need to
+                        # request it again.
+                        StateFilter.none(),
+                        # Remember the fact that we've sent the users down before.
+                        extra_users_to_add_to_lazy_cache={"@user2:test", "@user3:test"},
+                        # Nothing to invalidate as there are no existing lazy members.
+                        lazy_members_invalidated=frozenset(),
+                    ),
+                ),
+            ),
+            (
+                "state_key_retract_lazy_keep_previous_memberships_no_new_memberships",
+                """
+                Test retracting the `required_state` to no longer lazy-loading room members.
+                """,
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={EventTypes.Member: {StateValues.LAZY}},
+                    request_required_state_map={},
+                    previously_returned_lazy_user_ids={"@user2:test", "@user3:test"},
+                    request_lazy_load_user_ids=set(),
+                    state_deltas={(EventTypes.Member, "@user2:test"): "$event_id"},
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        # Remove `EventTypes.Member` since there's been a change to that
+                        # state, (persist the change to required state).
+                        {},
+                        # We don't need to request anything more if they are requesting
+                        # less state now
+                        StateFilter.none(),
+                        # Previous request did not include any explicit members,
+                        # so there is no extra users to add to the lazy cache.
+                        extra_users_to_add_to_lazy_cache=frozenset(),
+                        # Explicitly remove the now invalidated @user2:test
+                        # membership.
+                        #
+                        # We don't invalidate @user3:test as that membership
+                        # hasn't changed. We continue to store the existing lazy
+                        # members since they might be useful for future
+                        # requests. (Alternatively, we could invalidate all
+                        # members in the room when the client stops lazy
+                        # loading, but we opt to keep track of them).
+                        lazy_members_invalidated={"@user2:test"},
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        # `EventTypes.Member` is no longer requested but since that
+                        # state hasn't changed, nothing should change (we should still
+                        # keep track that we've sent `EventTypes.Member` before).
+                        None,
+                        # We don't need to request anything more if they are requesting
+                        # less state now
+                        StateFilter.none(),
+                        # Previous request did not include any explicit members,
+                        # so there is no extra users to add to the lazy cache.
+                        extra_users_to_add_to_lazy_cache=frozenset(),
+                        # Nothing has been invalidated.
+                        lazy_members_invalidated=frozenset(),
+                    ),
+                ),
+            ),
+            (
+                "state_key_retract_lazy_keep_previous_explicit_memberships",
+                """
+                Test removing explicit memberships from the `required_state`
+                when lazy-loading room members tracks previously sent
+                memberships.
+                """,
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={
+                        EventTypes.Member: {
+                            StateValues.LAZY,
+                            "@user2:test",
+                            "@user3:test",
+                        }
+                    },
+                    request_required_state_map={EventTypes.Member: {StateValues.LAZY}},
+                    previously_returned_lazy_user_ids=frozenset(),
+                    request_lazy_load_user_ids={"@user3:test"},
+                    state_deltas={(EventTypes.Member, "@user2:test"): "$event_id"},
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        # Since an explicit membership was removed, we record
+                        # the new required state config and move them to lazy
+                        # members.
+                        {EventTypes.Member: {StateValues.LAZY}},
+                        # We have already sent @user3 down before.
+                        #
+                        # `@user3:test` is required for lazy loading, but we've
+                        # already sent it down before (due to it being in
+                        # `previous_required_state_map`), so we don't need to
+                        # request it again.
+                        StateFilter.none(),
+                        # Remember the fact that we've sent @user3 down before,
+                        # but not @user2 as that has been invalidated.
+                        extra_users_to_add_to_lazy_cache={"@user3:test"},
+                        # Nothing to invalidate as there are no existing lazy members.
+                        lazy_members_invalidated=frozenset(),
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        # While some explicit memberships were removed, there were no
+                        # state changes, so we don't need to persist the new required
+                        # state config yet.
+                        None,
+                        # We have already sent @user3 down before.
+                        #
+                        # `@user3:test` is required for lazy loading, but we've
+                        # already sent it down before (due to it being in
+                        # `previous_required_state_map`), so we don't need to
+                        # request it again.
+                        StateFilter.none(),
+                        # Remember the fact that we've sent the users down before.
+                        extra_users_to_add_to_lazy_cache=frozenset(),
+                        # Nothing to invalidate as there are no existing lazy members.
+                        lazy_members_invalidated=frozenset(),
+                    ),
+                ),
+            ),
+            (
+                "state_key_retract_lazy_keep_previous_explicit_me_memberships",
+                """
+                Test removing explicit $ME memberships from the `required_state`
+                when lazy-loading room members tracks previously sent
+                memberships.
+                """,
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={
+                        EventTypes.Member: {
+                            StateValues.LAZY,
+                            StateValues.ME,
+                            "@user2:test",
+                        }
+                    },
+                    request_required_state_map={EventTypes.Member: {StateValues.LAZY}},
+                    previously_returned_lazy_user_ids=frozenset(),
+                    request_lazy_load_user_ids={"@user:test"},
+                    state_deltas={(EventTypes.Member, "@user2:test"): "$event_id"},
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        # Since an explicit membership was removed, we record
+                        # the new required state config and move them to lazy
+                        # members.
+                        {EventTypes.Member: {StateValues.LAZY}},
+                        # We have already sent @user down before.
+                        #
+                        # `@user:test` is required for lazy loading, but we've
+                        # already sent it down before (due to `StateValues.ME`
+                        # being in `previous_required_state_map`), so we don't
+                        # need to request it again.
+                        StateFilter.none(),
+                        # Remember the fact that we've sent @user down before,
+                        # but not @user2 as that has been invalidated.
+                        extra_users_to_add_to_lazy_cache={"@user:test"},
+                        # Nothing to invalidate as there are no existing lazy members.
+                        lazy_members_invalidated=frozenset(),
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        # While some explicit memberships were removed, there were no
+                        # state changes, so we don't need to persist the new required
+                        # state config yet.
+                        None,
+                        # We have already sent @user down before.
+                        #
+                        # `@user:test` is required for lazy loading, but we've
+                        # already sent it down before (due to `StateValues.ME`
+                        # being in `previous_required_state_map`), so we don't
+                        # need to request it again.
+                        StateFilter.none(),
+                        # No relevant state has changed and we don't persist the
+                        # changed required_state_map, so we don't yet move the
+                        # $ME state to the lazy cache.
+                        extra_users_to_add_to_lazy_cache=frozenset(),
+                        # Nothing to invalidate as there are no existing lazy members.
+                        lazy_members_invalidated=frozenset(),
+                    ),
+                ),
+            ),
+            (
+                "state_key_retract_lazy_keep_previous_memberships_with_new_memberships",
+                """
+                Test retracting the `required_state` to no longer lazy-loading room members.
+                """,
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={EventTypes.Member: {StateValues.LAZY}},
+                    request_required_state_map={EventTypes.Member: {"@user4:test"}},
+                    previously_returned_lazy_user_ids={"@user2:test", "@user3:test"},
+                    request_lazy_load_user_ids=frozenset(),
+                    state_deltas={(EventTypes.Member, "@user2:test"): "$event_id"},
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        # Since "@user4:test" was added, we should persist the changed
+                        # required state config.
+                        {EventTypes.Member: {"@user4:test"}},
+                        # We should see the new state_keys added
+                        StateFilter.from_types([(EventTypes.Member, "@user4:test")]),
+                        # Previous request did not include any explicit members,
+                        # so there is no extra users to add to the lazy cache.
+                        extra_users_to_add_to_lazy_cache=frozenset(),
+                        # Also remove "@user2:test" since that state has changed and is no
+                        # longer being requested anymore. Since something was removed,
+                        # we also should persist the changed to required state. That way next
+                        # time, they request "@user2:test", we see that we haven't sent
+                        # it before and send the new state. (we should still keep track
+                        # that we've sent specific `EventTypes.Member` before)
+                        lazy_members_invalidated={"@user2:test"},
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        # Since "@user4:test" was added, we should persist the changed
+                        # required state config.
+                        {EventTypes.Member: {"@user4:test"}},
+                        # We should see the new state_keys added
+                        StateFilter.from_types([(EventTypes.Member, "@user4:test")]),
+                        # Previous request did not include any explicit members,
+                        # so there is no extra users to add to the lazy cache.
+                        extra_users_to_add_to_lazy_cache=frozenset(),
+                        # We don't invalidate user2 as they haven't changed
+                        lazy_members_invalidated=frozenset(),
+                    ),
+                ),
+            ),
+            (
+                "type_wildcard_with_state_key_wildcard_to_explicit_state_keys",
+                """
+                Test switching from a wildcard ("*", "*") to explicit state keys
+                """,
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={
+                        StateValues.WILDCARD: {StateValues.WILDCARD}
+                    },
+                    request_required_state_map={
+                        StateValues.WILDCARD: {"state_key1", "state_key2", "state_key3"}
+                    },
+                    state_deltas={("type1", "state_key1"): "$event_id"},
+                    # If we were previously fetching everything ("*", "*"), always update the effective
+                    # room required state config to match the request. And since we we're previously
+                    # already fetching everything, we don't have to fetch anything now that they've
+                    # narrowed.
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        {
+                            StateValues.WILDCARD: {
+                                "state_key1",
+                                "state_key2",
+                                "state_key3",
+                            }
+                        },
+                        StateFilter.none(),
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        {
+                            StateValues.WILDCARD: {
+                                "state_key1",
+                                "state_key2",
+                                "state_key3",
+                            }
+                        },
+                        StateFilter.none(),
+                    ),
+                ),
+            ),
+            (
+                "type_wildcard_with_explicit_state_keys_to_wildcard_state_key",
+                """
+                Test switching from explicit to wildcard state keys ("*", "*")
+                """,
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={
+                        StateValues.WILDCARD: {"state_key1", "state_key2", "state_key3"}
+                    },
+                    request_required_state_map={
+                        StateValues.WILDCARD: {StateValues.WILDCARD}
+                    },
+                    state_deltas={("type1", "state_key1"): "$event_id"},
+                    # We've added a wildcard, so we persist the change and request everything
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        {StateValues.WILDCARD: {StateValues.WILDCARD}},
+                        StateFilter.all(),
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        {StateValues.WILDCARD: {StateValues.WILDCARD}},
+                        StateFilter.all(),
+                    ),
+                ),
+            ),
+            (
+                "state_key_wildcard_to_explicit_state_keys",
+                """Test switching from a wildcard to explicit state keys with a concrete type""",
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={"type1": {StateValues.WILDCARD}},
+                    request_required_state_map={
+                        "type1": {"state_key1", "state_key2", "state_key3"}
+                    },
+                    state_deltas={("type1", "state_key1"): "$event_id"},
+                    # If a state_key wildcard has been added or removed, we always
+                    # update the effective room required state config to match the
+                    # request. And since we we're previously already fetching
+                    # everything, we don't have to fetch anything now that they've
+                    # narrowed.
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        {
+                            "type1": {
+                                "state_key1",
+                                "state_key2",
+                                "state_key3",
+                            }
+                        },
+                        StateFilter.none(),
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        {
+                            "type1": {
+                                "state_key1",
+                                "state_key2",
+                                "state_key3",
+                            }
+                        },
+                        StateFilter.none(),
+                    ),
+                ),
+            ),
+            (
+                "explicit_state_keys_to_wildcard_state_key",
+                """Test switching from a wildcard to explicit state keys with a concrete type""",
+                RequiredStateChangesTestParameters(
+                    previous_required_state_map={
+                        "type1": {"state_key1", "state_key2", "state_key3"}
+                    },
+                    request_required_state_map={"type1": {StateValues.WILDCARD}},
+                    state_deltas={("type1", "state_key1"): "$event_id"},
+                    # If a state_key wildcard has been added or removed, we always
+                    # update the effective room required state config to match the
+                    # request. And we need to request all of the state for that type
+                    # because we previously, only sent down a few keys.
+                    expected_with_state_deltas=_RequiredStateChangesReturn(
+                        {"type1": {StateValues.WILDCARD, "state_key2", "state_key3"}},
+                        StateFilter.from_types([("type1", None)]),
+                    ),
+                    expected_without_state_deltas=_RequiredStateChangesReturn(
+                        {
+                            "type1": {
+                                StateValues.WILDCARD,
+                                "state_key1",
+                                "state_key2",
+                                "state_key3",
+                            }
+                        },
+                        StateFilter.from_types([("type1", None)]),
+                    ),
+                ),
+            ),
+        ]
+    )
+    def test_xxx(
+        self,
+        _test_label: str,
+        _test_description: str,
+        test_parameters: RequiredStateChangesTestParameters,
+    ) -> None:
+        # Without `state_deltas`
+        state_changes = _required_state_changes(
+            user_id="@user:test",
+            prev_required_state_map=test_parameters.previous_required_state_map,
+            request_required_state_map=test_parameters.request_required_state_map,
+            previously_returned_lazy_user_ids=test_parameters.previously_returned_lazy_user_ids,
+            request_lazy_load_user_ids=test_parameters.request_lazy_load_user_ids,
+            state_deltas={},
+        )
+
+        self.assertEqual(
+            state_changes.changed_required_state_map,
+            test_parameters.expected_without_state_deltas.changed_required_state_map,
+            "changed_required_state_map does not match (without state_deltas)",
+        )
+        self.assertEqual(
+            state_changes.added_state_filter,
+            test_parameters.expected_without_state_deltas.added_state_filter,
+            "added_state_filter does not match (without state_deltas)",
+        )
+        self.assertEqual(
+            state_changes.lazy_members_invalidated,
+            test_parameters.expected_without_state_deltas.lazy_members_invalidated,
+            "lazy_members_invalidated does not match (without state_deltas)",
+        )
+        self.assertEqual(
+            state_changes.extra_users_to_add_to_lazy_cache,
+            test_parameters.expected_without_state_deltas.extra_users_to_add_to_lazy_cache,
+            "lazy_members_previously_returned does not match (without state_deltas)",
+        )
+
+        # With `state_deltas`
+        state_changes = _required_state_changes(
+            user_id="@user:test",
+            prev_required_state_map=test_parameters.previous_required_state_map,
+            request_required_state_map=test_parameters.request_required_state_map,
+            previously_returned_lazy_user_ids=test_parameters.previously_returned_lazy_user_ids,
+            request_lazy_load_user_ids=test_parameters.request_lazy_load_user_ids,
+            state_deltas=test_parameters.state_deltas,
+        )
+
+        self.assertEqual(
+            state_changes.changed_required_state_map,
+            test_parameters.expected_with_state_deltas.changed_required_state_map,
+            "changed_required_state_map does not match (with state_deltas)",
+        )
+        self.assertEqual(
+            state_changes.added_state_filter,
+            test_parameters.expected_with_state_deltas.added_state_filter,
+            "added_state_filter does not match (with state_deltas)",
+        )
+        self.assertEqual(
+            state_changes.lazy_members_invalidated,
+            test_parameters.expected_with_state_deltas.lazy_members_invalidated,
+            "lazy_members_invalidated does not match (with state_deltas)",
+        )
+        self.assertEqual(
+            state_changes.extra_users_to_add_to_lazy_cache,
+            test_parameters.expected_with_state_deltas.extra_users_to_add_to_lazy_cache,
+            "lazy_members_previously_returned does not match (with state_deltas)",
+        )
+
+    @parameterized.expand(
+        [
+            # Test with a normal arbitrary type (no special meaning)
+            ("arbitrary_type", "type", set()),
+            # Test with membership
+            ("membership", EventTypes.Member, set()),
+            # Test with lazy-loading room members
+            ("lazy_loading_membership", EventTypes.Member, {StateValues.LAZY}),
+        ]
+    )
+    def test_limit_retained_previous_state_keys(
+        self,
+        _test_label: str,
+        event_type: str,
+        extra_state_keys: set[str],
+    ) -> None:
+        """
+        Test that we limit the number of state_keys that we remember but always include
+        the state_keys that we've just requested.
+        """
+        previous_required_state_map = {
+            event_type: {
+                # Prefix the state_keys we've "prev_"iously sent so they are easier to
+                # identify in our assertions.
+                f"prev_state_key{i}"
+                for i in range(MAX_NUMBER_PREVIOUS_STATE_KEYS_TO_REMEMBER - 30)
+            }
+            | extra_state_keys
+        }
+        request_required_state_map = {
+            event_type: {f"state_key{i}" for i in range(50)} | extra_state_keys
+        }
+
+        # (function under test)
+        state_changes = _required_state_changes(
+            user_id="@user:test",
+            prev_required_state_map=previous_required_state_map,
+            request_required_state_map=request_required_state_map,
+            previously_returned_lazy_user_ids=frozenset(),
+            request_lazy_load_user_ids=frozenset(),
+            state_deltas={},
+        )
+        changed_required_state_map = state_changes.changed_required_state_map
+
+        assert changed_required_state_map is not None
+
+        # We should only remember up to the maximum number of state keys
+        self.assertGreaterEqual(
+            len(changed_required_state_map[event_type]),
+            # Most of the time this will be `MAX_NUMBER_PREVIOUS_STATE_KEYS_TO_REMEMBER` but
+            # because we are just naively selecting enough previous state_keys to fill
+            # the limit, there might be some overlap in what's added back which means we
+            # might have slightly less than the limit.
+            #
+            # `extra_state_keys` overlaps in the previous and requested
+            # `required_state_map` so we might see this this scenario.
+            MAX_NUMBER_PREVIOUS_STATE_KEYS_TO_REMEMBER - len(extra_state_keys),
+        )
+
+        # Should include all of the requested state
+        self.assertIncludes(
+            changed_required_state_map[event_type],
+            request_required_state_map[event_type],
+        )
+        # And the rest is filled with the previous state keys
+        #
+        # We can't assert the exact state_keys since we don't know the order so we just
+        # check that they all start with "prev_" and that we have the correct amount.
+        remaining_state_keys = (
+            changed_required_state_map[event_type]
+            - request_required_state_map[event_type]
+        )
+        self.assertGreater(
+            len(remaining_state_keys),
+            0,
+        )
+        assert all(
+            state_key.startswith("prev_") for state_key in remaining_state_keys
+        ), "Remaining state_keys should be the previous state_keys"
+
+    def test_request_more_state_keys_than_remember_limit(self) -> None:
+        """
+        Test requesting more state_keys than fit in our limit to remember from previous
+        requests.
+        """
+        previous_required_state_map = {
+            "type": {
+                # Prefix the state_keys we've "prev_"iously sent so they are easier to
+                # identify in our assertions.
+                f"prev_state_key{i}"
+                for i in range(MAX_NUMBER_PREVIOUS_STATE_KEYS_TO_REMEMBER - 30)
+            }
+        }
+        request_required_state_map = {
+            "type": {
+                f"state_key{i}"
+                # Requesting more than the MAX_NUMBER_PREVIOUS_STATE_KEYS_TO_REMEMBER
+                for i in range(MAX_NUMBER_PREVIOUS_STATE_KEYS_TO_REMEMBER + 20)
+            }
+        }
+        # Ensure that we are requesting more than the limit
+        self.assertGreater(
+            len(request_required_state_map["type"]),
+            MAX_NUMBER_PREVIOUS_STATE_KEYS_TO_REMEMBER,
+        )
+
+        # (function under test)
+        state_changes = _required_state_changes(
+            user_id="@user:test",
+            prev_required_state_map=previous_required_state_map,
+            request_required_state_map=request_required_state_map,
+            previously_returned_lazy_user_ids=frozenset(),
+            request_lazy_load_user_ids=frozenset(),
+            state_deltas={},
+        )
+        changed_required_state_map = state_changes.changed_required_state_map
+
+        assert changed_required_state_map is not None
+
+        # Should include all of the requested state
+        self.assertIncludes(
+            changed_required_state_map["type"],
+            request_required_state_map["type"],
+            exact=True,
         )

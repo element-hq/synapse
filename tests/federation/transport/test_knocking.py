@@ -19,9 +19,9 @@
 #
 #
 from collections import OrderedDict
-from typing import Any, Dict, List, Optional
+from typing import Any
 
-from twisted.test.proto_helpers import MemoryReactor
+from twisted.internet.testing import MemoryReactor
 
 from synapse.api.constants import EventTypes, JoinRules, Membership
 from synapse.api.room_versions import RoomVersion, RoomVersions
@@ -31,7 +31,7 @@ from synapse.rest import admin
 from synapse.rest.client import login, room
 from synapse.server import HomeServer
 from synapse.types import RoomAlias
-from synapse.util import Clock
+from synapse.util.clock import Clock
 
 from tests.test_utils import event_injection
 from tests.unittest import FederatingHomeserverTestCase, HomeserverTestCase
@@ -161,8 +161,8 @@ class KnockingStrippedStateEventHelperMixin(HomeserverTestCase):
 
     def check_knock_room_state_against_room_state(
         self,
-        knock_room_state: List[Dict],
-        expected_room_state: Dict,
+        knock_room_state: list[dict],
+        expected_room_state: dict,
     ) -> None:
         """Test a list of stripped room state events received over federation against a
         dict of expected state events.
@@ -184,13 +184,10 @@ class KnockingStrippedStateEventHelperMixin(HomeserverTestCase):
                 expected_room_state[event_type]["content"], event["content"]
             )
 
-            # Check the state key is correct
+            # Check the state_key is correct
             self.assertEqual(
                 expected_room_state[event_type]["state_key"], event["state_key"]
             )
-
-            # Ensure the event has been stripped
-            self.assertNotIn("signatures", event)
 
             # Pop once we've found and processed a state event
             expected_room_state.pop(event_type)
@@ -232,7 +229,7 @@ class FederationKnockingTestCase(
         # Have this homeserver skip event auth checks. This is necessary due to
         # event auth checks ensuring that events were signed by the sender's homeserver.
         async def _check_event_auth(
-            origin: Optional[str], event: EventBase, context: EventContext
+            origin: str | None, event: EventBase, context: EventContext
         ) -> None:
             pass
 
