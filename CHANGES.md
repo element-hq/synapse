@@ -1,5 +1,7 @@
 # Synapse 1.167.0rc1 (2026-12-01)
 
+Please check [the relevant section in the upgrade notes](https://github.com/element-hq/synapse/blob/develop/docs/upgrade.md#upgrading-to-v11670) as this release includes built-in support for [MSC4195](https://github.com/matrix-org/matrix-spec-proposals/pull/4195) LiveKit endpoints.
+
 ## Features
 
 - Include sticky event senders in lazy-loaded members for sliding sync, and apply the `limit` of the sticky events extension per room. ([\#20376](https://github.com/element-hq/synapse/issues/20376))
