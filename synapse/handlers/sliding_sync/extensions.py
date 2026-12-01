@@ -344,7 +344,7 @@ class SlidingSyncExtensionHandler:
             )
 
         since_stream_id = 0
-        if to_device_request.since is not None:
+        if to_device_request.since is not Absent:
             # We've already validated this is an int.
             since_stream_id = int(to_device_request.since)
 

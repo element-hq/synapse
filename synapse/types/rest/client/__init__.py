@@ -312,19 +312,17 @@ class SlidingSyncBody(RequestBodyModel):
                 since: The `next_batch` from the previous sync response
             """
 
-            enabled: StrictBool | None = False
+            enabled: StrictBool = False
             limit: StrictInt = 100
-            since: StrictStr | None = None
+            since: StrictStr | AbsentType = Absent
 
             @field_validator("since")
             @classmethod
-            def since_token_check(cls, value: StrictStr | None) -> StrictStr | None:
+            def since_token_check(cls, value: StrictStr) -> StrictStr:
                 # `since` comes in as an opaque string token but we know that it's just
                 # an integer representing the position in the device inbox stream. We
                 # want to pre-validate it to make sure it works fine in downstream code.
-                if value is None:
-                    return value
-
+                # (The validator isn't run when `since` is absent.)
                 try:
                     int(value)
                 except ValueError:
