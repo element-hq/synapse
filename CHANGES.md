@@ -3,7 +3,6 @@
 ## Features
 
 - Include sticky event senders in lazy-loaded members for sliding sync, and apply the `limit` of the sticky events extension per room. ([\#20376](https://github.com/element-hq/synapse/issues/20376))
-- Add undocumented option to prevent local users setting up end-to-end encryption in rooms. ([\#20558](https://github.com/element-hq/synapse/issues/20558))
 - Serve the LiveKit endpoints from [MSC4195](https://github.com/matrix-org/matrix-spec-proposals/pull/4195) by default when no application service proxies them and add the `matrix_rtc.advertise_msc4195_stable` config option for advertising `org.matrix.msc4195.stable`. ([\#20569](https://github.com/element-hq/synapse/issues/20569))
 
 ## Bugfixes
@@ -32,6 +31,7 @@
 
 ## Internal Changes
 
+- Add undocumented option to prevent local users setting up end-to-end encryption in rooms. ([\#20558](https://github.com/element-hq/synapse/issues/20558))
 - Add foundations for a Rust backed database pool. ([\#19997](https://github.com/element-hq/synapse/issues/19997), [\#19998](https://github.com/element-hq/synapse/issues/19998))
 - Improve the rendering of the list/sequence inequality errors produced by `assertEqual` in the tests. ([\#20260](https://github.com/element-hq/synapse/issues/20260))
 - Improve memory usage of `get_server_acl_for_room` cache by not compiling regex for non-glob, `*` and `*suffix` entries on a room's server ACL, and matching them directly instead. Contributed by [Sky](https://matrix.to/#/@sky:codestorm.net). ([\#20382](https://github.com/element-hq/synapse/issues/20382))
