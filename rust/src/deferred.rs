@@ -244,6 +244,10 @@ where
 /// the Twisted reactor and runs to completion regardless of whether the returned Rust
 /// future is ever polled; awaiting it only observes the result. Cancelling the deferred
 /// of the calling [`create_deferred`] task cancels the awaitable, or stops it starting.
+///
+/// This covers only that task itself, not a task it spawns: tokio does not carry the
+/// task-local into a spawned task, so an awaitable started there is neither cancelled
+/// nor waited for.
 pub(crate) async fn run_python_awaitable<F>(
     runtime: &RustRuntime,
     make_awaitable: F,
