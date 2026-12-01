@@ -9,7 +9,7 @@
 
 - Fix a bug where an initial `/sync` would not return the leave when a remote invite was rescinded by the inviter or, with `include_leave`, rejected by the user. ([\#20453](https://github.com/element-hq/synapse/issues/20453))
 - Fix a bug where appservices could stay down indefinitely if a failed send had already started a recoverer for one of them before the scheduler started. ([\#20458](https://github.com/element-hq/synapse/issues/20458))
-- Fix deleting non-existent expiring events which would previously permanently block the deletion of all the subsequent expiring events. ([\#20493](https://github.com/element-hq/synapse/issues/20493))
+- Fix a long-standing bug where an event purged (e.g. by message retention) before its [MSC2228](https://github.com/matrix-org/matrix-spec-proposals/pull/2228) expiry time would prevent all subsequent self-destructing events from being expired. ([\#20493](https://github.com/element-hq/synapse/issues/20493))
 - Fix 500s for a room the server is not in, after the user rejected its invite or rescinded their knock: `GET /_matrix/client/v3/rooms/{roomId}/state`, `/state/{eventType}/{stateKey}`, `/members` and `/rooms/{roomId}/initialSync` now return a 403, and `/rooms/{roomId}/context/{eventId}` on the user's own membership event a 404. ([\#20500](https://github.com/element-hq/synapse/issues/20500))
 - Fix a long-standing bug where a user could forget a room they still had a pending invite to or knock on, if the server was not in the room. ([\#20501](https://github.com/element-hq/synapse/issues/20501))
 - Expose the `Retry-After` header to cross-origin browser clients on rate-limited responses. ([\#20548](https://github.com/element-hq/synapse/issues/20548))
