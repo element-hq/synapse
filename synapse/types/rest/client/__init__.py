@@ -439,13 +439,13 @@ class SlidingSyncBody(RequestBodyModel):
             # Optionally filter on specific fields
             fields: list[StrictStr] | AbsentType = Absent
 
-        to_device: ToDeviceExtension | None = None
-        e2ee: E2eeExtension | None = None
-        account_data: AccountDataExtension | None = None
-        receipts: ReceiptsExtension | None = None
-        typing: TypingExtension | None = None
-        thread_subscriptions: ThreadSubscriptionsExtension | None = Field(
-            None, alias="io.element.msc4308.thread_subscriptions"
+        to_device: ToDeviceExtension | AbsentType = Absent
+        e2ee: E2eeExtension | AbsentType = Absent
+        account_data: AccountDataExtension | AbsentType = Absent
+        receipts: ReceiptsExtension | AbsentType = Absent
+        typing: TypingExtension | AbsentType = Absent
+        thread_subscriptions: ThreadSubscriptionsExtension | AbsentType = Field(
+            Absent, alias="io.element.msc4308.thread_subscriptions"
         )
         sticky_events: StickyEventsExtension | AbsentType = Field(
             Absent, alias="org.matrix.msc4354.sticky_events"
