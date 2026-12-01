@@ -18,7 +18,7 @@
 
 ## Updates to the Docker image
 
-- Fix the `amd64` Docker image shipping an unusable copy of the `arm64` system libraries, including a second copy of glibc that was never updated by `apt`. Contributed by @FrenchgGithubUser @Famedly. ([\#20529](https://github.com/element-hq/synapse/issues/20529))
+- Fix the `amd64` Docker image shipping an unusable copy of the `arm64` system libraries, including a second copy of glibc that was never updated by `apt`. Contributed by @FrenchGithubUser @Famedly. ([\#20529](https://github.com/element-hq/synapse/issues/20529))
 
 ## Improved Documentation
 
