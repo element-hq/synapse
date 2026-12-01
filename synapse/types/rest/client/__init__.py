@@ -266,15 +266,15 @@ class SlidingSyncBody(RequestBodyModel):
                     list of favourite rooms again.
             """
 
-            is_dm: StrictBool | None = None
-            spaces: list[StrictStr] | None = None
-            is_encrypted: StrictBool | None = None
-            is_invite: StrictBool | None = None
-            room_types: list[StrictStr | None] | None = None
-            not_room_types: list[StrictStr | None] | None = None
-            room_name_like: StrictStr | None = None
-            tags: list[StrictStr] | None = None
-            not_tags: list[StrictStr] | None = None
+            is_dm: StrictBool | AbsentType = Absent
+            spaces: list[StrictStr] | AbsentType = Absent
+            is_encrypted: StrictBool | AbsentType = Absent
+            is_invite: StrictBool | AbsentType = Absent
+            room_types: list[StrictStr | None] | AbsentType = Absent
+            not_room_types: list[StrictStr | None] | AbsentType = Absent
+            room_name_like: StrictStr | AbsentType = Absent
+            tags: list[StrictStr] | AbsentType = Absent
+            not_tags: list[StrictStr] | AbsentType = Absent
 
         ranges: (
             list[
