@@ -179,6 +179,89 @@ class RetentionTestCase(unittest.HomeserverTestCase):
             filtered_events[0].event.event_id, valid_event_id, filtered_events
         )
 
+    @override_config({"retention": {"purge_jobs": [{"interval": "5d"}]}})
+    def test_visibility_policy_below_allowed_min(self) -> None:
+        """Tests that events are still served to clients when the room's max_lifetime is
+        lower than the configured allowed_lifetime_min and the allowed minimum hasn't
+        elapsed yet.
+        """
+        room_id = self.helper.create_room_as(self.user_id, tok=self.token)
+        self.helper.send_state(
+            room_id=room_id,
+            event_type=EventTypes.Retention,
+            body={"max_lifetime": one_hour_ms},
+            tok=self.token,
+        )
+
+        event_id = self.helper.send(room_id=room_id, body="1", tok=self.token)[
+            "event_id"
+        ]
+
+        self.reactor.advance(one_hour_ms * 2 / 1000)
+        self.assertEqual(self._visible_event_ids([event_id]), [event_id])
+
+        self.reactor.advance(one_day_ms / 1000)
+        self.assertEqual(self._visible_event_ids([event_id]), [])
+
+    @override_config({"retention": {"purge_jobs": [{"interval": "5d"}]}})
+    def test_visibility_policy_above_allowed_max(self) -> None:
+        """Tests that events stop being served to clients once the configured
+        allowed_lifetime_max has elapsed, even if the room's max_lifetime is higher.
+        """
+        room_id = self.helper.create_room_as(self.user_id, tok=self.token)
+        self.helper.send_state(
+            room_id=room_id,
+            event_type=EventTypes.Retention,
+            body={"max_lifetime": one_day_ms * 10},
+            tok=self.token,
+        )
+
+        event_id = self.helper.send(room_id=room_id, body="1", tok=self.token)[
+            "event_id"
+        ]
+
+        self.reactor.advance(one_day_ms * 2 / 1000)
+        self.assertEqual(self._visible_event_ids([event_id]), [event_id])
+
+        self.reactor.advance(one_day_ms * 2 / 1000)
+        self.assertEqual(self._visible_event_ids([event_id]), [])
+
+    @override_config(
+        {
+            "retention": {
+                "purge_jobs": [{"interval": "5d"}],
+                "default_policy": {"max_lifetime": one_day_ms * 10},
+            }
+        }
+    )
+    def test_visibility_default_policy_above_allowed_max(self) -> None:
+        """Tests that allowed_lifetime_max also caps the server's default policy when
+        filtering events for clients.
+        """
+        room_id = self.helper.create_room_as(self.user_id, tok=self.token)
+
+        event_id = self.helper.send(room_id=room_id, body="1", tok=self.token)[
+            "event_id"
+        ]
+
+        self.reactor.advance(one_day_ms * 2 / 1000)
+        self.assertEqual(self._visible_event_ids([event_id]), [event_id])
+
+        self.reactor.advance(one_day_ms * 2 / 1000)
+        self.assertEqual(self._visible_event_ids([event_id]), [])
+
+    def _visible_event_ids(self, event_ids: list[str]) -> list[str]:
+        events = self.get_success(self.store.get_events_as_list(event_ids))
+        self.assertEqual(len(events), len(event_ids), "events retrieved from database")
+        filtered_events = self.get_success(
+            filter_and_transform_events_for_client(
+                self.hs.get_storage_controllers(),
+                self.user_id,
+                events,
+            )
+        )
+        return [f.event.event_id for f in filtered_events]
+
     def _test_retention_event_purged(self, room_id: str, increment: float) -> None:
         """Run the following test scenario to test the message retention policy support:
 
