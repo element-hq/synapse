@@ -134,17 +134,6 @@ impl PythonAwaitables {
         let py = caller.py();
         let started = self.lock().take().unwrap_or_default();
 
-        let unpause = caller.getattr(intern!(py, "unpause"))?.unbind();
-        let unpause_caller = PyCFunction::new_closure(
-            py,
-            None,
-            None,
-            move |args, _kwargs| -> PyResult<Py<PyAny>> {
-                unpause.call0(args.py())?;
-                Ok(args.get_item(0)?.unbind())
-            },
-        )?;
-
         caller.call_method0(intern!(py, "pause"))?;
 
         // Cancel each in its own `with_logcontext`. A deferred from
@@ -162,6 +151,16 @@ impl PythonAwaitables {
         }
 
         // Unpause the caller once all started deferreds have fired.
+        let unpause = caller.getattr(intern!(py, "unpause"))?.unbind();
+        let unpause_caller = PyCFunction::new_closure(
+            py,
+            None,
+            None,
+            move |args, _kwargs| -> PyResult<Py<PyAny>> {
+                unpause.call0(args.py())?;
+                Ok(args.get_item(0)?.unbind())
+            },
+        )?;
         with_logcontext(py, context.map(|ctx| ctx.clone_ref(py)), || {
             defer(py)?
                 .call_method1(intern!(py, "DeferredList"), (started,))?
