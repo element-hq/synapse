@@ -188,6 +188,35 @@ jobs:
       - name: Install Cosign
         uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
 
+      # The `next` tag tracks the newest release, RC or full, for people who want to
+      # help test RCs. It must never go backwards (e.g. a patch for an older version
+      # must not replace a newer RC), so only move it if this is the highest version tag
+      # (newest).
+      #
+      # Get the git tags available for the next step
+      - name: Fetch release tags
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-tags: true
+          # We only need the tag names: skip trees and blobs.
+          filter: tree:0
+          sparse-checkout: .github
+      #  - `versionsort.suffix=rc` makes git sort `v1.2.0rc1` before `v1.2.0`.
+      # - `--sort=-v:refname` to get "tag names are treated as versions"
+      #  - `--exclude` skips one-off tags that aren't releases (e.g.
+      #    `v1.17.0-mod1-modular-vdhtest2`, `v1.9.0.dev1`): release tags only contain
+      #    `v`, digits, `.` and `rc`.
+      - name: Decide whether to move the `next` tag
+        id: next-tag
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          NEWEST=$(git -c versionsort.suffix=rc for-each-ref --sort=-v:refname \
+            --exclude='refs/tags/*[!v0-9.rc]*' 'refs/tags/v*' \
+            --format='%(refname:lstrip=2)' --count=1)
+          echo "Newest release: $NEWEST; this build: $GITHUB_REF_NAME"
+          echo "is_next=$([ "$NEWEST" = "$GITHUB_REF_NAME" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
       - name: Calculate docker image tag
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
@@ -198,6 +227,7 @@ jobs:
             type=raw,value=develop,enable=${{ github.ref == 'refs/heads/develop' }}
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/master' }}
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=next,enable=${{ steps.next-tag.outputs.is_next == 'true' }}
             type=pep440,pattern={{raw}}
             type=sha
 
