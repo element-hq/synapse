@@ -469,3 +469,74 @@ pub fn register_module(py: Python<'_>, _m: &Bound<'_, PyModule>) -> PyResult<()>
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::logging::context::{current_context, set_current_context, testing::test_context};
+
+    /// Every started deferred is cancelled in the task's logcontext, even
+    /// though cancelling one resets the logcontext to the sentinel, as a
+    /// deferred from `run_in_background` does.
+    #[test]
+    fn cancel_runs_each_cancel_in_the_task_logcontext() {
+        Python::initialize();
+        Python::attach(|py| {
+            let task = test_context(py, "task");
+            let awaitables = PythonAwaitables::new();
+            let cancelled_in = Arc::new(Mutex::new(Vec::new()));
+
+            for _ in 0..2 {
+                let cancelled_in = Arc::clone(&cancelled_in);
+                let canceller = PyCFunction::new_closure(py, None, None, move |args, _kwargs| {
+                    cancelled_in
+                        .lock()
+                        .unwrap()
+                        .push(current_context(args.py()));
+                })
+                .unwrap();
+                let reset_to_sentinel = PyCFunction::new_closure(
+                    py,
+                    None,
+                    None,
+                    |args, _kwargs| -> PyResult<Py<PyAny>> {
+                        set_current_context(args.py(), None)?;
+                        Ok(args.py().None())
+                    },
+                )
+                .unwrap();
+                let deferred = defer(py)
+                    .unwrap()
+                    .call_method1("Deferred", (canceller,))
+                    .unwrap();
+                deferred
+                    .call_method1("addBoth", (reset_to_sentinel,))
+                    .unwrap();
+                awaitables.track(&deferred);
+            }
+
+            let outer = test_context(py, "outer");
+            set_current_context(py, Some(outer.clone_ref(py))).unwrap();
+
+            let caller = defer(py).unwrap().call_method0("Deferred").unwrap();
+            awaitables.cancel(&caller, Some(&task)).unwrap();
+
+            let cancelled_in = cancelled_in.lock().unwrap();
+            assert_eq!(cancelled_in.len(), 2);
+            for context in cancelled_in.iter() {
+                assert!(
+                    context.as_ref().is_some_and(|ctx| ctx.is(&task)),
+                    "cancelled outside the task's logcontext"
+                );
+            }
+            assert!(
+                current_context(py).is_some_and(|ctx| ctx.is(&outer)),
+                "the logcontext was not restored"
+            );
+
+            // Reset to the sentinel so we don't leak into another test that
+            // reuses this OS thread from the test harness's pool.
+            set_current_context(py, None).unwrap();
+        });
+    }
+}

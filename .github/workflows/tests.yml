@@ -755,6 +755,12 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # Some tests drive Twisted Deferreds.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.LATEST_SUPPORTED_PYTHON_VERSION }}
+      - run: pip install twisted
+
       # Make the Python version an explicit input to the PyO3 build so a restored Rust
       # cache built against a different Python gets rebuilt rather than failing to link.
       # https://github.com/PyO3/pyo3/issues/2724
