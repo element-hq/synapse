@@ -482,10 +482,12 @@ mod tests {
     fn cancel_runs_each_cancel_in_the_task_logcontext() {
         Python::initialize();
         Python::attach(|py| {
+            // Context to be used within the deferred tasks
             let task = test_context(py, "task");
             let awaitables = PythonAwaitables::new();
             let cancelled_in = Arc::new(Mutex::new(Vec::new()));
 
+            // Setup the deferred tasks that intentionally reset the logcontext to sentinel
             for _ in 0..2 {
                 let cancelled_in = Arc::clone(&cancelled_in);
                 let canceller = PyCFunction::new_closure(py, None, None, move |args, _kwargs| {
@@ -515,12 +517,15 @@ mod tests {
                 awaitables.track(&deferred);
             }
 
+            // Context for the outer test case
             let outer = test_context(py, "outer");
             set_current_context(py, Some(outer.clone_ref(py))).unwrap();
 
+            // Create a deferred which we will cancel
             let caller = defer(py).unwrap().call_method0("Deferred").unwrap();
             awaitables.cancel(&caller, Some(&task)).unwrap();
 
+            // Verify the cancelled tasks were called with the correct logcontext
             let cancelled_in = cancelled_in.lock().unwrap();
             assert_eq!(cancelled_in.len(), 2);
             for context in cancelled_in.iter() {
@@ -529,6 +534,8 @@ mod tests {
                     "cancelled outside the task's logcontext"
                 );
             }
+
+            // Verify the outer test case logcontext is as expected
             assert!(
                 current_context(py).is_some_and(|ctx| ctx.is(&outer)),
                 "the logcontext was not restored"
