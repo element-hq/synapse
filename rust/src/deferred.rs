@@ -20,13 +20,15 @@ use std::{
 
 use once_cell::sync::OnceCell;
 use pyo3::{
-    create_exception, exceptions::PyException, exceptions::PyRuntimeError, intern, prelude::*,
-    types::PyCFunction,
+    create_exception, exceptions::PyException, exceptions::PyRuntimeError, import_exception,
+    intern, prelude::*, types::PyCFunction,
 };
 use tokio::sync::oneshot;
 
-use crate::logging::context::with_logcontext;
+use crate::logging::context::{with_logcontext, LoggingContext};
 use crate::runtime::RustRuntime;
+
+import_exception!(twisted.internet.defer, CancelledError);
 
 create_exception!(
     synapse.synapse_rust.http_client,
@@ -69,6 +71,14 @@ fn logging_context_module(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
         .bind(py))
 }
 
+/// Whether `deferred` has fired.
+fn called(deferred: &Bound<'_, PyAny>) -> bool {
+    deferred
+        .getattr(intern!(deferred.py(), "called"))
+        .and_then(|called| called.is_truthy())
+        .unwrap_or(false)
+}
+
 tokio::task_local! {
     /// The Python awaitables started by the current [`create_deferred`] task.
     static PYTHON_AWAITABLES: PythonAwaitables;
@@ -76,7 +86,7 @@ tokio::task_local! {
 
 /// The deferreds of the Python awaitables a [`create_deferred`] task has
 /// started, or `None` once its deferred has been cancelled. Only locked on the
-/// reactor thread.
+/// Twisted reactor thread.
 #[derive(Clone)]
 struct PythonAwaitables(Arc<Mutex<Option<Vec<Py<PyAny>>>>>);
 
@@ -93,48 +103,71 @@ impl PythonAwaitables {
         self.lock().is_none()
     }
 
+    /// Adds `deferred` to the deferreds `cancel` will cancel, unless it has
+    /// already fired. Removes any that have fired since they were added.
     fn track(&self, deferred: &Bound<'_, PyAny>) {
+        let py = deferred.py();
         if let Some(started) = self.lock().as_mut() {
-            started.push(deferred.clone().unbind());
+            started.retain(|d| !called(d.bind(py)));
+            if !called(deferred) {
+                started.push(deferred.clone().unbind());
+            }
         }
     }
 
-    /// Refuses to start any more, cancels those already started, and keeps
-    /// `caller` paused until they have fired, as `delay_cancellation` does:
-    /// they run in the caller's logcontext, which the caller may finish once
-    /// it fails, and some (`runInteraction`) fire only once their work is done.
+    /// Mark this task's deferreds as cancelled.
     ///
-    /// Errors are logged, not returned: Twisted fails `caller` only after its
-    /// canceller returns.
-    fn cancel(&self, caller: &Bound<'_, PyAny>) {
+    /// Cancels any existing in-flight deferreds, and ensures
+    /// [`run_python_awaitable`] doesn't start any more deferreds.
+    ///
+    /// Takes a Deferred `caller`, which is the deferred that wraps the tokio
+    /// task and is the one that got cancelled. The cancel is only propagated
+    /// into `caller` when all the deferreds that we are waiting on finish.
+    /// Things like `runInteraction` that are wrapped in `delay_cancellation` do
+    /// not get cancelled immediately and instead wait for the underlying
+    /// deferred to finish.
+    fn cancel(
+        &self,
+        caller: &Bound<'_, PyAny>,
+        context: Option<&Py<LoggingContext>>,
+    ) -> PyResult<()> {
         let py = caller.py();
         let started = self.lock().take().unwrap_or_default();
-        for deferred in started {
-            let cancelled = (|| -> PyResult<()> {
-                let deferred = deferred.bind(py);
-                let unpause = caller.getattr(intern!(py, "unpause"))?.unbind();
-                let unpause_caller = PyCFunction::new_closure(
-                    py,
-                    None,
-                    None,
-                    move |args, _kwargs| -> PyResult<Py<PyAny>> {
-                        unpause.call0(args.py())?;
-                        Ok(args.get_item(0)?.unbind())
-                    },
-                )?;
-                // Before `addBoth`, which runs `unpause_caller` at once if
-                // `deferred` has already fired.
-                caller.call_method0(intern!(py, "pause"))?;
-                deferred.call_method1(intern!(py, "addBoth"), (unpause_caller,))?;
-                deferred.call_method0(intern!(py, "cancel"))?;
-                Ok(())
-            })();
-            if let Err(err) = cancelled {
+
+        let unpause = caller.getattr(intern!(py, "unpause"))?.unbind();
+        let unpause_caller = PyCFunction::new_closure(
+            py,
+            None,
+            None,
+            move |args, _kwargs| -> PyResult<Py<PyAny>> {
+                unpause.call0(args.py())?;
+                Ok(args.get_item(0)?.unbind())
+            },
+        )?;
+
+        caller.call_method0(intern!(py, "pause"))?;
+
+        // Cancel each in its own `with_logcontext`. A deferred from
+        // `run_in_background` that fires on cancel resets the logcontext to the
+        // sentinel, which the next cancel would otherwise run in.
+        for deferred in &started {
+            let context = context.map(|ctx| ctx.clone_ref(py));
+            if let Err(err) = with_logcontext(py, context, || {
+                deferred.bind(py).call_method0(intern!(py, "cancel"))
+            }) {
                 log::error!(
                     "Failed to cancel a Python awaitable for a cancelled Rust future: {err}"
                 );
             }
         }
+
+        // Unpause the caller once all started deferreds have fired.
+        with_logcontext(py, context.map(|ctx| ctx.clone_ref(py)), || {
+            defer(py)?
+                .call_method1(intern!(py, "DeferredList"), (started,))?
+                .call_method1(intern!(py, "addBoth"), (unpause_caller,))?;
+            Ok(())
+        })
     }
 }
 
@@ -170,16 +203,10 @@ where
     let abort = task.abort_handle();
     let deferred = PyCFunction::new_closure(py, None, None, move |args, _kwargs| {
         abort.abort();
-        // Cancelling runs the awaitables' cancellation handlers synchronously:
-        // run them in the task's logcontext, then restore the canceller's.
-        let py = args.py();
-        let context = logcontext.logging_context().map(|ctx| ctx.clone_ref(py));
-        let cancelled = args.get_item(0).and_then(|caller| {
-            with_logcontext(py, context, || {
-                awaitables.cancel(&caller);
-                Ok(())
-            })
-        });
+        let cancelled = args
+            .get_item(0)
+            .and_then(|caller| awaitables.cancel(&caller, logcontext.logging_context()));
+        // Raising here would stop Twisted failing `caller`.
         if let Err(err) = cancelled {
             log::error!("Failed to cancel a Rust future's Python awaitables: {err}");
         }
@@ -198,11 +225,7 @@ where
         runtime.dispatch_to_twisted(move |py| {
             // With a canceller set, firing a cancelled deferred raises `AlreadyCalledError`.
             let deferred = unbound_deferred.bind(py);
-            if deferred
-                .getattr(intern!(py, "called"))
-                .and_then(|called| called.is_truthy())
-                .unwrap_or(false)
-            {
+            if called(deferred) {
                 return;
             }
 
@@ -268,13 +291,12 @@ where
     // request. If we are not inside a scoped task, this is `None` and the
     // awaitable runs in the sentinel.
     let logcontext = crate::logging::context::LogContextHandle::task_current();
-    let awaitables = PYTHON_AWAITABLES.try_with(Clone::clone).ok();
+    let awaitables = PYTHON_AWAITABLES.try_get().ok();
 
     runtime.dispatch_to_twisted(move |py| {
         let started = (|| -> PyResult<()> {
             if awaitables.as_ref().is_some_and(PythonAwaitables::cancelled) {
-                let cancelled = defer(py)?.getattr(intern!(py, "CancelledError"))?;
-                return Err(PyErr::from_value(cancelled.call0()?));
+                return Err(CancelledError::new_err(()));
             }
 
             // Create some deferred success/error callback functions that we will use to get
