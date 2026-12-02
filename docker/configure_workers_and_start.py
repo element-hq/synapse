@@ -201,6 +201,7 @@ WORKERS_CONFIG: dict[str, dict[str, Any]] = {
             "^/_matrix/client/(r0|v3|unstable)/capabilities$",
             "^/_matrix/client/(r0|v3|unstable)/notifications$",
             "^/_matrix/client/(v1|unstable/org.matrix.msc4143)/rtc/transports$",
+            "^/_matrix/client/(v1|unstable/io.element.msc4195)/rtc/livekit/(get_token|delegate_delayed_leave)$",
             "^/_matrix/client/(api/v1|r0|v3|unstable)/keys/upload",
             "^/_matrix/client/(api/v1|r0|v3|unstable)/keys/device_signing/upload$",
             "^/_matrix/client/(api/v1|r0|v3|unstable)/keys/signatures/upload$",
@@ -236,6 +237,7 @@ WORKERS_CONFIG: dict[str, dict[str, Any]] = {
             "^/_matrix/federation/(v1|v2)/exchange_third_party_invite/",
             "^/_matrix/federation/(v1|v2)/user/devices/",
             "^/_matrix/federation/(v1|v2)/get_groups_publicised$",
+            "^/_matrix/federation/(v1|unstable/io.element.msc4195)/rtc/livekit/get_token$",
             "^/_matrix/key/v2/query",
         ],
         "shared_extra_conf": {},
@@ -521,7 +523,9 @@ def add_worker_roles_to_shared_config(
         "typing",
         "push_rules",
         "thread_subscriptions",
-        "quarantined_media_changes",
+        # We can't include `quarantined_media_changes` here
+        # because the worker type is actually called `media_repository`
+        # "quarantined_media_changes",
     }
 
     # Worker-type specific sharding config. Now a single worker can fulfill multiple
@@ -531,6 +535,13 @@ def add_worker_roles_to_shared_config(
 
     if "federation_sender" in worker_types_set:
         shared_config.setdefault("federation_sender_instances", []).append(worker_name)
+
+    if "media_repository" in worker_types_set:
+        # Handle media_repository being the writer for quarantined_media_changes
+        # as a special-case
+        shared_config.setdefault("stream_writers", {}).setdefault(
+            "quarantined_media_changes", []
+        ).append(worker_name)
 
     # Update the list of stream writers. It's convenient that the name of the worker
     # type is the same as the stream to write. Iterate over the whole list in case there
