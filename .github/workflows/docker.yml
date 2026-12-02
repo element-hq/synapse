@@ -203,7 +203,7 @@ jobs:
           filter: tree:0
           sparse-checkout: .github
       #  - `versionsort.suffix=rc` makes git sort `v1.2.0rc1` before `v1.2.0`.
-      # - `--sort=-v:refname` to get "tag names are treated as versions"
+      #  - `--sort=-v:refname` to get "tag names are treated as versions"
       #  - `--exclude` skips one-off tags that aren't releases (e.g.
       #    `v1.17.0-mod1-modular-vdhtest2`, `v1.9.0.dev1`): release tags only contain
       #    `v`, digits, `.` and `rc`.
