@@ -759,7 +759,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ env.LATEST_SUPPORTED_PYTHON_VERSION }}
-      - run: pip install twisted
+      - run: pip install "twisted==$(python -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("poetry.lock", "rb"))["package"] if p["name"] == "twisted"))')"
 
       # Make the Python version an explicit input to the PyO3 build so a restored Rust
       # cache built against a different Python gets rebuilt rather than failing to link.
