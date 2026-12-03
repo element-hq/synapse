@@ -216,8 +216,8 @@ jobs:
         id: next-tag
         if: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: |
-          NEWEST=$(git -c versionsort.suffix=rc for-each-ref --sort=-v:refname \
-            --exclude='refs/tags/*[!v0-9.rc]*' 'refs/tags/v*' \
+          NEWEST=$(git -c versionsort.suffix=rc for-each-ref 'refs/tags/v*' --sort=-v:refname \
+            --exclude='refs/tags/*[!v0-9.rc]*' \
             --format='%(refname:lstrip=2)' --count=1)
           echo "Newest release: $NEWEST; this build: $GITHUB_REF_NAME"
           echo "is_next=$([ "$NEWEST" = "$GITHUB_REF_NAME" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
