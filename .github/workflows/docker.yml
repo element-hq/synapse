@@ -200,7 +200,12 @@ jobs:
         with:
           fetch-tags: true
           # We only need the tag names: skip trees and blobs.
+          #
+          # Stops the "fetch" from downloading files.
           filter: tree:0
+          # Limit the checkout to one small directory (so we don't checkout the whole
+          # project). Using `.github` is arbitrary; its files aren't used, it just needs
+          # to exist.
           sparse-checkout: .github
       #  - `versionsort.suffix=rc` makes git sort `v1.2.0rc1` before `v1.2.0`.
       #  - `--sort=-v:refname` to get "tag names are treated as versions"
