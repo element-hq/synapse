@@ -27,6 +27,9 @@ from typing import (
     AbstractSet,
     Iterable,
     Mapping,
+    NotRequired,
+    Sequence,
+    TypedDict,
     cast,
 )
 
@@ -107,6 +110,36 @@ device_list_conversion_stream_lag_gauge = Gauge(
 
 # How often to update the device list conversion lag gauges.
 DEVICE_LIST_CONVERSION_LAG_GAUGE_METRIC_UPDATE_INTERVAL = Duration(seconds=30)
+
+
+class DeviceListResyncResult(TypedDict):
+    """The outcome of a successful device list resync for a single user.
+
+    This has the shape of a federation
+    `GET /_matrix/federation/v1/user/devices/{userId}` response, and travels
+    over the replication API, so its JSON shape must stay stable.
+    """
+
+    user_id: str
+    devices: Sequence[JsonMapping]
+    master_key: NotRequired[JsonMapping]
+    self_signing_key: NotRequired[JsonMapping]
+
+
+def _build_device_list_resync_result(
+    user_id: str,
+    devices: Sequence[JsonMapping],
+    master_key: JsonMapping | None,
+    self_signing_key: JsonMapping | None,
+) -> DeviceListResyncResult:
+    """Assemble a `DeviceListResyncResult`, leaving out the cross-signing keys the
+    user doesn't have, exactly as a federation response does."""
+    result: DeviceListResyncResult = {"user_id": user_id, "devices": devices}
+    if master_key is not None:
+        result["master_key"] = master_key
+    if self_signing_key is not None:
+        result["self_signing_key"] = self_signing_key
+    return result
 
 
 def _check_device_name_length(name: str | None) -> None:
@@ -1373,13 +1406,14 @@ class DeviceListWorkerUpdater:
     async def multi_user_device_resync(
         self,
         user_ids: list[str],
-    ) -> dict[str, JsonMapping | None]:
+    ) -> dict[str, DeviceListResyncResult | None]:
         """
         Like `user_device_resync` but operates on multiple users **from the same origin**
         at once.
 
         Returns:
-            Dict from User ID to the same Dict as `user_device_resync`.
+            Dict from user ID to their resync result, or to None if we weren't able
+            to resync that user.
         """
 
         if not user_ids:
@@ -1389,9 +1423,12 @@ class DeviceListWorkerUpdater:
         # This uses a per-user-id lock; to avoid using cross-worker locks, we
         # forward the request to the main device list writer.
         # See DeviceListUpdater
-        return await self._multi_user_device_resync_client(
-            instance_name=self._main_device_list_writer,
-            user_ids=user_ids,
+        return cast(
+            dict[str, DeviceListResyncResult | None],
+            await self._multi_user_device_resync_client(
+                instance_name=self._main_device_list_writer,
+                user_ids=user_ids,
+            ),
         )
 
     async def process_cross_signing_key_update(
@@ -1759,13 +1796,14 @@ class DeviceListUpdater(DeviceListWorkerUpdater):
 
     async def multi_user_device_resync(
         self, user_ids: list[str], mark_failed_as_stale: bool = True
-    ) -> dict[str, JsonMapping | None]:
+    ) -> dict[str, DeviceListResyncResult | None]:
         """
         Like `user_device_resync` but operates on multiple users **from the same origin**
         at once.
 
         Returns:
-            Dict from User ID to the same Dict as `user_device_resync`.
+            Dict from user ID to their resync result, or to None if we weren't able
+            to resync that user.
         """
         if not user_ids:
             return {}
@@ -1795,24 +1833,37 @@ class DeviceListUpdater(DeviceListWorkerUpdater):
 
     async def _user_device_resync_returning_failed(
         self, user_id: str
-    ) -> tuple[JsonMapping | None, bool]:
+    ) -> tuple[DeviceListResyncResult | None, bool]:
         """Fetches all devices for a user and updates the device cache with them.
 
         Args:
             user_id: The user's id whose device_list will be updated.
         Returns:
-            - A dict with device info as under the "devices" in the result of this
-              request:
-              https://matrix.org/docs/spec/server_server/r0.1.2#get-matrix-federation-v1-user-devices-userid
-              None when we weren't able to fetch the device info for some reason,
-              e.g. due to a connection problem.
+            - The user's devices and cross-signing keys, or None when we weren't able
+              to fetch the device info for some reason, e.g. due to a connection
+              problem.
             - True iff the resync failed and the device list should be marked as stale.
         """
         # Check that we haven't gone and fetched the devices since we last
         # checked if we needed to resync these device lists.
         if await self.store.get_users_whose_devices_are_cached([user_id]):
+            # Another resync filled the cache while we waited for the linearizer, so
+            # answer out of the cache. The cache holds the device objects just as the
+            # federation response carried them, but the cross-signing keys live in
+            # their own store.
             cached = await self.store.get_cached_devices_for_user(user_id)
-            return cached, False
+            cross_signing_keys = (
+                await self.store.get_e2e_cross_signing_keys_bulk([user_id])
+            ).get(user_id) or {}
+            return (
+                _build_device_list_resync_result(
+                    user_id,
+                    list(cached.values()),
+                    cross_signing_keys.get("master"),
+                    cross_signing_keys.get("self_signing"),
+                ),
+                False,
+            )
 
         logger.debug("Attempting to resync the device list for %s", user_id)
         log_kv({"message": "Doing resync to update device list."})
@@ -1859,6 +1910,13 @@ class DeviceListUpdater(DeviceListWorkerUpdater):
         # its owner, thus it doesn't make sense to send it over federation.
         master_key = result.get("master_key")
         self_signing_key = result.get("self_signing_key")
+
+        # Build the answer now, so that it is unaffected by the rebinding of `devices`
+        # below: when we decide not to store the list we point `devices` at a new empty
+        # list, but callers still expect the devices the remote server gave us.
+        resync_result = _build_device_list_resync_result(
+            user_id, devices, master_key, self_signing_key
+        )
 
         ignore_devices = False
         # If the remote server has more than ~1000 devices for this user
@@ -1930,4 +1988,4 @@ class DeviceListUpdater(DeviceListWorkerUpdater):
         # point.
         self._seen_updates[user_id] = {stream_id}
 
-        return result, False
+        return resync_result, False

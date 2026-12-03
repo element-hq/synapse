@@ -440,7 +440,13 @@ class E2eKeysHandler:
                 user_devices = resync_results["devices"]
                 user_results = results.setdefault(user_id, {})
                 for device in user_devices:
-                    user_results[device["device_id"]] = device["keys"]
+                    # A device that has not uploaded any device keys is sent to us
+                    # without a "keys" entry at all, so skip it rather than
+                    # failing the whole destination.
+                    keys = device.get("keys")
+                    if not keys:
+                        continue
+                    user_results[device["device_id"]] = keys
                 user_ids_updated.append(user_id)
 
                 # Add any cross signing keys to the results.
