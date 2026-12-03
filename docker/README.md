@@ -12,7 +12,8 @@ is not supported by this image.
 ## Image tags
 
 Images are published to [Docker Hub](https://hub.docker.com/r/matrixdotorg/synapse) and
-[GHCR](https://github.com/element-hq/synapse/pkgs/container/synapse) with the following tags:
+[GitHub container registry](https://github.com/element-hq/synapse/pkgs/container/synapse)
+with the following tags:
 
 * `latest`: the most recent full release. Use this for production deployments.
 * `next`: the most recent release, whether a release candidate (RC) or a full release.
