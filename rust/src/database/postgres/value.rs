@@ -35,18 +35,22 @@
 //! ## Rows
 //!
 //! Rows are decoded by the column type the server reports. The supported types
-//! are `BOOL`, `INT2`, `INT4`, `INT8`, `FLOAT4`, `FLOAT8`, `TEXT`, `VARCHAR`,
-//! `NAME`, `BPCHAR` and `BYTEA`.
+//! are `BOOL`, `INT2`, `INT4`, `INT8`, `FLOAT4`, `FLOAT8`, `NUMERIC`, `TEXT`,
+//! `VARCHAR`, `NAME`, `BPCHAR` and `BYTEA`. A `NUMERIC` becomes a
+//! `decimal.Decimal`, keeping its scale, as psycopg2 returns it.
 
 use std::error::Error;
+use std::fmt::Write;
+use std::iter;
 
-use bytes::BytesMut;
+use bytes::{Buf, BytesMut};
 use postgres_protocol::types::{
     bool_to_sql, bytea_to_sql, float8_to_sql, int4_to_sql, int8_to_sql, text_to_sql,
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
-use pyo3::types::{PyBool, PyByteArray, PyBytes, PyFloat, PyInt, PyString, PyTuple};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyBool, PyByteArray, PyBytes, PyFloat, PyInt, PyString, PyTuple, PyType};
 use pyo3::{prelude::*, BoundObject};
 use tokio_postgres::types::{to_sql_checked, Format, IsNull, ToSql, Type, WrongType};
 
@@ -266,6 +270,7 @@ impl<'a> tokio_postgres::types::FromSql<'a> for PythonPgFromSql {
                 | Type::INT8
                 | Type::FLOAT4
                 | Type::FLOAT8
+                | Type::NUMERIC
                 | Type::TEXT
                 | Type::VARCHAR
                 | Type::NAME
@@ -273,6 +278,12 @@ impl<'a> tokio_postgres::types::FromSql<'a> for PythonPgFromSql {
                 | Type::BYTEA
         )
     }
+}
+
+/// Python's `decimal.Decimal` class, imported on first use.
+fn get_decimal_cls(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
+    static DECIMAL_CLS: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    DECIMAL_CLS.import(py, "decimal", "Decimal")
 }
 
 impl PythonPgFromSql {
@@ -308,6 +319,10 @@ impl PythonPgFromSql {
                 let f = postgres_protocol::types::float8_from_sql(raw)?;
                 PyFloat::new(py, f).into_any().unbind()
             }
+            Type::NUMERIC => {
+                let s = numeric_to_string(raw)?;
+                get_decimal_cls(py)?.call1((s,))?.unbind()
+            }
             Type::TEXT | Type::VARCHAR | Type::NAME | Type::BPCHAR => {
                 // Note: PyString::from_bytes expects UTF-8, and
                 // postgres_protocol::types::text_from_sql demonstrates that the
@@ -324,6 +339,122 @@ impl PythonPgFromSql {
 
         Ok(PythonPgFromSql(Some(obj)))
     }
+}
+
+/// Convert a `NUMERIC` from binary format to a string that can be passed to the
+/// `Decimal` constructor.
+///
+/// The binary format is not in the Postgres docs. `numeric_send` in
+/// `src/backend/utils/adt/numeric.c` defines it. It is four big-endian 16-bit
+/// fields, then `ndigits` groups of 16 bits each. A group holds 4 decimal
+/// digits as a number from 0 to 9999. Postgres calls these groups digits.
+///
+/// * `ndigits`: the number of groups.
+/// * `weight`: the group at index `k` is worth `group * 10000^(weight - k)`.
+///   Groups that aren't sent are zero.
+/// * `sign`: positive, negative, NaN or ±infinity.
+/// * `dscale`: the number of decimal digits after the point.
+///
+/// The weight gives the position of the first group relative to the decimal
+/// point. If it is zero or more, the first group is to the left of the point.
+/// If it is negative, the first group is to the right. Zero groups on either
+/// side aren't sent, e.g. `10000` has `weight=1` and `groups=[1]`.
+///
+/// Some examples:
+///
+/// * 1.5: weight=0, groups=[1, 5000], dscale=1
+/// * 0.0001: weight=-1, groups=[1], dscale=4
+/// * 0.00001: weight=-2, groups=[1000], dscale=5
+/// * 12345: weight=1, groups=[1, 2345], dscale=0
+/// * 1.2345: weight=0, groups=[1, 2345], dscale=4
+fn numeric_to_string(mut raw: &[u8]) -> Result<String, Box<dyn Error + Sync + Send>> {
+    let ndigits = usize::from(raw.try_get_u16()?);
+    let weight = i32::from(raw.try_get_i16()?);
+    let sign = raw.try_get_u16()?;
+    let dscale = usize::from(raw.try_get_u16()?);
+
+    if raw.len() != 2 * ndigits {
+        return Err(format!(
+            "invalid NUMERIC length: expected {ndigits} groups, got {} bytes",
+            raw.len()
+        )
+        .into());
+    }
+
+    // The number of integer groups is based on the weight. If the weight is
+    // negative we still write a single zero before the decimal point.
+    let num_integer_groups = weight.max(0) as usize + 1;
+
+    // We need space for the sign, the decimal point, and up to 4 characters
+    // per integer group. After the point we write whole 4-character groups
+    // before cutting back to `dscale`.
+    let capacity = 2 + 4 * num_integer_groups + dscale.next_multiple_of(4);
+    let mut out = String::with_capacity(capacity);
+
+    match sign {
+        0x0000 => {}
+        0x4000 => out.push('-'),
+        0xC000 => return Ok("NaN".to_string()),
+        0xD000 => return Ok("Infinity".to_string()),
+        0xF000 => return Ok("-Infinity".to_string()),
+        _ => return Err(format!("invalid NUMERIC sign {sign:#06x}").into()),
+    }
+
+    // Split the raw bytes into integer and fractional part
+    let splitting_index = if weight >= 0 {
+        (num_integer_groups * 2).min(raw.len())
+    } else {
+        0
+    };
+
+    let (mut integer_groups, mut fractional_groups) = raw.split_at(splitting_index);
+
+    // We might need to add padding groups either side of the decimal point,
+    // e.g. 100000000 or 0.000001 both have ndigits=1.
+    let padding_integer = num_integer_groups.saturating_sub(integer_groups.len() / 2);
+    let padding_fractional = (-(weight + 1)).max(0) as usize;
+
+    // Helper method to write an integer group, stripping any leading zeros for
+    // the first group we write.
+    let mut first = true;
+    let mut write_int = |group: u16| {
+        if first {
+            write!(out, "{}", group)?;
+            first = false;
+        } else {
+            write!(out, "{:04}", group)?;
+        }
+        Ok::<_, std::fmt::Error>(())
+    };
+
+    // Write the integer groups, followed by any necessary padding.
+    while let Ok(group) = integer_groups.try_get_u16() {
+        write_int(group)?;
+    }
+    for _ in 0..padding_integer {
+        write_int(0)?;
+    }
+
+    // The fractional part is `dscale` characters long. Write the padding and
+    // the fractional groups, then pad or truncate to that length.
+    if dscale > 0 {
+        out.push('.');
+        let start = out.len();
+
+        out.extend(iter::repeat_n("0000", padding_fractional));
+        while let Ok(group) = fractional_groups.try_get_u16() {
+            write!(out, "{group:04}")?;
+        }
+
+        // Trailing zero groups aren't sent, e.g. 1.50000000 has
+        // groups=[1, 5000] and dscale=8. And the last group may need cutting
+        // short, e.g. 1.5 has dscale=1 but we will have written 1.5000.
+        let written = out.len() - start;
+        out.extend(iter::repeat_n('0', dscale.saturating_sub(written)));
+        out.truncate(start + dscale);
+    }
+
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -529,6 +660,7 @@ mod tests {
             Type::INT8,
             Type::FLOAT4,
             Type::FLOAT8,
+            Type::NUMERIC,
             Type::TEXT,
             Type::VARCHAR,
             Type::NAME,
@@ -589,6 +721,16 @@ mod tests {
                 b"\x00\xff"
             );
 
+            // NUMERIC decodes to a `decimal.Decimal` that keeps its scale.
+            let numeric =
+                PythonPgFromSql::from_sql(&Type::NUMERIC, &numeric(2, 0, 0, 2, &[1, 5000]))
+                    .unwrap()
+                    .0
+                    .unwrap();
+            let numeric = numeric.bind(py);
+            assert_eq!(numeric.get_type().name().unwrap(), "Decimal");
+            assert_eq!(numeric.str().unwrap().to_string(), "1.50");
+
             // A SQL NULL decodes to `None` via `from_sql_null`.
             let null = PythonPgFromSql::from_sql_null(&Type::INT4).unwrap();
             assert!(null.0.is_none());
@@ -617,5 +759,59 @@ mod tests {
         Python::attach(|_py| {
             assert!(PythonPgFromSql::from_sql(&Type::TEXT, b"\xff\xfe").is_err());
         });
+    }
+
+    /// Build a `NUMERIC` in binary format from its header fields and groups.
+    fn numeric(ndigits: u16, weight: i16, sign: u16, dscale: u16, groups: &[u16]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.extend(ndigits.to_be_bytes());
+        raw.extend(weight.to_be_bytes());
+        raw.extend(sign.to_be_bytes());
+        raw.extend(dscale.to_be_bytes());
+        for g in groups {
+            raw.extend(g.to_be_bytes());
+        }
+        raw
+    }
+
+    #[test]
+    fn numeric_to_string_matches_postgres_output() {
+        // The headers and groups are what `numeric_send` returned for each
+        // value on Postgres 14.
+        let cases: &[(Vec<u8>, &str)] = &[
+            (numeric(2, 0, 0x0000, 2, &[1, 5000]), "1.50"),
+            (numeric(1, -1, 0x0000, 4, &[1]), "0.0001"),
+            (numeric(1, -2, 0x0000, 8, &[1]), "0.00000001"),
+            (numeric(1, -2, 0x0000, 10, &[1000]), "0.0000100000"),
+            (numeric(2, 0, 0x0000, 8, &[1, 5000]), "1.50000000"),
+            (numeric(3, 1, 0x0000, 3, &[1, 2345, 6780]), "12345.678"),
+            (numeric(3, 1, 0x4000, 3, &[1, 2345, 6780]), "-12345.678"),
+            (numeric(1, -1, 0x4000, 1, &[5000]), "-0.5"),
+            (numeric(1, 5, 0x0000, 0, &[1]), "100000000000000000000"),
+            (numeric(0, 0, 0x0000, 0, &[]), "0"),
+            (numeric(0, 0, 0x0000, 2, &[]), "0.00"),
+            (numeric(0, 0, 0xC000, 0, &[]), "NaN"),
+            (numeric(0, 0, 0xD000, 32, &[]), "Infinity"),
+            (numeric(0, 0, 0xF000, 32, &[]), "-Infinity"),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(numeric_to_string(raw).unwrap(), *expected);
+        }
+    }
+
+    #[test]
+    fn numeric_to_string_rejects_malformed_input() {
+        // Shorter than the header.
+        assert!(numeric_to_string(&[0, 1, 0]).is_err());
+        // Fewer groups than `ndigits` says.
+        assert!(numeric_to_string(&numeric(2, 0, 0, 0, &[1])).is_err());
+        // Bytes after the last group.
+        assert!(numeric_to_string(&numeric(1, 0, 0, 0, &[1, 2])).is_err());
+        // A single byte after the last group.
+        let mut odd = numeric(1, 0, 0, 0, &[1]);
+        odd.push(0);
+        assert!(numeric_to_string(&odd).is_err());
+        // An unknown sign.
+        assert!(numeric_to_string(&numeric(0, 0, 0x1234, 0, &[])).is_err());
     }
 }

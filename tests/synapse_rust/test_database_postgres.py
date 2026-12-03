@@ -12,6 +12,7 @@
 
 import threading
 import time
+from decimal import Decimal
 from typing import Any, Callable
 
 from twisted.internet.testing import MemoryReactor
@@ -190,6 +191,37 @@ class PostgresConnectionTestCase(HomeserverTestCase):
 
         # `True == 1` and `1.0 == 1`, so compare the types as well.
         self.assertEqual([type(v) for v in rows[0]], [type(v) for v in values])
+
+    def test_numeric_columns(self) -> None:
+        """A `NUMERIC` column becomes a `Decimal` that keeps its scale, as
+        psycopg2 returns it."""
+        values = [
+            "1.50",
+            "0.0001",
+            "0.00000001",
+            "-12345.678",
+            "0",
+            "0.00",
+            "100000000000000000000",
+            "123456789012345678901234567890.123456789",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+        ]
+
+        cur = self.conn.cursor()
+        cur.execute(
+            "SELECT v::numeric FROM unnest($1::text[]) WITH ORDINALITY AS u(v, i)"
+            " ORDER BY i",
+            ["{" + ",".join(values) + "}"],
+        )
+        rows = cur.fetch_all()
+        self.assertEqual([type(v) for (v,) in rows], [Decimal] * len(values))
+        self.assertEqual([str(v) for (v,) in rows], [str(Decimal(v)) for v in values])
+
+        # `SUM` of a bigint is a `NUMERIC`.
+        cur.execute("SELECT SUM(x) FROM generate_series(1::bigint, 3) x")
+        self.assertEqual(cur.fetch_all(), [(Decimal(6),)])
 
     def test_parameter_types(self) -> None:
         """Parameters take the types psycopg2's literals would."""
