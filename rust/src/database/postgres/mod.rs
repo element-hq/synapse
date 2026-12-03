@@ -2,7 +2,7 @@
 //!
 //! The driver is async. [`helpers`] drives its futures to completion from
 //! synchronous Python code on the shared tokio runtime, and [`value`] converts
-//! between Python objects and Postgres' binary wire format. [`connection`]
+//! between Python objects and Postgres' wire formats. [`connection`]
 //! holds the Python-facing `Connection` and `Cursor`.
 
 use log::warn;

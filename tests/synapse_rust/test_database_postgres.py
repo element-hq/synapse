@@ -191,6 +191,41 @@ class PostgresConnectionTestCase(HomeserverTestCase):
         # `True == 1` and `1.0 == 1`, so compare the types as well.
         self.assertEqual([type(v) for v in rows[0]], [type(v) for v in values])
 
+    def test_parameter_types(self) -> None:
+        """Parameters take the types psycopg2's literals would."""
+        cur = self.conn.cursor()
+
+        # A string takes the type the query needs, like a quoted literal.
+        cur.execute("SELECT x FROM generate_series(1, 3) x WHERE x = $1", ["2"])
+        self.assertEqual(cur.fetch_all(), [(2,)])
+        cur.execute("SELECT $1::timestamptz < now()", ["2000-01-01T00:00:00Z"])
+        self.assertEqual(cur.fetch_all(), [(True,)])
+
+        # An integer that fits is an `INT4`, which a function taking an `INT4`
+        # accepts. Postgres won't cast an `INT8` to it implicitly.
+        cur.execute("SELECT repeat('ab', $1)", [2])
+        self.assertEqual(cur.fetch_all(), [("abab",)])
+
+        # A larger one is an `INT8`.
+        cur.execute("SELECT pg_typeof($1)::text, pg_typeof($2)::text", [1, 2**40])
+        self.assertEqual(cur.fetch_all(), [("integer", "bigint")])
+
+    def test_error_before_first_row(self) -> None:
+        """A statement that fails before its first row raises from `execute`."""
+        cur = self.conn.cursor()
+        with self.assertRaisesRegex(RuntimeError, SERVER_ERROR):
+            cur.execute("SELECT 1 / 0")
+        with self.assertRaisesRegex(RuntimeError, ABORTED):
+            cur.execute("SELECT 1")
+
+    def test_statement_without_rows(self) -> None:
+        """A statement that returns no rows reads as an empty result set."""
+        cur = self.conn.cursor()
+        cur.execute("INSERT INTO t VALUES (1)")
+        self.assertIsNone(cur.fetch_one())
+        with self.assertRaisesRegex(RuntimeError, EXHAUSTED):
+            cur.fetch_one()
+
     def test_commit(self) -> None:
         """Writes are in a transaction, and visible to others once committed."""
         # With nothing to commit, this does nothing.
