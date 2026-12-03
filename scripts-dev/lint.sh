@@ -4,7 +4,7 @@
 # ruff - lints and finds mistakes
 # mypy - typechecks python code
 # cargo clippy - lints rust code
-# opengrep - checks rust code against the rules in .config/opengrep (if installed)
+# ast-grep - checks rust code against the rules in .config/ast-grep
 
 set -e
 
@@ -136,12 +136,9 @@ fi
 cargo-fmt
 
 # Catch Python-facing Rust methods that accept keys of only one type, with the
-# rules in `.config/opengrep/`. opengrep is optional: CI runs these rules too.
-if command -v opengrep > /dev/null; then
-  opengrep scan --quiet --config .config/opengrep/ rust/
-else
-  echo "opengrep is not installed; skipping the rules in .config/opengrep/."
-fi
+# ast-grep rules in `.config/ast-grep/`: test the rules, then scan the code.
+ast-grep test --config .config/ast-grep/sgconfig.yml --skip-snapshot-tests
+ast-grep scan --config .config/ast-grep/sgconfig.yml rust/
 
 # Ensure type hints are correct.
 mypy

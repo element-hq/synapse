@@ -1,1 +1,1 @@
-Add an opengrep lint that warns when a Rust `__contains__`, `__getitem__` or `__delitem__` method only accepts keys of one type. Contributed by @l5yth.
+Add an ast-grep lint that warns when a Rust `__contains__`, `__getitem__` or `__delitem__` method only accepts keys of one type. Contributed by @l5yth.

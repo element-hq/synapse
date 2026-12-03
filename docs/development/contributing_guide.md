@@ -200,10 +200,6 @@ Or if you know exactly which files you wish to lint, you can instead run:
 poetry run ./scripts-dev/lint.sh path/to/file1.py path/to/file2.py path/to/folder
 ```
 
-If [opengrep](https://github.com/opengrep/opengrep) is installed, the script also checks
-the Rust code against the rules in `.config/opengrep/`; CI runs the same checks on pull
-requests that change Rust code.
-
 ## Run the unit tests (Twisted trial).
 
 The unit tests run parts of Synapse, including your changes, to see if anything
