@@ -223,6 +223,20 @@ class PostgresConnectionTestCase(HomeserverTestCase):
         cur.execute("SELECT SUM(x) FROM generate_series(1::bigint, 3) x")
         self.assertEqual(cur.fetch_all(), [(Decimal(6),)])
 
+    def test_decimal_parameters(self) -> None:
+        """A `Decimal` parameter is a `NUMERIC` that keeps its scale, so a
+        `NUMERIC` read from a row can be passed back in."""
+        values = [Decimal("1.50"), Decimal("1E+2"), Decimal("-0.001"), Decimal("NaN")]
+
+        cur = self.conn.cursor()
+        cur.execute(
+            "SELECT pg_typeof($1)::text, $1, $2, $3, $4",
+            values,
+        )
+        (row,) = cur.fetch_all()
+        self.assertEqual(row[0], "numeric")
+        self.assertEqual([str(v) for v in row[1:]], ["1.50", "100", "-0.001", "NaN"])
+
     def test_parameter_types(self) -> None:
         """Parameters take the types psycopg2's literals would."""
         cur = self.conn.cursor()
@@ -241,6 +255,25 @@ class PostgresConnectionTestCase(HomeserverTestCase):
         # A larger one is an `INT8`.
         cur.execute("SELECT pg_typeof($1)::text, pg_typeof($2)::text", [1, 2**40])
         self.assertEqual(cur.fetch_all(), [("integer", "bigint")])
+
+        # A float is a `NUMERIC`, so it picks the `NUMERIC` overload of a
+        # function and arithmetic on it stays exact.
+        cur.execute("SELECT pg_typeof($1)::text, round($1, 2), $2 * 3", [1.2345, 0.1])
+        self.assertEqual(
+            cur.fetch_all(), [("numeric", Decimal("1.23"), Decimal("0.3"))]
+        )
+
+        # Storing it in an integer column rounds half away from zero.
+        cur.execute("INSERT INTO t VALUES ($1), ($2)", [2.5, -2.5])
+        self.conn.commit()
+        self.assertEqual(self.committed_ids(), [-3, 3])
+
+        # NaN and ±infinity can be sent too.
+        cur.execute(
+            "SELECT $1::text, $2::float8, $3::float8",
+            [float("nan"), float("inf"), float("-inf")],
+        )
+        self.assertEqual(cur.fetch_all(), [("NaN", float("inf"), float("-inf"))])
 
     def test_error_before_first_row(self) -> None:
         """A statement that fails before its first row raises from `execute`."""

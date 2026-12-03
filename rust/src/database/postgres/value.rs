@@ -18,7 +18,8 @@
 //! | `Null`              | `None`      | `NULL`, type left to the server         |
 //! | `Bool`              | `bool`      | `BOOL`                                  |
 //! | `Int`               | `int`       | `INT4` if it fits, otherwise `INT8`     |
-//! | `Float`             | `float`     | `FLOAT8`                                |
+//! | `Numeric`           | `float`,    | `NUMERIC`, its `str` in text format     |
+//! |                     | `Decimal`   |                                         |
 //! | `Text`              | `str`       | text format, type left to the server    |
 //! | `Bytea`             | `bytes`     | `BYTEA`                                 |
 //!
@@ -32,6 +33,15 @@
 //! matters for functions. `pg_terminate_backend($1)` takes an `INT4`, and
 //! Postgres won't cast an `INT8` down to it implicitly.
 //!
+//! psycopg2 writes a float into the query with `repr` and a `Decimal` with
+//! `str`. Postgres gives a literal such as `1.5` the type `NUMERIC`. The type
+//! decides which function overload a query gets, the type of arithmetic on
+//! the value, and how it rounds when stored in an integer column. For example,
+//! there is a `round(numeric, int)` but no `round(float8, int)`. So both are
+//! sent as their `str`, typed `NUMERIC`. A float's `str` is the same as its
+//! `repr`. `NUMERIC` accepts the `nan`, `inf` and `-inf` that Python prints.
+//! Infinity needs Postgres 14.
+//!
 //! ## Rows
 //!
 //! Rows are decoded by the column type the server reports. The supported types
@@ -44,9 +54,7 @@ use std::fmt::Write;
 use std::iter;
 
 use bytes::{Buf, BytesMut};
-use postgres_protocol::types::{
-    bool_to_sql, bytea_to_sql, float8_to_sql, int4_to_sql, int8_to_sql, text_to_sql,
-};
+use postgres_protocol::types::{bool_to_sql, bytea_to_sql, int4_to_sql, int8_to_sql, text_to_sql};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
 use pyo3::sync::PyOnceLock;
@@ -61,7 +69,8 @@ pub enum PgValue {
     Null,
     Bool(bool),
     Int(i64),
-    Float(f64),
+    /// A `float` or `decimal.Decimal`, held as its `str`.
+    Numeric(PyBackedStr),
     Text(PyBackedStr),
     Bytea(PyBackedBytes),
 }
@@ -89,7 +98,7 @@ impl PgValue {
             return Ok(PgValue::Int(i.extract::<i64>()?));
         }
         if let Ok(f) = obj.cast::<PyFloat>() {
-            return Ok(PgValue::Float(f.value()));
+            return Ok(PgValue::Numeric(f.str()?.try_into()?));
         }
 
         // The `cast_into` calls below are a bit awkward because we need to take
@@ -112,6 +121,10 @@ impl PgValue {
             Err(err) => err.into_inner(),
         };
 
+        if obj.is_instance(get_decimal_cls(obj.py())?)? {
+            return Ok(PgValue::Numeric(obj.str()?.try_into()?));
+        }
+
         Err(PyTypeError::new_err(format!(
             "unsupported parameter type for postgres: {}",
             obj.get_type().name()?,
@@ -125,7 +138,7 @@ impl PgValue {
             PgValue::Bool(_) => Type::BOOL,
             PgValue::Int(i) if i32::try_from(*i).is_ok() => Type::INT4,
             PgValue::Int(_) => Type::INT8,
-            PgValue::Float(_) => Type::FLOAT8,
+            PgValue::Numeric(_) => Type::NUMERIC,
             PgValue::Bytea(_) => Type::BYTEA,
         }
     }
@@ -144,7 +157,8 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PgValue {
 /// Serialises a [`PgValue`] for the type [`PgValue::pg_type`] chose.
 ///
 /// A `Text` value is sent in text format, which the server parses as whatever
-/// type it inferred. Every other value is sent in binary format.
+/// type it inferred. A `Numeric` is also sent in text format. Every other
+/// value is sent in binary format.
 impl ToSql for PgValue {
     fn to_sql(
         &self,
@@ -168,11 +182,7 @@ impl ToSql for PgValue {
                 int8_to_sql(i, buf);
                 Ok(IsNull::No)
             }
-            (&PgValue::Float(v), &Type::FLOAT8) => {
-                float8_to_sql(v, buf);
-                Ok(IsNull::No)
-            }
-            (PgValue::Text(v), &Type::UNKNOWN) => {
+            (PgValue::Numeric(v), &Type::NUMERIC) | (PgValue::Text(v), &Type::UNKNOWN) => {
                 // The text format of every type is its text representation,
                 // which for a string is its UTF-8 bytes.
                 text_to_sql(v, buf);
@@ -185,8 +195,9 @@ impl ToSql for PgValue {
             // `pg_type` never picks any other type for these values.
             (&PgValue::Bool(_), _) => Err(Box::new(WrongType::new::<bool>(ty.clone()))),
             (&PgValue::Int(_), _) => Err(Box::new(WrongType::new::<i64>(ty.clone()))),
-            (&PgValue::Float(_), _) => Err(Box::new(WrongType::new::<f64>(ty.clone()))),
-            (&PgValue::Text(_), _) => Err(Box::new(WrongType::new::<&str>(ty.clone()))),
+            (&PgValue::Numeric(_) | &PgValue::Text(_), _) => {
+                Err(Box::new(WrongType::new::<&str>(ty.clone())))
+            }
             (&PgValue::Bytea(_), _) => Err(Box::new(WrongType::new::<&[u8]>(ty.clone()))),
         }
     }
@@ -194,13 +205,13 @@ impl ToSql for PgValue {
     fn accepts(ty: &Type) -> bool {
         matches!(
             *ty,
-            Type::UNKNOWN | Type::BOOL | Type::INT4 | Type::INT8 | Type::FLOAT8 | Type::BYTEA
+            Type::UNKNOWN | Type::BOOL | Type::INT4 | Type::INT8 | Type::NUMERIC | Type::BYTEA
         )
     }
 
     fn encode_format(&self, _ty: &Type) -> Format {
         match self {
-            PgValue::Text(_) => Format::Text,
+            PgValue::Text(_) | PgValue::Numeric(_) => Format::Text,
             _ => Format::Binary,
         }
     }
@@ -517,10 +528,10 @@ mod tests {
                 PgValue::Int(7)
             ));
 
-            assert!(matches!(
-                PgValue::from_py(1.5f64.into_bound_py_any(py).unwrap()).unwrap(),
-                PgValue::Float(1.5)
-            ));
+            match PgValue::from_py(1.5f64.into_bound_py_any(py).unwrap()).unwrap() {
+                PgValue::Numeric(s) => assert_eq!(&*s, "1.5"),
+                other => panic!("expected Numeric, got {other:?}"),
+            }
 
             match PgValue::from_py("hello".into_bound_py_any(py).unwrap()).unwrap() {
                 PgValue::Text(s) => assert_eq!(&*s, "hello"),
@@ -530,6 +541,30 @@ mod tests {
             match PgValue::from_py(PyBytes::new(py, b"\x00\xff").into_any()).unwrap() {
                 PgValue::Bytea(b) => assert_eq!(&*b, b"\x00\xff"),
                 other => panic!("expected Bytea, got {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn numeric_values_are_sent_as_their_str() {
+        // A `float` or `Decimal` goes in text format as a `NUMERIC`, written
+        // as Python prints it.
+        Python::initialize();
+        Python::attach(|py| {
+            let decimal = py.import("decimal").unwrap().getattr("Decimal").unwrap();
+            let cases = [
+                (1.0.into_bound_py_any(py).unwrap(), "1.0"),
+                (1e16.into_bound_py_any(py).unwrap(), "1e+16"),
+                (1e-5.into_bound_py_any(py).unwrap(), "1e-05"),
+                (f64::NAN.into_bound_py_any(py).unwrap(), "nan"),
+                (f64::NEG_INFINITY.into_bound_py_any(py).unwrap(), "-inf"),
+                (decimal.call1(("1.50",)).unwrap(), "1.50"),
+            ];
+            for (obj, expected) in cases {
+                let value = PgValue::from_py(obj).unwrap();
+                assert_eq!(value.pg_type(), Type::NUMERIC);
+                assert_eq!(encode(&value, &Type::NUMERIC).0, expected.as_bytes());
+                assert!(matches!(value.encode_format(&Type::NUMERIC), Format::Text));
             }
         });
     }
@@ -565,7 +600,6 @@ mod tests {
             assert_eq!(PgValue::Null.pg_type(), Type::UNKNOWN);
             assert_eq!(text(py, "x").pg_type(), Type::UNKNOWN);
             assert_eq!(PgValue::Bool(true).pg_type(), Type::BOOL);
-            assert_eq!(PgValue::Float(1.5).pg_type(), Type::FLOAT8);
             assert_eq!(bytea(py, b"x").pg_type(), Type::BYTEA);
 
             // An integer is an `INT4` while it fits, like a Postgres literal.
@@ -590,10 +624,7 @@ mod tests {
 
         assert_eq!(encode(&PgValue::Bool(true), &Type::BOOL).0, vec![1]);
         assert_eq!(encode(&PgValue::Bool(false), &Type::BOOL).0, vec![0]);
-        assert_eq!(
-            encode(&PgValue::Float(1.0), &Type::FLOAT8).0,
-            1.0f64.to_be_bytes()
-        );
+
         Python::initialize();
         Python::attach(|py| {
             // A string goes in text format, so the server can parse it as
@@ -616,7 +647,10 @@ mod tests {
                 (text(py, "x"), Type::INT4),
                 (bytea(py, b"x"), Type::TEXT),
                 (PgValue::Bool(true), Type::INT4),
-                (PgValue::Float(1.0), Type::INT8),
+                (
+                    PgValue::from_py(1.0.into_bound_py_any(py).unwrap()).unwrap(),
+                    Type::INT8,
+                ),
             ];
             for (value, ty) in cases {
                 let mut buf = BytesMut::new();
