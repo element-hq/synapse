@@ -456,8 +456,8 @@ def _check_client_allowed_to_see_event(
         # > — https://github.com/matrix-org/matrix-spec-proposals/blob/3635b765267452eb452cd2ced963aee52d1fd185/proposals/4354-sticky-events.md#L101-L102
         #
         # > [^hisvis]: This ensures that newly joined servers can see sticky events sent from before they were joined to the room, regardless
-        # > of the history visibility setting. This matches the behaviour of state events.
-        # > — https://github.com/matrix-org/matrix-spec-proposals/blob/3635b765267452eb452cd2ced963aee52d1fd185/proposals/4354-sticky-events.md#L501-L502
+        # > of the history visibility setting.
+        # > — https://github.com/matrix-org/matrix-spec-proposals/blob/eec798a3ea2f37fb3ea3fb9fcd85954b7486fc0f/proposals/4354-sticky-events.md#L638
         sticky_until_ts = event.locally_sticky_until_ts()
         if (
             sticky_until_ts is not None
@@ -690,6 +690,7 @@ def get_effective_room_visibility_from_state(state: StateMap[EventBase]) -> str:
 
 async def filter_events_for_server(
     storage: StorageControllers,
+    clock: Clock,
     target_server_name: str,
     local_server_name: str,
     events: Sequence[EventBase],
@@ -701,8 +702,11 @@ async def filter_events_for_server(
     """Filter a list of events based on whether the target server is allowed to
     see them.
 
+    Events in rooms that the target server is not currently in are filtered out.
+
     Args:
         storage
+        clock
         target_server_name
         local_server_name
         events
@@ -742,9 +746,22 @@ async def filter_events_for_server(
             ):
                 partial_state_invisible_event_ids.add(e.event_id)
 
+    # Filter out events in rooms that the target server is no longer in.
+    # `shared` and `world_readable` history visibility, as well as sticky events,
+    # don't depend on the target server's membership at the event.
+    # Outliers are exempt from this check (as we don't have state), see below.
+    rooms_target_server_not_in: set[str] = set()
+    for room_id in {e.room_id for e in events}:
+        hosts = await storage.state.get_current_hosts_in_room_or_partial_state_approximation(
+            room_id
+        )
+        if target_server_name not in hosts:
+            rooms_target_server_not_in.add(room_id)
+
     # Let's check to see if all the events have a history visibility
     # of "shared" or "world_readable". If that's the case then we don't
-    # need to check membership (as we know the server is in the room).
+    # need to check membership (as we have checked the server is in the room
+    # above).
     event_to_history_vis = await _event_to_history_vis(storage, events)
 
     # for any with restricted vis, we also need the memberships
@@ -759,12 +776,37 @@ async def filter_events_for_server(
         target_server_name,
     )
 
+    now_ms = clock.time_msec()
+
     to_return = []
     for e in events:
-        if event_visible_to_server(
+        # For sticky events, apply an exemption from the membership test part of history visibility rules,
+        # as long as the target server is currently joined to the room.
+        # Essentially, this alters `invited`/`joined` history visibility rules to `shared` for sticky events.
+        #
+        # > History visibility **checks** MUST NOT be applied to sticky events. This applies to all endpoints where the sticky events could be returned.
+        # > Any joined user or server is authorised to see sticky events for the duration they remain sticky.[^hisvis]
+        # > — https://github.com/matrix-org/matrix-spec-proposals/blob/3635b765267452eb452cd2ced963aee52d1fd185/proposals/4354-sticky-events.md#L101-L102
+        #
+        # > [^hisvis]: This ensures that newly joined servers can see sticky events sent from before they were joined to the room, regardless
+        # > of the history visibility setting.
+        # > — https://github.com/matrix-org/matrix-spec-proposals/blob/eec798a3ea2f37fb3ea3fb9fcd85954b7486fc0f/proposals/4354-sticky-events.md#L638
+        sticky_until_ts = e.locally_sticky_until_ts()
+        is_sticky = (
+            storage.main.hs.config.experimental.msc4354_enabled
+            and sticky_until_ts is not None
+            and now_ms < sticky_until_ts
+        )
+        # Outliers are exempt, as we don't have the state at them.
+        # This matches `_event_to_history_vis` which also treats them as visible to everyone.
+        if (
+            e.internal_metadata.is_outlier()
+            or e.room_id not in rooms_target_server_not_in
+        ) and event_visible_to_server(
             sender=e.sender,
             target_server_name=target_server_name,
             history_visibility=event_to_history_vis[e.event_id],
+            sticky=is_sticky,
             erased_senders=erased_senders,
             partial_state_invisible=e.event_id in partial_state_invisible_event_ids,
             memberships=list(event_to_memberships.get(e.event_id, {}).values()),
