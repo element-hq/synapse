@@ -588,10 +588,11 @@ class PurgeTests(HomeserverTestCase):
             sum(1 for _, same_state_as in state_groups if same_state_as is None), 210
         )
 
-        # No event references a skip group either. The three in this room are
-        # still in use, so they must not be deleted.
+        # No event references a skip group either. The seven in this room are
+        # still in use, so they must not be deleted. One folds the groups that
+        # room creation wrote, and the rest are on the chain after it.
         self.assertEqual(
-            sum(1 for _, same_state_as in state_groups if same_state_as is not None), 3
+            sum(1 for _, same_state_as in state_groups if same_state_as is not None), 7
         )
 
 
