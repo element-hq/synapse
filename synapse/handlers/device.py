@@ -231,6 +231,7 @@ class DeviceHandler:
         initial_device_display_name: str | None = None,
         auth_provider_id: str | None = None,
         auth_provider_session_id: str | None = None,
+        notify: bool = True,
     ) -> str:
         """
         If the given device has not been registered, register it with the
@@ -244,6 +245,8 @@ class DeviceHandler:
             initial_device_display_name: device display name from client
             auth_provider_id: The SSO IdP the user used, if any.
             auth_provider_session_id: The session ID (sid) got from the SSO IdP.
+            notify: Whether to send out a device list update for a newly
+                registered device. Pass False if the caller notifies itself.
         Returns:
             device id (generated if none was supplied)
         """
@@ -251,7 +254,7 @@ class DeviceHandler:
         _check_device_name_length(initial_device_display_name)
 
         # Check if we should send out device lists updates for this new device.
-        notify = user_id not in self._dont_notify_new_devices_for
+        notify = notify and user_id not in self._dont_notify_new_devices_for
 
         if device_id is not None:
             new_device = await self.store.store_device(
@@ -481,6 +484,7 @@ class DeviceHandler:
             user_id,
             device_id,
             initial_device_display_name,
+            notify=False,
         )
 
         time_now = self.clock.time_msec()
@@ -488,6 +492,9 @@ class DeviceHandler:
         old_device_id = await self.store.store_dehydrated_device(
             user_id, device_id, device_data, time_now, keys_for_device
         )
+
+        if user_id not in self._dont_notify_new_devices_for:
+            await self.notify_device_update(user_id, [device_id])
 
         if old_device_id is not None:
             await self.delete_devices(user_id, [old_device_id])
