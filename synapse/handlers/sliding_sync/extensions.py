@@ -122,7 +122,7 @@ class SlidingSyncExtensionHandler:
         extensions = sync_config.extensions or SlidingSyncConfig.Extensions()
 
         to_device_coro = None
-        if extensions.to_device is not None:
+        if extensions.to_device is not Absent:
             to_device_coro = self.get_to_device_extension_response(
                 sync_config=sync_config,
                 to_device_request=extensions.to_device,
@@ -130,7 +130,7 @@ class SlidingSyncExtensionHandler:
             )
 
         e2ee_coro = None
-        if extensions.e2ee is not None:
+        if extensions.e2ee is not Absent:
             e2ee_coro = self.get_e2ee_extension_response(
                 sync_config=sync_config,
                 e2ee_request=extensions.e2ee,
@@ -139,7 +139,7 @@ class SlidingSyncExtensionHandler:
             )
 
         account_data_coro = None
-        if extensions.account_data is not None:
+        if extensions.account_data is not Absent:
             account_data_coro = self.get_account_data_extension_response(
                 sync_config=sync_config,
                 previous_connection_state=previous_connection_state,
@@ -152,7 +152,7 @@ class SlidingSyncExtensionHandler:
             )
 
         receipts_coro = None
-        if extensions.receipts is not None:
+        if extensions.receipts is not Absent:
             receipts_coro = self.get_receipts_extension_response(
                 sync_config=sync_config,
                 previous_connection_state=previous_connection_state,
@@ -166,7 +166,7 @@ class SlidingSyncExtensionHandler:
             )
 
         typing_coro = None
-        if extensions.typing is not None:
+        if extensions.typing is not Absent:
             typing_coro = self.get_typing_extension_response(
                 sync_config=sync_config,
                 actual_lists=actual_lists,
@@ -179,7 +179,7 @@ class SlidingSyncExtensionHandler:
 
         thread_subs_coro = None
         if (
-            extensions.thread_subscriptions is not None
+            extensions.thread_subscriptions is not Absent
             and self._enable_thread_subscriptions
         ):
             thread_subs_coro = self.get_thread_subscriptions_extension_response(
@@ -344,7 +344,7 @@ class SlidingSyncExtensionHandler:
             )
 
         since_stream_id = 0
-        if to_device_request.since is not None:
+        if to_device_request.since is not Absent:
             # We've already validated this is an int.
             since_stream_id = int(to_device_request.since)
 

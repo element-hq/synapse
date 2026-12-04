@@ -255,9 +255,9 @@ class SlidingSyncRoomLists:
         from_token: StreamToken | None,
     ) -> SlidingSyncInterestedRooms:
         """Fetch the set of rooms that match the request"""
-        has_lists = sync_config.lists is not None and len(sync_config.lists) > 0
+        has_lists = sync_config.lists is not Absent and len(sync_config.lists) > 0
         has_room_subscriptions = (
-            sync_config.room_subscriptions is not None
+            sync_config.room_subscriptions is not Absent
             and len(sync_config.room_subscriptions) > 0
         )
 
@@ -508,7 +508,7 @@ class SlidingSyncRoomLists:
                 for list_key, list_config in sync_config.lists.items():
                     # Apply filters
                     filtered_sync_room_map = sync_room_map
-                    if list_config.filters is not None:
+                    if list_config.filters is not Absent:
                         filtered_sync_room_map = await self.filter_rooms_using_tables(
                             user_id,
                             sync_room_map,
@@ -743,7 +743,7 @@ class SlidingSyncRoomLists:
                 for list_key, list_config in sync_config.lists.items():
                     # Apply filters
                     filtered_sync_room_map = sync_room_map
-                    if list_config.filters is not None:
+                    if list_config.filters is not Absent:
                         filtered_sync_room_map = await self.filter_rooms(
                             sync_config.user,
                             sync_room_map,
@@ -920,7 +920,7 @@ class SlidingSyncRoomLists:
         """Get the lists/room subscriptions in scope for the sticky events extension
         (see `RoomSyncConfig.sticky_events`).
         """
-        if not self._enable_sticky_events or sync_config.extensions is None:
+        if not self._enable_sticky_events or sync_config.extensions is Absent:
             return _EMPTY_STICKY_EVENTS_SCOPE
 
         sticky_events_request = sync_config.extensions.sticky_events
@@ -1963,7 +1963,7 @@ class SlidingSyncRoomLists:
         filtered_room_id_set = set(sync_room_map.keys())
 
         # Filter for Direct-Message (DM) rooms
-        if filters.is_dm is not None:
+        if filters.is_dm is not Absent:
             with start_active_span("filters.is_dm"):
                 if filters.is_dm:
                     # Only DM rooms please
@@ -1980,12 +1980,12 @@ class SlidingSyncRoomLists:
                         if room_id not in dm_room_ids
                     }
 
-        if filters.spaces is not None:
+        if filters.spaces is not Absent:
             with start_active_span("filters.spaces"):
                 raise NotImplementedError()
 
         # Filter for encrypted rooms
-        if filters.is_encrypted is not None:
+        if filters.is_encrypted is not Absent:
             with start_active_span("filters.is_encrypted"):
                 room_id_to_encryption = (
                     await self._bulk_get_partial_current_state_content_for_rooms(
@@ -2018,7 +2018,7 @@ class SlidingSyncRoomLists:
                         filtered_room_id_set.remove(room_id)
 
         # Filter for rooms that the user has been invited to
-        if filters.is_invite is not None:
+        if filters.is_invite is not Absent:
             with start_active_span("filters.is_invite"):
                 # Make a copy so we don't run into an error: `Set changed size during
                 # iteration`, when we filter out and remove items
@@ -2038,7 +2038,7 @@ class SlidingSyncRoomLists:
         # Filter by room type (space vs room, etc). A room must match one of the types
         # provided in the list. `None` is a valid type for rooms which do not have a
         # room type.
-        if filters.room_types is not None or filters.not_room_types is not None:
+        if filters.room_types is not Absent or filters.not_room_types is not Absent:
             with start_active_span("filters.room_types"):
                 room_id_to_type = (
                     await self._bulk_get_partial_current_state_content_for_rooms(
@@ -2061,20 +2061,20 @@ class SlidingSyncRoomLists:
                         continue
 
                     if (
-                        filters.room_types is not None
+                        filters.room_types is not Absent
                         and room_type not in filters.room_types
                     ):
                         filtered_room_id_set.remove(room_id)
                         continue
 
                     if (
-                        filters.not_room_types is not None
+                        filters.not_room_types is not Absent
                         and room_type in filters.not_room_types
                     ):
                         filtered_room_id_set.remove(room_id)
                         continue
 
-        if filters.room_name_like is not None:
+        if filters.room_name_like is not Absent:
             with start_active_span("filters.room_name_like"):
                 # TODO: The room name is a bit more sensitive to leak than the
                 # create/encryption event. Maybe we should consider a better way to fetch
@@ -2090,7 +2090,7 @@ class SlidingSyncRoomLists:
                 raise NotImplementedError()
 
         # Filter by room tags according to the users account data
-        if filters.tags is not None or filters.not_tags is not None:
+        if filters.tags is not Absent or filters.not_tags is not Absent:
             with start_active_span("filters.tags"):
                 # Fetch the user tags for their rooms
                 room_tags = await self.store.get_tags_for_user(user_id)
@@ -2098,7 +2098,7 @@ class SlidingSyncRoomLists:
                     room_id: set(tags.keys()) for room_id, tags in room_tags.items()
                 }
 
-                if filters.tags is not None:
+                if filters.tags is not Absent:
                     tags_set = set(filters.tags)
                     filtered_room_id_set = {
                         room_id
@@ -2109,7 +2109,7 @@ class SlidingSyncRoomLists:
                         )
                     }
 
-                if filters.not_tags is not None:
+                if filters.not_tags is not Absent:
                     not_tags_set = set(filters.not_tags)
                     filtered_room_id_set = {
                         room_id
@@ -2171,7 +2171,7 @@ class SlidingSyncRoomLists:
         filtered_room_id_set = set(sync_room_map.keys())
 
         # Filter for Direct-Message (DM) rooms
-        if filters.is_dm is not None:
+        if filters.is_dm is not Absent:
             with start_active_span("filters.is_dm"):
                 if filters.is_dm:
                     # Intersect with the DM room set
@@ -2180,12 +2180,12 @@ class SlidingSyncRoomLists:
                     # Remove DMs
                     filtered_room_id_set -= dm_room_ids
 
-        if filters.spaces is not None:
+        if filters.spaces is not Absent:
             with start_active_span("filters.spaces"):
                 raise NotImplementedError()
 
         # Filter for encrypted rooms
-        if filters.is_encrypted is not None:
+        if filters.is_encrypted is not Absent:
             filtered_room_id_set = {
                 room_id
                 for room_id in filtered_room_id_set
@@ -2196,7 +2196,7 @@ class SlidingSyncRoomLists:
             }
 
         # Filter for rooms that the user has been invited to
-        if filters.is_invite is not None:
+        if filters.is_invite is not Absent:
             with start_active_span("filters.is_invite"):
                 # Make a copy so we don't run into an error: `Set changed size during
                 # iteration`, when we filter out and remove items
@@ -2216,7 +2216,7 @@ class SlidingSyncRoomLists:
         # Filter by room type (space vs room, etc). A room must match one of the types
         # provided in the list. `None` is a valid type for rooms which do not have a
         # room type.
-        if filters.room_types is not None or filters.not_room_types is not None:
+        if filters.room_types is not Absent or filters.not_room_types is not Absent:
             with start_active_span("filters.room_types"):
                 # Make a copy so we don't run into an error: `Set changed size during
                 # iteration`, when we filter out and remove items
@@ -2229,20 +2229,20 @@ class SlidingSyncRoomLists:
                     room_type = sync_room_map[room_id].room_type
 
                     if (
-                        filters.room_types is not None
+                        filters.room_types is not Absent
                         and room_type not in filters.room_types
                     ):
                         filtered_room_id_set.remove(room_id)
                         continue
 
                     if (
-                        filters.not_room_types is not None
+                        filters.not_room_types is not Absent
                         and room_type in filters.not_room_types
                     ):
                         filtered_room_id_set.remove(room_id)
                         continue
 
-        if filters.room_name_like is not None:
+        if filters.room_name_like is not Absent:
             with start_active_span("filters.room_name_like"):
                 # TODO: The room name is a bit more sensitive to leak than the
                 # create/encryption event. Maybe we should consider a better way to fetch
@@ -2258,7 +2258,7 @@ class SlidingSyncRoomLists:
                 raise NotImplementedError()
 
         # Filter by room tags according to the users account data
-        if filters.tags is not None or filters.not_tags is not None:
+        if filters.tags is not Absent or filters.not_tags is not Absent:
             with start_active_span("filters.tags"):
                 # Fetch the user tags for their rooms
                 room_tags = await self.store.get_tags_for_user(user_id)
@@ -2266,7 +2266,7 @@ class SlidingSyncRoomLists:
                     room_id: set(tags.keys()) for room_id, tags in room_tags.items()
                 }
 
-                if filters.tags is not None:
+                if filters.tags is not Absent:
                     tags_set = set(filters.tags)
                     filtered_room_id_set = {
                         room_id
@@ -2277,7 +2277,7 @@ class SlidingSyncRoomLists:
                         )
                     }
 
-                if filters.not_tags is not None:
+                if filters.not_tags is not Absent:
                     not_tags_set = set(filters.not_tags)
                     filtered_room_id_set = {
                         room_id
