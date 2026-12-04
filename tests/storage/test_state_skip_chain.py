@@ -221,7 +221,7 @@ class StateSkipChainTestCase(HomeserverTestCase):
 
             self.assertNotEqual(chain_pos % 4, 0)
             self.assertEqual(self._hops(edges, group), _digit_sum(chain_pos))
-            self.assertEqual(self._delta(group), (edges[group], delta_of[group]))
+            self.assertEqual(self._delta(group), (parent, delta_of[group]))
 
         for skip_group in same_state_as:
             chain_pos = positions[skip_group]
@@ -349,6 +349,32 @@ class StateSkipChainTestCase(HomeserverTestCase):
             self._read_states([skip_group, group]),
             {skip_group: expected, group: {**expected, **delta}},
         )
+
+    def test_delta_across_skip_group(self) -> None:
+        """`get_state_group_delta` returns the delta a group was stored with and
+        the group it was stored on top of, including for a group that is stored
+        against a skip group."""
+        groups, _ = self._store_chain(4)
+
+        self.assertEqual(
+            self._delta(groups[3]),
+            (groups[2], {("m.room.member", "@user3:test"): "$member3"}),
+        )
+
+        # The fourth group is stored against a skip group, not the third group.
+        _, same_state_as = self._state_groups()
+        skip_group = self._edges()[groups[4]]
+        self.assertEqual(same_state_as, {skip_group: groups[3]})
+        delta = {("m.room.member", "@user4:test"): "$member4"}
+        self.assertEqual(self._delta(groups[4]), (groups[3], delta))
+
+        # Once the third group is deleted, the skip group stands in for it.
+        self.get_success(
+            self.state_store.db_pool.simple_delete_one(
+                table="state_groups", keyvalues={"id": groups[3]}
+            )
+        )
+        self.assertEqual(self._delta(groups[4]), (skip_group, delta))
 
 
 class SkipTargetTestCase(TestCase):

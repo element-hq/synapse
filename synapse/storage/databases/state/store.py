@@ -220,6 +220,10 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
         """Given a state group try to return a previous group and a delta between
         the old and the new.
 
+        A group that is stored against a skip group (see
+        `_choose_delta_base_txn`) returns the group it was written on top of,
+        which has the same state as the skip group.
+
         Returns:
             _GetStateGroupDelta containing prev_group and delta_ids, where both may
             be None. Both are None if the group has no previous group, or if its
@@ -227,16 +231,22 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
         """
 
         def _get_state_group_delta_txn(txn: LoggingTransaction) -> _GetStateGroupDelta:
-            prev_group = self.db_pool.simple_select_one_onecol_txn(
-                txn,
-                table="state_group_edges",
-                keyvalues={"state_group": state_group},
-                retcol="prev_state_group",
-                allow_none=True,
+            # The group that a skip group has the state of can be deleted while
+            # the skip group is in use, so only return it if it still exists.
+            txn.execute(
+                """
+                SELECT e.prev_state_group, parent.id
+                FROM state_group_edges AS e
+                LEFT JOIN state_groups AS prev ON prev.id = e.prev_state_group
+                LEFT JOIN state_groups AS parent ON parent.id = prev.same_state_as
+                WHERE e.state_group = ?
+                """,
+                (state_group,),
             )
-
-            if not prev_group:
+            row = cast(tuple[int, int | None] | None, txn.fetchone())
+            if row is None or not row[0]:
                 return _GetStateGroupDelta(None, None)
+            prev_group = row[1] or row[0]
 
             delta_ids = cast(
                 list[tuple[str, str, str | None]],
@@ -580,7 +590,9 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
         stored against the skip group, at the position after it, so the rows of
         the new group are the caller's delta at every position.
 
-        A skip group's `same_state_as` column holds `prev_group`.
+        A skip group's `same_state_as` column holds `prev_group`. That is how
+        `get_state_group_delta` finds the group that the new group was written on
+        top of.
 
         After the last position of the chain the new group starts a new chain as
         a full copy.
