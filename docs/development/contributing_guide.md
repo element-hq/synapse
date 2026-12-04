@@ -164,6 +164,10 @@ Using [`maturin`](https://github.com/PyO3/maturin)
 is quicker than `poetry install`, so is recommended when making frequent
 changes to the Rust code.
 
+To run the Rust unit tests, use `poetry run cargo test` from the `rust/`
+directory. Some tests import Synapse's Python dependencies (e.g. Twisted), which
+`poetry run` makes available.
+
 
 # 8. Test, test, test!
 <a name="test-test-test" id="test-test-test"></a>
