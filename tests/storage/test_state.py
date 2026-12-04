@@ -647,8 +647,10 @@ class StateStoreTestCase(HomeserverTestCase):
                 )
                 self.assertEqual(context.state_group_before_event, groups[0][0])
 
-    # Postgres and SQLite count hops differently, so refuse every delta.
+    # Postgres and SQLite count hops differently, so refuse every delta that
+    # checks the hop count. With levels of 2, the third group needs a skip group.
     @patch("synapse.storage.databases.state.store.MAX_STATE_DELTA_HOPS", 0)
+    @patch("synapse.storage.databases.state.store.SKIP_CHAIN_LEVELS", (2, 2, 2))
     def test_state_group_full_copies_metric(self) -> None:
         """Writing a state group as a full copy counts it under its reason."""
         room_id = self.room.to_string()
@@ -674,13 +676,26 @@ class StateStoreTestCase(HomeserverTestCase):
         self.assertEqual(full_copies("no_prev_group"), no_prev_group_before + 1)
         self.assertEqual(full_copies("hop_limit"), hop_limit_before)
 
-        # The delta is refused at the hop limit, so this is a full copy too.
-        self.get_success(
+        # The group after the first is a delta from it, with no hop check.
+        second_group = self.get_success(
             self.state_datastore.store_state_group(
                 event_id="$second",
                 room_id=room_id,
                 prev_group=first_group,
                 delta_ids={("org.matrix.test", "b"): "$b"},
+                current_state_ids=None,
+            )
+        )
+        self.assertEqual(full_copies("no_prev_group"), no_prev_group_before + 1)
+        self.assertEqual(full_copies("hop_limit"), hop_limit_before)
+
+        # The skip group is refused at the hop limit, so this is a full copy too.
+        self.get_success(
+            self.state_datastore.store_state_group(
+                event_id="$third",
+                room_id=room_id,
+                prev_group=second_group,
+                delta_ids={("org.matrix.test", "c"): "$c"},
                 current_state_ids=None,
             )
         )
