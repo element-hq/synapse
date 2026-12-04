@@ -133,6 +133,13 @@ and it self-heals after the upgrade completes.
 Where it's easy to do so, we may make a best-effort attempt at keeping replication compatible
 between adjacent Synapse versions, but administrators should not rely on this.
 
+# Upgrading to v1.168.0
+
+## Minimum supported Rust version
+The minimum supported Rust version has been increased from v1.85.0 to v1.88.0.
+Users building from source will need to ensure their `rustc` version is up to
+date.
+
 # Upgrading to v1.167.0
 
 ## Default MatrixRTC LiveKit endpoints and `org.matrix.msc4195.stable`

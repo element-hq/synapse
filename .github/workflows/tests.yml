@@ -12,17 +12,17 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  RUST_VERSION: 1.87.0
-  # This nightly is roughly the last to be branded 1.87.0.
+  RUST_VERSION: 1.88.0
+  # This nightly is roughly the last to be branded 1.88.0.
   #
-  # We know this, as 1.87.0 was branched from master on 2025-03-28. Shortly
-  # afterwards, nightlies were then branded as 1.88.0. See
-  # https://releases.rs/docs/1.87.0/ for where we get the dates.
+  # We know this, as 1.88.0 was branched from master on 2025-05-09. Shortly
+  # afterwards, nightlies were then branded as 1.89.0. See
+  # https://releases.rs/docs/1.88.0/ for where we get the dates.
   #
-  # Technically the last 1.87.0 nightly was 2025-03-29, but that all depends on
+  # Technically the last 1.88.0 nightly was 2025-05-09, but that all depends on
   # at which time of day they cut the release and when the nightly is built.
   # It's safer for future releases to just do the day before.
-  RUST_NIGHTLY_VERSION: nightly-2025-03-27 # last nightly before 1.88.0
+  RUST_NIGHTLY_VERSION: nightly-2025-05-08 # last nightly before 1.89.0
   LATEST_SUPPORTED_PYTHON_VERSION: "3.14"
 
 jobs:
