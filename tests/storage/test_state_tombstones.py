@@ -92,7 +92,8 @@ class StateTombstoneReadTestCase(HomeserverTestCase):
         )
         self.groups = self._write_chain()
 
-    def _make_event_id_nullable_txn(self, txn: LoggingTransaction) -> None:
+    @staticmethod
+    def _make_event_id_nullable_txn(txn: LoggingTransaction) -> None:
         """Drop `NOT NULL` from `state_groups_state.event_id`, as a later schema
         change will."""
         # TODO: Remove this helper once a schema delta makes the column

@@ -1,0 +1,370 @@
+#
+# This file is licensed under the Affero General Public License (AGPL) version 3.
+#
+# Copyright (C) 2026 Element Creations Ltd
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as
+# published by the Free Software Foundation, either version 3 of the
+# License, or (at your option) any later version.
+#
+# See the GNU Affero General Public License for more details:
+# <https://www.gnu.org/licenses/agpl-3.0.html>.
+#
+
+import random
+from typing import Collection, cast
+from unittest.mock import patch
+
+from twisted.internet.testing import MemoryReactor
+
+from synapse.api.room_versions import RoomVersions
+from synapse.rest import admin
+from synapse.rest.client import login, room
+from synapse.server import HomeServer
+from synapse.storage.databases.state.store import SKIP_CHAIN_LEVELS, _skip_target
+from synapse.types import MutableStateMap, StateMap
+from synapse.types.state import StateFilter
+from synapse.util.clock import Clock
+
+from tests.storage import test_state_tombstones
+from tests.unittest import HomeserverTestCase, TestCase
+
+# Small levels, so that a few dozen groups fold at every level and fill a chain.
+LEVELS = (4, 4, 4)
+
+
+def _digit_sum(chain_pos: int, levels: tuple[int, ...] = LEVELS) -> int:
+    """Return the sum of the digits of `chain_pos` in the mixed radix of `levels`,
+    which is the number of edges from a group at that position to position 0."""
+    total = 0
+    for size in levels:
+        total += chain_pos % size
+        chain_pos //= size
+    return total
+
+
+@patch("synapse.storage.databases.state.store.SKIP_CHAIN_LEVELS", LEVELS)
+class StateSkipChainTestCase(HomeserverTestCase):
+    """Tests for storing state groups on a skip chain."""
+
+    servlets = [
+        admin.register_servlets,
+        login.register_servlets,
+        room.register_servlets,
+    ]
+
+    def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
+        self.main_store = hs.get_datastores().main
+        self.state_store = hs.get_datastores().state
+        self.state_deletion_store = hs.get_datastores().state_deletion
+        self.purge_events = hs.get_storage_controllers().purge_events
+
+        self.room_id = "!room:test"
+        self.get_success(
+            self.main_store.store_room(
+                self.room_id,
+                room_creator_user_id="@creator:test",
+                is_public=True,
+                room_version=RoomVersions.V10,
+            )
+        )
+
+    def _store(
+        self,
+        prev_group: int | None,
+        delta_ids: StateMap[str] | None,
+        current_state_ids: StateMap[str] | None = None,
+    ) -> int:
+        """Store a state group for `$event` in the test room and return its ID.
+        The arguments are passed through to `store_state_group`."""
+        return self.get_success(
+            self.state_store.store_state_group(
+                "$event",
+                self.room_id,
+                prev_group=prev_group,
+                delta_ids=delta_ids,
+                current_state_ids=current_state_ids,
+            )
+        )
+
+    def _store_chain(self, length: int) -> tuple[list[int], list[StateMap[str]]]:
+        """Store a full copy and then `length` groups in a line, where group `i`
+        adds the membership of `@user{i}:test`. Returns the groups and the state
+        of each. Skip groups are not in the list."""
+        state: MutableStateMap[str] = {("m.room.create", ""): "$create"}
+        groups = [self._store(None, None, state)]
+        states: list[StateMap[str]] = [dict(state)]
+        for i in range(1, length + 1):
+            key = ("m.room.member", f"@user{i}:test")
+            state[key] = f"$member{i}"
+            groups.append(self._store(groups[-1], {key: state[key]}))
+            states.append(dict(state))
+        return groups, states
+
+    def _read_states(self, groups: Collection[int]) -> dict[int, StateMap[str]]:
+        """Return the full state of each of `groups`, read from the database."""
+        return self.get_success(
+            self.state_store._get_state_groups_from_groups(
+                list(groups), StateFilter.all()
+            )
+        )
+
+    def _edges(self) -> dict[int, int]:
+        """Return every state group edge, as a map from group to previous group."""
+        rows = cast(
+            list[tuple[int, int]],
+            self.get_success(
+                self.state_store.db_pool.simple_select_list(
+                    table="state_group_edges",
+                    keyvalues=None,
+                    retcols=("state_group", "prev_state_group"),
+                )
+            ),
+        )
+        return dict(rows)
+
+    def _state_groups(self) -> tuple[dict[int, int | None], dict[int, int]]:
+        """Return the skip chain position of every state group, and for every
+        skip group the group it has the state of."""
+        rows = cast(
+            list[tuple[int, int | None, int | None]],
+            self.get_success(
+                self.state_store.db_pool.simple_select_list(
+                    table="state_groups",
+                    keyvalues=None,
+                    retcols=("id", "chain_pos", "same_state_as"),
+                )
+            ),
+        )
+        positions = {group: chain_pos for group, chain_pos, _ in rows}
+        same_state_as = {group: of for group, _, of in rows if of is not None}
+        return positions, same_state_as
+
+    def _delta(self, group: int) -> tuple[int | None, StateMap[str] | None]:
+        """Return what `get_state_group_delta` reads from the database."""
+        self.state_store.get_state_group_delta.invalidate((group,))
+        delta = self.get_success(self.state_store.get_state_group_delta(group))
+        return delta.prev_group, delta.delta_ids
+
+    def _hops(self, edges: dict[int, int], group: int) -> int:
+        """Return the number of edges from `group` to the root of its chain."""
+        hops = 0
+        while group in edges:
+            group = edges[group]
+            hops += 1
+        return hops
+
+    def test_random_chain(self) -> None:
+        """Random appends and forks read back the state they were given, each
+        group's chain is as short as its position allows, every delta is the one
+        that was stored, and a group after the last position starts a new chain."""
+        rng = random.Random(1)
+
+        root = self._store(None, None, {("m.room.create", ""): "$create"})
+        model: dict[int, StateMap[str]] = {root: {("m.room.create", ""): "$create"}}
+        parent_of: dict[int, int] = {}
+        delta_of: dict[int, StateMap[str]] = {}
+        newest = root
+
+        # Long enough to fill several chains of 64 positions.
+        for i in range(300):
+            # Mostly append to the newest group, sometimes fork from an older one.
+            parent = newest if rng.random() < 0.9 else rng.choice(list(model))
+            delta = {
+                ("m.room.member", f"@user{rng.randrange(50)}:test"): f"$e{i}.{j}"
+                for j in range(rng.randrange(1, 3))
+            }
+            group = self._store(parent, delta)
+            model[group] = {**model[parent], **delta}
+            parent_of[group] = parent
+            delta_of[group] = delta
+            if parent == newest:
+                newest = group
+
+        edges = self._edges()
+        positions, same_state_as = self._state_groups()
+
+        states = self._read_states(model.keys() | same_state_as.keys())
+        for group in model:
+            self.assertEqual(states[group], model[group], group)
+        for skip_group, group in same_state_as.items():
+            self.assertEqual(states[skip_group], model[group], skip_group)
+
+        # The Postgres state query relies on IDs increasing along the edges.
+        for group, prev_group in edges.items():
+            self.assertLess(prev_group, group)
+
+        self.assertEqual(positions[root], 0)
+        new_chains = 0
+        for group, parent in parent_of.items():
+            chain_pos = positions[group]
+            parent_pos = positions[parent]
+            assert chain_pos is not None and parent_pos is not None
+
+            if group not in edges:
+                # A full copy, after the last position of the parent's chain.
+                self.assertEqual((parent_pos, chain_pos), (63, 0))
+                self.assertEqual(self._delta(group), (None, None))
+                new_chains += 1
+                continue
+
+            if edges[group] == parent:
+                self.assertEqual(chain_pos, parent_pos + 1)
+            else:
+                # Every fourth position is a skip group with the parent's state,
+                # and the group is stored against that.
+                skip_group = edges[group]
+                self.assertEqual(same_state_as[skip_group], parent)
+                self.assertEqual(positions[skip_group], parent_pos + 1)
+                self.assertEqual(chain_pos, parent_pos + 2)
+
+            self.assertNotEqual(chain_pos % 4, 0)
+            self.assertEqual(self._hops(edges, group), _digit_sum(chain_pos))
+            self.assertEqual(self._delta(group), (edges[group], delta_of[group]))
+
+        for skip_group in same_state_as:
+            chain_pos = positions[skip_group]
+            assert chain_pos is not None
+            self.assertEqual(chain_pos % 4, 0)
+            self.assertEqual(self._hops(edges, skip_group), _digit_sum(chain_pos))
+
+        self.assertGreater(len(same_state_as), 0)
+        self.assertGreater(new_chains, 0)
+
+    def test_reshaped_chain(self) -> None:
+        """If something rewrites the chain's edges, a fold stops at the first
+        group at or below its target and the state stays correct."""
+        # Positions 0, 1, 2, 3, 5, 6 and 7. Position 4 is a skip group.
+        groups, states = self._store_chain(6)
+
+        # Rebase position 6 onto position 3, the way the state compressor might,
+        # by copying position 5's rows into it.
+        self.get_success(
+            self.state_store.db_pool.simple_update_one(
+                table="state_group_edges",
+                keyvalues={"state_group": groups[5]},
+                updatevalues={"prev_state_group": groups[3]},
+            )
+        )
+        self.get_success(
+            self.state_store.db_pool.simple_insert(
+                table="state_groups_state",
+                values={
+                    "state_group": groups[5],
+                    "room_id": self.room_id,
+                    "type": "m.room.member",
+                    "state_key": "@user4:test",
+                    "event_id": "$member4",
+                },
+            )
+        )
+
+        # The skip group at position 8 has position 4 as its target. The walk
+        # reaches position 3 first and stops there.
+        delta = {("m.room.member", "@user7:test"): "$member7"}
+        group = self._store(groups[6], delta)
+
+        edges = self._edges()
+        skip_group = edges[group]
+        self.assertEqual(edges[skip_group], groups[3])
+        self.assertEqual(
+            self._read_states([skip_group, group]),
+            {skip_group: states[6], group: {**states[6], **delta}},
+        )
+
+    @patch("synapse.storage.databases.state.store.MAX_STATE_DELTA_HOPS", 2)
+    def test_walk_too_long(self) -> None:
+        """A fold that walks past `MAX_STATE_DELTA_HOPS` groups stores a full
+        copy and no skip group."""
+        groups, states = self._store_chain(3)
+
+        # The skip group at position 4 needs a walk of three groups to reach
+        # position 0.
+        delta = {("m.room.member", "@user4:test"): "$member4"}
+        group = self._store(groups[3], delta)
+
+        positions, same_state_as = self._state_groups()
+        self.assertNotIn(group, self._edges())
+        self.assertEqual(positions[group], 0)
+        self.assertEqual(same_state_as, {})
+        self.assertEqual(self._read_states([group])[group], {**states[3], **delta})
+
+    def test_position_past_end(self) -> None:
+        """A group on top of a position past the end of the chain, which larger
+        levels wrote, is a full copy that starts a new chain."""
+        groups, states = self._store_chain(2)
+        self.get_success(
+            self.state_store.db_pool.simple_update_one(
+                table="state_groups",
+                keyvalues={"id": groups[2]},
+                updatevalues={"chain_pos": 100},
+            )
+        )
+
+        delta = {("m.room.member", "@user3:test"): "$member3"}
+        group = self._store(groups[2], delta)
+
+        positions, _ = self._state_groups()
+        self.assertNotIn(group, self._edges())
+        self.assertEqual(positions[group], 0)
+        self.assertEqual(self._read_states([group])[group], {**states[2], **delta})
+
+    def test_fold_keeps_tombstones(self) -> None:
+        """A skip group keeps a tombstone that one of the groups it folds holds,
+        so the key stays absent although the group it is stored against has it."""
+        # Positions 0 to 3. Nothing writes tombstones yet, so give position 2
+        # one for the create event, which position 0 holds.
+        groups, states = self._store_chain(3)
+        db_pool = self.state_store.db_pool
+        self.get_success(
+            db_pool.runInteraction(
+                "make_event_id_nullable",
+                test_state_tombstones.StateTombstoneReadTestCase._make_event_id_nullable_txn,
+            )
+        )
+        self.get_success(
+            db_pool.simple_insert(
+                table="state_groups_state",
+                values={
+                    "state_group": groups[2],
+                    "room_id": self.room_id,
+                    "type": "m.room.create",
+                    "state_key": "",
+                    "event_id": None,
+                },
+            )
+        )
+        expected = dict(states[3])
+        del expected[("m.room.create", "")]
+
+        # The skip group at position 4 folds positions 1 to 3.
+        delta = {("m.room.member", "@user4:test"): "$member4"}
+        group = self._store(groups[3], delta)
+
+        edges = self._edges()
+        skip_group = edges[group]
+        self.assertEqual(edges[skip_group], groups[0])
+        self.assertEqual(
+            self._read_states([skip_group, group]),
+            {skip_group: expected, group: {**expected, **delta}},
+        )
+
+
+class SkipTargetTestCase(TestCase):
+    def test_skip_target(self) -> None:
+        """With the real levels, the target reduces the lowest non-zero base-32
+        digit by one."""
+        self.assertEqual(SKIP_CHAIN_LEVELS, (32, 32, 32))
+        for chain_pos, target in [
+            (1, 0),
+            (31, 30),
+            (32, 0),
+            (33, 32),
+            (64, 32),
+            (1024, 0),
+            (1056, 1024),
+            (2048, 1024),
+            (32767, 32766),
+        ]:
+            self.assertEqual(_skip_target(chain_pos), target, chain_pos)
