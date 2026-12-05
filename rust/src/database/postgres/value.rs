@@ -855,5 +855,9 @@ mod tests {
         assert!(numeric_to_string(&odd).is_err());
         // An unknown sign.
         assert!(numeric_to_string(&numeric(0, 0, 0x1234, 0, &[])).is_err());
+
+        // Includes groups that are too large
+        assert!(numeric_to_string(&numeric(1, 0, 0, 0, &[10000])).is_err());
+        assert!(numeric_to_string(&numeric(2, 0, 0, 4, &[1, 10000])).is_err());
     }
 }
