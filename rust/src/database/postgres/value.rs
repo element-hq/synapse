@@ -440,6 +440,10 @@ fn numeric_to_string(mut raw: &[u8]) -> Result<String, Box<dyn Error + Sync + Se
 
     // Write the integer groups, followed by any necessary padding.
     while let Ok(group) = integer_groups.try_get_u16() {
+        if group >= 10000 {
+            return Err(format!("invalid NUMERIC group {group}").into());
+        }
+
         write_int(group)?;
     }
     for _ in 0..padding_integer {
@@ -454,6 +458,10 @@ fn numeric_to_string(mut raw: &[u8]) -> Result<String, Box<dyn Error + Sync + Se
 
         out.extend(iter::repeat_n("0000", padding_fractional));
         while let Ok(group) = fractional_groups.try_get_u16() {
+            if group >= 10000 {
+                return Err(format!("invalid NUMERIC group {group}").into());
+            }
+
             write!(out, "{group:04}")?;
         }
 
