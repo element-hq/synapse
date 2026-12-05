@@ -133,6 +133,14 @@ and it self-heals after the upgrade completes.
 Where it's easy to do so, we may make a best-effort attempt at keeping replication compatible
 between adjacent Synapse versions, but administrators should not rely on this.
 
+# Upgrading to v1.168.0
+
+## Dropping support for PostgreSQL 14
+
+In line with our [deprecation policy](deprecation_policy.md), we've dropped
+support for PostgreSQL 14, as it is no longer supported upstream.
+This release of Synapse requires PostgreSQL 15+.
+
 # Upgrading to v1.167.0
 
 ## Default MatrixRTC LiveKit endpoints and `org.matrix.msc4195.stable`

@@ -1,0 +1,1 @@
+Drop support for PostgreSQL 14. PostgreSQL 15 or later is now required.
