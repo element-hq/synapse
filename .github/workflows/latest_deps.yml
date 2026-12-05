@@ -75,7 +75,7 @@ jobs:
         include:
           - database: "sqlite"
           - database: "postgres"
-            postgres-version: "14"
+            postgres-version: "15"
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
