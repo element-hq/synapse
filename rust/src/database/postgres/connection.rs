@@ -31,6 +31,9 @@
 //! set. So a statement that fails before its first row, such as an `INSERT`
 //! that violates a constraint, raises from `execute`.
 //!
+//! `executescript` sends a script of several statements with
+//! [`tokio_postgres::Client::batch_execute`] instead. It takes no parameters.
+//!
 //! ## Transactions
 //!
 //! Like psycopg2, a connection is transactional by default: the first statement
@@ -210,8 +213,9 @@ impl Connection {
 }
 
 impl ConnInner {
-    /// Run `query` for cursor `id`, which then owns the result set.
-    async fn execute(&mut self, id: u64, query: &str, params: Vec<PgValue>) -> PyResult<()> {
+    /// Get ready to run a statement: end the previous result set, and open a
+    /// transaction unless in autocommit mode.
+    async fn begin_statement(&mut self) -> PyResult<()> {
         // Clear any current owning cursor as we invalidate the result set.
         self.owner = None;
 
@@ -234,6 +238,13 @@ impl ConnInner {
                 .map_err(pg_err_to_py)?;
             self.txn_state = TransactionState::Open;
         }
+
+        Ok(())
+    }
+
+    /// Run `query` for cursor `id`, which then owns the result set.
+    async fn execute(&mut self, id: u64, query: &str, params: Vec<PgValue>) -> PyResult<()> {
+        self.begin_statement().await?;
 
         let params = params.into_iter().map(|param| {
             let ty = param.pg_type();
@@ -263,6 +274,20 @@ impl ConnInner {
         self.state.on_query_start(stream, description)?;
 
         // The result set is ready to be read by this cursor.
+        self.owner = Some(id);
+
+        Ok(())
+    }
+
+    /// Run a script of `;`-separated statements. See [`Cursor::executescript`].
+    async fn executescript(&mut self, id: u64, script: &str) -> PyResult<()> {
+        self.begin_statement().await?;
+
+        let result = self.client()?.batch_execute(script).await;
+        result.map_err(|err| self.statement_err(err))?;
+
+        // `batch_execute` doesn't report the rows affected.
+        self.state.on_command_complete(None)?;
         self.owner = Some(id);
 
         Ok(())
@@ -464,6 +489,28 @@ impl Cursor {
         let params = params.unwrap_or_default();
         inner
             .execute(self.id, query, params)
+            .block_on(py, &self.connection.handle)
+    }
+
+    /// Run a script of `;`-separated statements, such as a schema file.
+    ///
+    /// [`Self::execute`] can't run these, because Postgres rejects more than
+    /// one statement in a parameterised query. The script goes to the server
+    /// as one simple query instead. It takes no parameters. Afterwards there
+    /// are no rows to fetch, and `rowcount` is -1.
+    ///
+    /// The script runs in the connection's transaction, which stays open for
+    /// the caller to commit. Unlike `sqlite3`'s `executescript`, this doesn't
+    /// commit first. In autocommit mode the server runs the script as a
+    /// transaction of its own.
+    ///
+    /// The script must not contain `BEGIN`, `COMMIT` or `ROLLBACK`. The
+    /// connection doesn't see them, so it would lose track of whether a
+    /// transaction is open.
+    fn executescript(&self, py: Python<'_>, script: &str) -> PyResult<()> {
+        let mut inner = self.connection.lock()?;
+        inner
+            .executescript(self.id, script)
             .block_on(py, &self.connection.handle)
     }
 

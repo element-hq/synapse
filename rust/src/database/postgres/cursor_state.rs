@@ -149,6 +149,26 @@ impl<S: CursorRowStream> CursorQueryState<S> {
         Ok(())
     }
 
+    /// Record a finished statement that has no rows to fetch, such as a
+    /// script, and the rows it affected if known.
+    ///
+    /// This moves the cursor to [`Self::Closed`], so a fetch is an error and
+    /// [`Self::rowcount`] returns `rowcount`. The cursor must not have an
+    /// active query, as in [`Self::on_query_start`].
+    pub fn on_command_complete(&mut self, rowcount: Option<u64>) -> PyResult<()> {
+        if let Self::Active { .. } = self {
+            return Err(InterfaceError::new_err(
+                "on_command_complete called with an active stream: call close first",
+            ));
+        }
+
+        *self = Self::Closed {
+            description: Vec::new(),
+            rowcount,
+        };
+        Ok(())
+    }
+
     /// Pull the next row from the stream, or [`None`] once it's exhausted.
     ///
     /// Returning `None` reports exhaustion and moves the cursor to
@@ -635,6 +655,23 @@ mod tests {
         assert_err(block_on(state.close()), "late");
         assert!(matches!(state, CursorQueryState::Idle));
         assert_err(block_on(state.fetch_one()), "no active query");
+    }
+
+    /// After [`CursorQueryState::on_command_complete`] there is nothing to
+    /// fetch, but `rowcount` returns the count.
+    #[test]
+    fn command_complete_keeps_only_the_rowcount() {
+        let mut state = CursorQueryState::<FakeStream>::default();
+        state.on_command_complete(Some(5)).unwrap();
+        assert_err(block_on(state.fetch_one()), "exhausted");
+        assert_eq!(block_on(state.rowcount()).unwrap(), 5);
+
+        state.on_command_complete(None).unwrap();
+        assert_eq!(block_on(state.rowcount()).unwrap(), -1);
+
+        // It refuses to replace an active stream, which needs draining first.
+        let mut state = active_with(&[&[1]], Some(1));
+        assert_err(state.on_command_complete(Some(5)), "active stream");
     }
 
     // ------------------------------------------------------------------

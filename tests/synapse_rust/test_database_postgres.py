@@ -343,6 +343,38 @@ class PostgresConnectionTestCase(HomeserverTestCase):
         with self.assertRaisesRegex(postgres.InterfaceError, EXHAUSTED):
             cur.fetch_one()
 
+    def test_executescript(self) -> None:
+        """`executescript` runs every statement of a script in the open
+        transaction, and leaves no rows to fetch."""
+        cur = self.conn.cursor()
+        cur.executescript("INSERT INTO t VALUES (1); INSERT INTO t VALUES (2), (3);")
+        self.assertEqual(cur.rowcount, -1)
+        with self.assertRaisesRegex(postgres.InterfaceError, EXHAUSTED):
+            cur.fetch_one()
+
+        # Neither script commits, so one rollback undoes both.
+        cur.executescript("INSERT INTO t VALUES (4);")
+        self.assertEqual(self.committed_ids(), [])
+        self.conn.rollback()
+
+        cur.executescript("INSERT INTO t VALUES (1); INSERT INTO t VALUES (2);")
+        self.conn.commit()
+        self.assertEqual(self.committed_ids(), [1, 2])
+
+        # A failing statement aborts the transaction, so the statements before
+        # it are rolled back too.
+        with self.assert_pg_error(postgres.ProgrammingError, "42601"):
+            cur.executescript("INSERT INTO t VALUES (3); NOT SQL;")
+        with self.assertRaisesRegex(postgres.InterfaceError, ABORTED):
+            cur.executescript("INSERT INTO t VALUES (4);")
+        self.conn.rollback()
+        self.assertEqual(self.committed_ids(), [1, 2])
+
+        # In autocommit mode the script commits by itself.
+        self.conn.set_autocommit(True)
+        cur.executescript("INSERT INTO t VALUES (3); INSERT INTO t VALUES (4);")
+        self.assertEqual(self.committed_ids(), [1, 2, 3, 4])
+
     def test_commit(self) -> None:
         """Writes are in a transaction, and visible to others once committed."""
         # With nothing to commit, this does nothing.
