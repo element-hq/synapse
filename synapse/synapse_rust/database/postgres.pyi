@@ -11,7 +11,7 @@
 # <https://www.gnu.org/licenses/agpl-3.0.html>.
 
 from types import TracebackType
-from typing import Any, Optional, Sequence
+from typing import Any, Iterable, Optional, Sequence
 
 from synapse.synapse_rust.runtime import RustRuntime
 
@@ -58,6 +58,9 @@ class Cursor:
     """A PEP-249-style cursor."""
 
     def execute(self, query: str, params: Optional[Sequence[Any]] = None) -> None: ...
+    def executemany(self, query: str, params_seq: Iterable[Sequence[Any]]) -> None:
+        """Execute `query` once per parameter set. Afterwards `rowcount` is the
+        total of the rows affected."""
     def executescript(self, script: str) -> None:
         """Run a script of `;`-separated statements in the current transaction,
         without committing first."""

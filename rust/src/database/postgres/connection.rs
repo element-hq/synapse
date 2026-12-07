@@ -34,6 +34,10 @@
 //! `executescript` sends a script of several statements with
 //! [`tokio_postgres::Client::batch_execute`] instead. It takes no parameters.
 //!
+//! `executemany` sends the statement once per parameter set with
+//! [`tokio_postgres::Client::execute_typed`]. Inside a transaction it sends
+//! up to [`PIPELINE_DEPTH`] of them before waiting for a reply.
+//!
 //! ## Transactions
 //!
 //! Like psycopg2, a connection is transactional by default: the first statement
@@ -66,13 +70,20 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, TryLockError},
 };
 
-use futures::{future::BoxFuture, FutureExt, StreamExt};
+use futures::{
+    future::{self, BoxFuture},
+    stream, FutureExt, StreamExt, TryStreamExt,
+};
 use pyo3::{
     prelude::*,
     types::{PyNone, PyTuple},
 };
 use tokio::runtime::Handle;
-use tokio_postgres::{error::Severity, Client, Row};
+use tokio_postgres::{
+    error::Severity,
+    types::{ToSql, Type},
+    Client, Row,
+};
 
 use crate::database::postgres::{
     cursor_state::{CursorQueryState, PgRowStream},
@@ -80,6 +91,10 @@ use crate::database::postgres::{
     helpers::BlockingPostgres,
     value::{pg_row_to_py, PgValue},
 };
+
+/// How many statements `executemany` sends inside a transaction before waiting
+/// for the first reply.
+const PIPELINE_DEPTH: usize = 100;
 
 /// The state of a Postgres transaction for a connection.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -277,6 +292,59 @@ impl ConnInner {
         self.state.on_query_start(stream, description)?;
 
         // The result set is ready to be read by this cursor.
+        self.owner = Some(id);
+
+        Ok(())
+    }
+
+    /// Run `query` once per parameter set for cursor `id`, which then owns
+    /// the total row count. See [`Cursor::executemany`].
+    async fn executemany(
+        &mut self,
+        id: u64,
+        query: &str,
+        params_seq: Vec<Vec<PgValue>>,
+    ) -> PyResult<()> {
+        self.begin_statement().await?;
+
+        let params_seq: Vec<Vec<(&(dyn ToSql + Sync), Type)>> = params_seq
+            .iter()
+            .map(|params| {
+                params
+                    .iter()
+                    .map(|param| (param as &(dyn ToSql + Sync), param.pg_type()))
+                    .collect()
+            })
+            .collect();
+
+        // Each statement is sent when it is first polled, so `buffered` keeps
+        // up to `depth` of them in flight without waiting for their replies.
+        // In autocommit mode each statement commits by itself, so they run one
+        // at a time and stop at the first failure, as in psycopg2.
+        let depth = if self.autocommit { 1 } else { PIPELINE_DEPTH };
+        let client = self.client()?;
+        let result = stream::iter(&params_seq)
+            .map(|params| client.execute_typed(query, params))
+            .buffered(depth)
+            .try_fold(0, |total, rows| future::ready(Ok(total + rows)))
+            // Boxing works around rustc failing to prove the stream `Send`
+            // (rust-lang/rust#100013).
+            .boxed()
+            .await;
+
+        // `buffered` yields the results in order, so the error is the first
+        // failing statement's.
+        let total = result.map_err(|err| {
+            // Statements after the failed one may have been sent and run, so
+            // the transaction can't be committed, even after a client-side
+            // error.
+            if self.txn_state == TransactionState::Open {
+                self.txn_state = TransactionState::Aborted;
+            }
+            pg_err_to_py(err)
+        })?;
+
+        self.state.on_command_complete(Some(total))?;
         self.owner = Some(id);
 
         Ok(())
@@ -492,6 +560,36 @@ impl Cursor {
         let params = params.unwrap_or_default();
         inner
             .execute(self.id, query, params)
+            .block_on(py, &self.connection.handle)
+    }
+
+    /// Execute `query` once for each parameter set in `params_seq`, which may
+    /// be any iterable.
+    ///
+    /// The statements run in the connection's transaction, as with
+    /// [`Self::execute`]. Up to [`PIPELINE_DEPTH`] of them are sent without
+    /// waiting for a reply, so a batch takes about one round trip. If one
+    /// fails, the transaction is aborted.
+    ///
+    /// In autocommit mode each statement commits by itself. They then run one
+    /// at a time and stop at the first failure, as in psycopg2.
+    ///
+    /// Afterwards `rowcount` is the total of the rows the statements affected,
+    /// and there are no rows to fetch.
+    fn executemany(
+        &self,
+        py: Python<'_>,
+        query: &str,
+        params_seq: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let params_seq = params_seq
+            .try_iter()?
+            .map(|params| params?.extract())
+            .collect::<PyResult<Vec<Vec<PgValue>>>>()?;
+
+        let mut inner = self.connection.lock()?;
+        inner
+            .executemany(self.id, query, params_seq)
             .block_on(py, &self.connection.handle)
     }
 

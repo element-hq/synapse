@@ -367,6 +367,51 @@ class PostgresConnectionTestCase(HomeserverTestCase):
         with self.assertRaisesRegex(postgres.InterfaceError, EXHAUSTED):
             cur.fetch_one()
 
+    def test_executemany(self) -> None:
+        """`executemany` runs the statement per parameter set, and `rowcount`
+        is the total of the rows they affected."""
+        cur = self.conn.cursor()
+        # Any iterable of parameter sets will do.
+        cur.executemany("INSERT INTO t VALUES ($1), ($1 + 10)", ([i] for i in (1, 2)))
+        self.assertEqual(cur.rowcount, 4)
+        self.assertIsNone(cur.description)
+        with self.assertRaisesRegex(postgres.InterfaceError, EXHAUSTED):
+            cur.fetch_one()
+
+        cur.executemany("DELETE FROM t WHERE id > $1", [[10], [100]])
+        self.assertEqual(cur.rowcount, 2)
+
+        # More statements than the driver sends before waiting for a reply.
+        cur.executemany("INSERT INTO t VALUES ($1)", [[i] for i in range(100, 350)])
+        self.assertEqual(cur.rowcount, 250)
+        cur.execute("DELETE FROM t WHERE id >= 100")
+
+        cur.executemany("INSERT INTO t VALUES ($1)", [])
+        self.assertEqual(cur.rowcount, 0)
+
+        self.conn.commit()
+        self.assertEqual(self.committed_ids(), [1, 2])
+
+    def test_executemany_error(self) -> None:
+        """A failing statement aborts the whole batch. In autocommit mode the
+        statements before it stay committed and the rest don't run."""
+        cur = self.conn.cursor()
+        cur.execute("INSERT INTO t VALUES (1)")
+
+        # The error is the first failure's, not that of the statements behind
+        # it, which fail because the transaction is aborted.
+        with self.assert_pg_error(postgres.IntegrityError, UNIQUE_VIOLATION):
+            cur.executemany("INSERT INTO t VALUES ($1)", [[2], [1], [3]])
+        with self.assertRaisesRegex(postgres.InterfaceError, ABORTED):
+            self.conn.commit()
+        self.assertEqual(self.committed_ids(), [])
+
+        self.conn.set_autocommit(True)
+        cur.execute("INSERT INTO t VALUES (1)")
+        with self.assert_pg_error(postgres.IntegrityError, UNIQUE_VIOLATION):
+            cur.executemany("INSERT INTO t VALUES ($1)", [[2], [1], [3]])
+        self.assertEqual(self.committed_ids(), [1, 2])
+
     def test_executescript(self) -> None:
         """`executescript` runs every statement of a script in the open
         transaction, and leaves no rows to fetch."""
