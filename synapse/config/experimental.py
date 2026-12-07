@@ -208,9 +208,15 @@ class ExperimentalConfig(Config):
 
         # How long an MSC4108 (2024 version) rendezvous session lasts before it
         # expires.
-        self.msc4108_session_ttl_ms = self.parse_duration(
-            experimental.get("msc4108_session_ttl", "1m")
-        )
+        try:
+            self.msc4108_session_ttl_ms = self.parse_duration(
+                experimental.get("msc4108_session_ttl", "1m")
+            )
+        except (TypeError, ValueError) as e:
+            raise ConfigError(
+                f"msc4108_session_ttl must be a duration: {e}",
+                ("experimental", "msc4108_session_ttl"),
+            )
         if not 60 * 1000 <= self.msc4108_session_ttl_ms <= 5 * 60 * 1000:
             raise ConfigError(
                 "msc4108_session_ttl must be between 1 and 5 minutes",
@@ -222,16 +228,19 @@ class ExperimentalConfig(Config):
         # evicted until the server is back at this capacity, and when creating
         # a session would take it to twice this capacity, they are evicted
         # immediately. Each session uses up to around 4KiB, for its payload.
+        #
+        # The capacity is capped so that the sessions cannot use an unbounded
+        # amount of memory, and so that it fits in the Rust handler's `usize`.
         self.msc4108_session_capacity: int = experimental.get(
             "msc4108_session_capacity", 100
         )
         if (
             not isinstance(self.msc4108_session_capacity, int)
             or isinstance(self.msc4108_session_capacity, bool)
-            or self.msc4108_session_capacity < 1
+            or not 1 <= self.msc4108_session_capacity <= 10000
         ):
             raise ConfigError(
-                "msc4108_session_capacity must be a positive integer",
+                "msc4108_session_capacity must be an integer between 1 and 10000",
                 ("experimental", "msc4108_session_capacity"),
             )
 

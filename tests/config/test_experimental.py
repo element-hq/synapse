@@ -75,12 +75,21 @@ class ExperimentalConfigTestCase(unittest.TestCase):
         config = _read_config({"experimental_features": experimental_features})
         self.assertEqual(config.msc4108_session_ttl_ms, expected_ms)
 
-    @parameterized.expand([["too_short", "59s"], ["too_long", "301s"]])
-    def test_msc4108_session_ttl_out_of_range(
-        self, test_description: str, ttl: str
+    @parameterized.expand(
+        [
+            ["too_short", "59s"],
+            ["too_long", "301s"],
+            ["null", None],
+            ["float", 90000.0],
+            ["bad_suffix", "1.5m"],
+        ]
+    )
+    def test_msc4108_session_ttl_invalid(
+        self, test_description: str, ttl: object
     ) -> None:
         """
-        Test that an MSC4108 session TTL outside of 1 to 5 minutes is rejected.
+        Test that an MSC4108 session TTL which is not a duration, or is outside
+        of 1 to 5 minutes, is rejected.
         """
         with self.assertRaises(ConfigError):
             _read_config({"experimental_features": {"msc4108_session_ttl": ttl}})
@@ -98,8 +107,20 @@ class ExperimentalConfigTestCase(unittest.TestCase):
         )
         self.assertEqual(config.msc4108_session_capacity, 10)
 
+        config = _read_config(
+            {"experimental_features": {"msc4108_session_capacity": 10000}}
+        )
+        self.assertEqual(config.msc4108_session_capacity, 10000)
+
     @parameterized.expand(
-        [["zero", 0], ["negative", -1], ["string", "100"], ["boolean", True]]
+        [
+            ["zero", 0],
+            ["negative", -1],
+            ["too_large", 10001],
+            ["overflow", 2**64],
+            ["string", "100"],
+            ["boolean", True],
+        ]
     )
     def test_msc4108_session_capacity_invalid(
         self, test_description: str, capacity: object
