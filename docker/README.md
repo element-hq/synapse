@@ -17,9 +17,7 @@ with the following tags:
 
 * `latest`: the most recent full release. Use this for production deployments.
 * `staging`: the most recent release, whether a release candidate (RC) or a full release.
-  Use this to help test release candidates before they become a full release. It never
-  moves backwards, e.g. a patch release for an older version does not replace a newer
-  release candidate.
+  Use this to help test release candidates before they become a full release.
 * `develop`: built from the `develop` branch. This is unreleased code and may be
   broken.
 * `vX.Y.Z` / `vX.Y.ZrcN`: a specific release.
