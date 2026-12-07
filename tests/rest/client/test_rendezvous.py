@@ -270,6 +270,8 @@ class RendezvousServletTestCase(unittest.HomeserverTestCase):
             "disable_registration": True,
             "experimental_features": {
                 "msc4108_enabled": True,
+                # Creating this many sessions would otherwise be ratelimited
+                "msc4108_rc_create": {"per_second": 10000, "burst_count": 10000},
             },
             "matrix_authentication_service": {
                 "enabled": True,
@@ -339,6 +341,8 @@ class RendezvousServletTestCase(unittest.HomeserverTestCase):
             "disable_registration": True,
             "experimental_features": {
                 "msc4108_enabled": True,
+                # Creating this many sessions would otherwise be ratelimited
+                "msc4108_rc_create": {"per_second": 10000, "burst_count": 10000},
             },
             "matrix_authentication_service": {
                 "enabled": True,
@@ -448,3 +452,148 @@ class RendezvousServletTestCase(unittest.HomeserverTestCase):
         )
         self.assertEqual(channel.code, 400)
         self.assertEqual(channel.json_body["errcode"], "M_INVALID_PARAM")
+
+    @unittest.skip_unless(HAS_AUTHLIB, "requires authlib")
+    @override_config(
+        {
+            "disable_registration": True,
+            "experimental_features": {
+                "msc4108_enabled": True,
+                "msc4108_rc_create": {"per_second": 0.1, "burst_count": 2},
+            },
+            "matrix_authentication_service": {
+                "enabled": True,
+                "endpoint": "http://localhost:8080/",
+                "secret": "secret",
+            },
+        }
+    )
+    def test_msc4108_create_ratelimited(self) -> None:
+        """
+        Test that creating a session is ratelimited by client IP address,
+        separately from other requests.
+        """
+        for _ in range(2):
+            channel = self.make_request(
+                "POST",
+                msc4108_endpoint,
+                "foo=bar",
+                content_type=b"text/plain",
+                access_token=None,
+            )
+            self.assertEqual(channel.code, 201)
+        session_endpoint = urlparse(channel.json_body["url"]).path
+
+        channel = self.make_request(
+            "POST",
+            msc4108_endpoint,
+            "foo=bar",
+            content_type=b"text/plain",
+            access_token=None,
+        )
+        self.assertEqual(channel.code, 429)
+        self.assertEqual(channel.json_body["errcode"], "M_LIMIT_EXCEEDED")
+
+        # Requests to an existing session are not affected
+        channel = self.make_request("GET", session_endpoint, access_token=None)
+        self.assertEqual(channel.code, 200)
+
+        # Another client IP address can still create a session
+        channel = self.make_request(
+            "POST",
+            msc4108_endpoint,
+            "foo=bar",
+            content_type=b"text/plain",
+            access_token=None,
+            client_ip="10.0.0.1",
+        )
+        self.assertEqual(channel.code, 201)
+
+        # Once enough time has passed, a session can be created again
+        self.reactor.advance(10)
+        channel = self.make_request(
+            "POST",
+            msc4108_endpoint,
+            "foo=bar",
+            content_type=b"text/plain",
+            access_token=None,
+        )
+        self.assertEqual(channel.code, 201)
+
+    @unittest.skip_unless(HAS_AUTHLIB, "requires authlib")
+    @override_config(
+        {
+            "disable_registration": True,
+            "experimental_features": {
+                "msc4108_enabled": True,
+                "msc4108_rc_requests": {"per_second": 0.1, "burst_count": 3},
+            },
+            "matrix_authentication_service": {
+                "enabled": True,
+                "endpoint": "http://localhost:8080/",
+                "secret": "secret",
+            },
+        }
+    )
+    def test_msc4108_requests_ratelimited(self) -> None:
+        """
+        Test that requests to a session are ratelimited by client IP address,
+        with a single limit shared between GET, PUT and DELETE.
+        """
+        channel = self.make_request(
+            "POST",
+            msc4108_endpoint,
+            "foo=bar",
+            content_type=b"text/plain",
+            access_token=None,
+        )
+        self.assertEqual(channel.code, 201)
+        session_endpoint = urlparse(channel.json_body["url"]).path
+        etag = dict(channel.headers.getAllRawHeaders())[b"ETag"][0]
+
+        channel = self.make_request("GET", session_endpoint, access_token=None)
+        self.assertEqual(channel.code, 200)
+
+        channel = self.make_request(
+            "PUT",
+            session_endpoint,
+            "foo=baz",
+            content_type=b"text/plain",
+            access_token=None,
+            custom_headers=[("If-Match", etag)],
+        )
+        self.assertEqual(channel.code, 202)
+
+        channel = self.make_request("GET", session_endpoint, access_token=None)
+        self.assertEqual(channel.code, 200)
+
+        # The limit is now used up, for every method
+        channel = self.make_request("GET", session_endpoint, access_token=None)
+        self.assertEqual(channel.code, 429)
+        self.assertEqual(channel.json_body["errcode"], "M_LIMIT_EXCEEDED")
+
+        channel = self.make_request(
+            "PUT",
+            session_endpoint,
+            "bar=baz",
+            content_type=b"text/plain",
+            access_token=None,
+        )
+        self.assertEqual(channel.code, 429)
+        self.assertEqual(channel.json_body["errcode"], "M_LIMIT_EXCEEDED")
+
+        channel = self.make_request("DELETE", session_endpoint, access_token=None)
+        self.assertEqual(channel.code, 429)
+        self.assertEqual(channel.json_body["errcode"], "M_LIMIT_EXCEEDED")
+
+        # Another client IP address is not affected
+        channel = self.make_request(
+            "GET", session_endpoint, access_token=None, client_ip="10.0.0.1"
+        )
+        self.assertEqual(channel.code, 200)
+        self.assertEqual(channel.text_body, "foo=baz")
+
+        # Once enough time has passed, requests are allowed again
+        self.reactor.advance(10)
+        channel = self.make_request("DELETE", session_endpoint, access_token=None)
+        self.assertEqual(channel.code, 204)
