@@ -102,6 +102,13 @@ class PurgeEventsStorageController:
         """Used when purging history to figure out which state groups can be
         deleted.
 
+        We only delete a state group if no event references it, and we are also
+        deleting every state group that has it as its previous state group.
+        Otherwise we would have to de-delta those state groups, i.e. rewrite
+        each of them with its full state. A later purge deletes a state group
+        that we kept for this reason, once it deletes the state groups that
+        needed it.
+
         Args:
             state_groups: Set of state groups referenced by events
                 that are going to be deleted.
@@ -109,8 +116,12 @@ class PurgeEventsStorageController:
         Returns:
             The set of state groups that can be deleted.
         """
-        # Set of events that we have found to be referenced by events
+        # Set of state groups that we have found to be referenced by events
         referenced_groups = set()
+
+        # Map from state group to previous state group, for the state groups we
+        # find that have an unreferenced previous state group.
+        prev_groups: dict[int, int] = {}
 
         # Set of state groups we've already seen
         state_groups_seen = set(state_groups)
@@ -145,16 +156,29 @@ class PurgeEventsStorageController:
             state_groups_seen |= prevs
 
             # We also check to see if anything referencing the state groups are
-            # also unreferenced. This helps ensure that we delete unreferenced
-            # state groups, if we don't then we will de-delta them when we
-            # delete the other state groups leading to increased DB usage.
+            # also unreferenced, so that we delete those too. If something we
+            # keep references a state group then we have to keep that state
+            # group as well, so we record the edges for the check below.
             next_edges = await self.stores.state.get_next_state_groups(current_search)
+            prev_groups.update(next_edges)
             nexts = set(next_edges.keys())
             nexts -= state_groups_seen
             next_to_search |= nexts
             state_groups_seen |= nexts
 
         to_delete = state_groups_seen - referenced_groups
+
+        # We can't delete the previous state group of a state group that we
+        # keep. So we keep it too, which may in turn mean keeping its previous
+        # state group, and so on.
+        for state_group in prev_groups:
+            if state_group in to_delete:
+                continue
+
+            in_use_group = prev_groups.get(state_group)
+            while in_use_group is not None and in_use_group in to_delete:
+                to_delete.discard(in_use_group)
+                in_use_group = prev_groups.get(in_use_group)
 
         return to_delete
 
