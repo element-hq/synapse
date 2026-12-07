@@ -16,7 +16,7 @@ Images are published to [Docker Hub](https://hub.docker.com/r/matrixdotorg/synap
 with the following tags:
 
 * `latest`: the most recent full release. Use this for production deployments.
-* `next`: the most recent release, whether a release candidate (RC) or a full release.
+* `staging`: the most recent release, whether a release candidate (RC) or a full release.
   Use this to help test release candidates before they become a full release. It never
   moves backwards, e.g. a patch release for an older version does not replace a newer
   release candidate.
