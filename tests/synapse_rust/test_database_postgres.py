@@ -34,8 +34,8 @@ FAILING_SELECT = "SELECT 1 / (x - 3) FROM generate_series(1, 5) x"
 DIVISION_BY_ZERO = "22012"
 UNIQUE_VIOLATION = "23505"
 
-# Errors the driver raises itself, rather than ones from the server, are a
-# `RuntimeError`. These match the messages for the cases the tests need to
+# Errors the driver raises itself, rather than ones from the server, are an
+# `InterfaceError`. These match the messages for the cases the tests need to
 # tell apart.
 ABORTED = "the transaction was aborted"
 NO_RESULT_SET = "no result set"
@@ -111,11 +111,14 @@ class PostgresConnectionTestCase(HomeserverTestCase):
     def test_connect_errors(self) -> None:
         """`connect` raises for a DSN it can't use, and when the server can't
         be reached or refuses the connection."""
-        with self.assertRaisesRegex(RuntimeError, "Failed to parse DSN"):
+        with self.assertRaisesRegex(postgres.InterfaceError, "Failed to parse DSN"):
             postgres.connect(self.runtime, "this is not a dsn")
 
-        with self.assertRaisesRegex(RuntimeError, "No database host is configured"):
+        with self.assertRaisesRegex(
+            postgres.InterfaceError, "No database host is configured"
+        ) as cm:
             postgres.connect(self.runtime, "dbname=synapse user=synapse")
+        self.assertIsNone(cm.exception.pgcode)
 
         # No server listens in this socket directory.
         with self.assertRaises(postgres.DatabaseError):
@@ -130,6 +133,8 @@ class PostgresConnectionTestCase(HomeserverTestCase):
         """The exception classes follow PEP-249, and a server error's message
         includes the server's own message."""
         self.assertTrue(issubclass(postgres.DatabaseError, postgres.Error))
+        self.assertTrue(issubclass(postgres.InterfaceError, postgres.Error))
+        self.assertFalse(issubclass(postgres.InterfaceError, postgres.DatabaseError))
         for cls in (
             postgres.OperationalError,
             postgres.IntegrityError,
@@ -170,7 +175,7 @@ class PostgresConnectionTestCase(HomeserverTestCase):
         self.assertIsNone(cur.fetch_one())
 
         # Reading past the end is an error.
-        with self.assertRaisesRegex(RuntimeError, EXHAUSTED):
+        with self.assertRaisesRegex(postgres.InterfaceError, EXHAUSTED):
             cur.fetch_one()
 
     def test_fetch_all(self) -> None:
@@ -181,7 +186,7 @@ class PostgresConnectionTestCase(HomeserverTestCase):
         self.assertEqual(cur.fetch_all(), [(12,), (13,)])
 
         # The result set can only be read once.
-        with self.assertRaisesRegex(RuntimeError, EXHAUSTED):
+        with self.assertRaisesRegex(postgres.InterfaceError, EXHAUSTED):
             cur.fetch_all()
 
         cur.execute("SELECT 1 WHERE false")
@@ -200,7 +205,7 @@ class PostgresConnectionTestCase(HomeserverTestCase):
 
         self.assertEqual(rows, [(x,) for x in range(1, 6)])
 
-        with self.assertRaisesRegex(RuntimeError, EXHAUSTED):
+        with self.assertRaisesRegex(postgres.InterfaceError, EXHAUSTED):
             cur.fetch_next_batch()
 
     def test_rowcount(self) -> None:
@@ -220,7 +225,7 @@ class PostgresConnectionTestCase(HomeserverTestCase):
         # result set.
         cur.execute("SELECT id FROM t")
         self.assertEqual(cur.rowcount, 3)
-        with self.assertRaisesRegex(RuntimeError, EXHAUSTED):
+        with self.assertRaisesRegex(postgres.InterfaceError, EXHAUSTED):
             cur.fetch_one()
 
     def test_values_round_trip(self) -> None:
@@ -327,7 +332,7 @@ class PostgresConnectionTestCase(HomeserverTestCase):
         cur = self.conn.cursor()
         with self.assert_pg_error(postgres.DatabaseError, DIVISION_BY_ZERO):
             cur.execute("SELECT 1 / 0")
-        with self.assertRaisesRegex(RuntimeError, ABORTED):
+        with self.assertRaisesRegex(postgres.InterfaceError, ABORTED):
             cur.execute("SELECT 1")
 
     def test_statement_without_rows(self) -> None:
@@ -335,7 +340,7 @@ class PostgresConnectionTestCase(HomeserverTestCase):
         cur = self.conn.cursor()
         cur.execute("INSERT INTO t VALUES (1)")
         self.assertIsNone(cur.fetch_one())
-        with self.assertRaisesRegex(RuntimeError, EXHAUSTED):
+        with self.assertRaisesRegex(postgres.InterfaceError, EXHAUSTED):
             cur.fetch_one()
 
     def test_commit(self) -> None:
@@ -379,7 +384,9 @@ class PostgresConnectionTestCase(HomeserverTestCase):
         # The mode can't change while a transaction is open.
         self.conn.set_autocommit(False)
         cur.execute("INSERT INTO t VALUES (3)")
-        with self.assertRaisesRegex(RuntimeError, "transaction is in progress"):
+        with self.assertRaisesRegex(
+            postgres.InterfaceError, "transaction is in progress"
+        ):
             self.conn.set_autocommit(True)
         self.conn.rollback()
         self.conn.set_autocommit(True)
@@ -413,11 +420,11 @@ class PostgresConnectionTestCase(HomeserverTestCase):
         # Closing twice is fine.
         self.conn.close()
 
-        with self.assertRaisesRegex(RuntimeError, CLOSED):
+        with self.assertRaisesRegex(postgres.InterfaceError, CLOSED):
             cur.fetch_one()
-        with self.assertRaisesRegex(RuntimeError, CLOSED):
+        with self.assertRaisesRegex(postgres.InterfaceError, CLOSED):
             cur.execute("SELECT 1")
-        with self.assertRaisesRegex(RuntimeError, CLOSED):
+        with self.assertRaisesRegex(postgres.InterfaceError, CLOSED):
             self.conn.cursor().execute("SELECT 1")
         cur.close()
 
@@ -437,12 +444,12 @@ class PostgresConnectionTestCase(HomeserverTestCase):
             cur.execute("SELECT * FROM no_such_table")
 
         # The failed statement replaced the insert's result.
-        with self.assertRaisesRegex(RuntimeError, NO_RESULT_SET):
+        with self.assertRaisesRegex(postgres.InterfaceError, NO_RESULT_SET):
             _ = cur.rowcount
 
-        with self.assertRaisesRegex(RuntimeError, ABORTED):
+        with self.assertRaisesRegex(postgres.InterfaceError, ABORTED):
             cur.execute("SELECT 1")
-        with self.assertRaisesRegex(RuntimeError, ABORTED):
+        with self.assertRaisesRegex(postgres.InterfaceError, ABORTED):
             self.conn.commit()
         self.assertEqual(self.committed_ids(), [])
 
@@ -456,7 +463,7 @@ class PostgresConnectionTestCase(HomeserverTestCase):
         cur.execute("INSERT INTO t VALUES (3)")
         with self.assert_pg_error(postgres.IntegrityError, UNIQUE_VIOLATION):
             cur.execute("INSERT INTO t VALUES (3)")
-        with self.assertRaisesRegex(RuntimeError, ABORTED):
+        with self.assertRaisesRegex(postgres.InterfaceError, ABORTED):
             self.conn.commit()
         self.assertEqual(self.committed_ids(), [2])
 
@@ -469,7 +476,7 @@ class PostgresConnectionTestCase(HomeserverTestCase):
         with self.assert_pg_error(postgres.DatabaseError, DIVISION_BY_ZERO):
             cur.fetch_all()
 
-        with self.assertRaisesRegex(RuntimeError, ABORTED):
+        with self.assertRaisesRegex(postgres.InterfaceError, ABORTED):
             cur.execute("SELECT 1")
 
         self.conn.rollback()
@@ -512,7 +519,7 @@ class PostgresConnectionTestCase(HomeserverTestCase):
 
         with self.assert_pg_error(postgres.DatabaseError, DIVISION_BY_ZERO):
             cur.execute("SELECT 1")
-        with self.assertRaisesRegex(RuntimeError, ABORTED):
+        with self.assertRaisesRegex(postgres.InterfaceError, ABORTED):
             self.conn.commit()
         self.assertEqual(self.committed_ids(), [])
 
@@ -585,9 +592,9 @@ class PostgresConnectionTestCase(HomeserverTestCase):
 
         second.execute("SELECT 'second'")
 
-        with self.assertRaisesRegex(RuntimeError, NO_RESULT_SET):
+        with self.assertRaisesRegex(postgres.InterfaceError, NO_RESULT_SET):
             first.fetch_one()
-        with self.assertRaisesRegex(RuntimeError, NO_RESULT_SET):
+        with self.assertRaisesRegex(postgres.InterfaceError, NO_RESULT_SET):
             _ = first.rowcount
 
         # Closing the first cursor leaves the second's result set alone.
@@ -602,7 +609,7 @@ class PostgresConnectionTestCase(HomeserverTestCase):
         cur.close()
         # Closing twice is fine.
         cur.close()
-        with self.assertRaisesRegex(RuntimeError, EXHAUSTED):
+        with self.assertRaisesRegex(postgres.InterfaceError, EXHAUSTED):
             cur.fetch_one()
 
         cur.execute(FAILING_SELECT)
@@ -635,7 +642,9 @@ class PostgresConnectionTestCase(HomeserverTestCase):
                 " WHERE pid = $1 AND wait_event_type = 'Lock'",
                 pid,
             )
-            with self.assertRaisesRegex(RuntimeError, "used in another thread"):
+            with self.assertRaisesRegex(
+                postgres.InterfaceError, "used in another thread"
+            ):
                 self.conn.cursor()
         finally:
             self.observer.cursor().execute("SELECT pg_advisory_unlock(1)")
@@ -665,9 +674,9 @@ class PostgresConnectionTestCase(HomeserverTestCase):
 
         # A connection that stayed open would try to send these statements to
         # the server and fail with a different error.
-        with self.assertRaisesRegex(RuntimeError, CLOSED):
+        with self.assertRaisesRegex(postgres.InterfaceError, CLOSED):
             self.conn.cursor().execute("SELECT 1")
-        with self.assertRaisesRegex(RuntimeError, CLOSED):
+        with self.assertRaisesRegex(postgres.InterfaceError, CLOSED):
             self.conn.commit()
         self.assertEqual(self.committed_ids(), [])
 

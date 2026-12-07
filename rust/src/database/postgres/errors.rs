@@ -26,6 +26,9 @@
 //!
 //! * [`Error`] is the base class of every database error. Synapse catches it
 //!   when a rollback fails.
+//! * [`InterfaceError`] is an error the driver raises itself, with no server
+//!   error behind it: a misused connection or cursor, an unusable DSN, or an
+//!   aborted transaction. It has no `pgcode`.
 //! * [`DatabaseError`] is a server-side error. Synapse catches it and asks
 //!   the engine's `is_deadlock` whether to retry, which reads `pgcode`.
 //! * [`OperationalError`] is a failure that Synapse retries. That covers the
@@ -53,6 +56,12 @@ create_exception!(
     Error,
     PyException,
     "Base class for every error raised by the Rust Postgres backend (PEP-249 `Error`)."
+);
+create_exception!(
+    synapse.synapse_rust.database.postgres,
+    InterfaceError,
+    Error,
+    "An error raised by the driver itself rather than the server, such as using a closed connection."
 );
 create_exception!(
     synapse.synapse_rust.database.postgres,
@@ -166,7 +175,12 @@ pub(crate) fn pg_err_to_py(e: tokio_postgres::Error) -> PyErr {
 
 /// Add the exception classes to the `postgres` module.
 pub(crate) fn register_exceptions(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // A class-level default, so that `pgcode` is `None` on an error without a
+    // SQLSTATE, such as an `InterfaceError`, as in psycopg2.
+    py.get_type::<Error>().setattr("pgcode", py.None())?;
+
     m.add("Error", py.get_type::<Error>())?;
+    m.add("InterfaceError", py.get_type::<InterfaceError>())?;
     m.add("DatabaseError", py.get_type::<DatabaseError>())?;
     m.add("OperationalError", py.get_type::<OperationalError>())?;
     m.add("IntegrityError", py.get_type::<IntegrityError>())?;

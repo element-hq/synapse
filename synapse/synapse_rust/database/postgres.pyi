@@ -21,6 +21,10 @@ class Error(Exception):
     pgcode: Optional[str]
     """The SQLSTATE the server reported, or `None`."""
 
+class InterfaceError(Error):
+    """An error raised by the driver itself rather than the server, such as
+    using a closed connection. Its `pgcode` is `None`."""
+
 class DatabaseError(Error):
     """A database error, including any server error with no subclass below."""
 
