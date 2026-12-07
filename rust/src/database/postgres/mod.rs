@@ -15,16 +15,19 @@ use crate::runtime::RustRuntime;
 
 mod connection;
 mod cursor_state;
+mod errors;
 mod helpers;
 mod value;
 
-/// Register the `postgres` submodule under the parent `database` module.
+/// Register the `postgres` submodule, with its DBAPI2 exception classes, under
+/// the parent `database` module.
 pub fn register_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let child = PyModule::new(py, "postgres")?;
 
     child.add_class::<connection::Connection>()?;
     child.add_class::<connection::Cursor>()?;
     child.add_function(wrap_pyfunction!(connect, &child)?)?;
+    errors::register_exceptions(py, &child)?;
 
     m.add_submodule(&child)?;
 
@@ -35,11 +38,6 @@ pub fn register_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> 
         .set_item("synapse.synapse_rust.database.postgres", child)?;
 
     Ok(())
-}
-
-/// Map a [`tokio_postgres`] error into a Python `RuntimeError`.
-fn pg_err_to_py(e: tokio_postgres::Error) -> PyErr {
-    PyRuntimeError::new_err(format!("postgres error: {e}"))
 }
 
 /// Open a new Postgres connection from a libpq-style DSN, blocking until it is

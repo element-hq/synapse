@@ -41,7 +41,7 @@ use futures::{
 use pyo3::{exceptions::PyRuntimeError, marker::Ungil, PyErr, PyResult};
 use tokio_postgres::RowStream;
 
-use crate::database::postgres::pg_err_to_py;
+use crate::database::postgres::errors::pg_err_to_py;
 
 /// What the cursor state machine needs from the row stream beyond
 /// [`futures::Stream`] itself.

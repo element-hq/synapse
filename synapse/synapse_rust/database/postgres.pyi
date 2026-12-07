@@ -15,6 +15,25 @@ from typing import Any, Optional, Sequence
 
 from synapse.synapse_rust.runtime import RustRuntime
 
+class Error(Exception):
+    """Base class of every database error (PEP-249 `Error`)."""
+
+    pgcode: Optional[str]
+    """The SQLSTATE the server reported, or `None`."""
+
+class DatabaseError(Error):
+    """A database error, including any server error with no subclass below."""
+
+class OperationalError(DatabaseError):
+    """A failure worth retrying, such as a lost connection, a serialization
+    failure or a deadlock."""
+
+class IntegrityError(DatabaseError):
+    """A constraint violation (SQLSTATE class `23`)."""
+
+class ProgrammingError(DatabaseError):
+    """A SQL-level mistake (SQLSTATE class `42`)."""
+
 class Connection:
     """A native Postgres connection, transactional by default like psycopg2."""
 

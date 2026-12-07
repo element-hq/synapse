@@ -70,8 +70,8 @@ use tokio_postgres::{error::Severity, Client, Row};
 
 use crate::database::postgres::{
     cursor_state::{CursorQueryState, PgRowStream},
+    errors::pg_err_to_py,
     helpers::BlockingPostgres,
-    pg_err_to_py,
     value::{pg_row_to_py, PgValue},
 };
 
