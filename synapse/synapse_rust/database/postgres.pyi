@@ -66,6 +66,10 @@ class Cursor:
     def fetch_next_batch(self, capacity: int = 100) -> list[tuple[Any, ...]]: ...
     @property
     def rowcount(self) -> int: ...
+    @property
+    def description(self) -> Optional[list[tuple[Any, ...]]]:
+        """A PEP-249 7-tuple per column, with only the name set. `None` if
+        there is no result set, or if it has no rows."""
     def close(self) -> None: ...
 
 def connect(runtime: RustRuntime, dsn: str) -> Connection:

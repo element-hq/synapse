@@ -228,6 +228,30 @@ class PostgresConnectionTestCase(HomeserverTestCase):
         with self.assertRaisesRegex(postgres.InterfaceError, EXHAUSTED):
             cur.fetch_one()
 
+    def test_description(self) -> None:
+        """`description` names the result set's columns, while its cursor owns
+        it."""
+        cur = self.conn.cursor()
+        self.assertIsNone(cur.description)
+
+        cur.execute("SELECT 1 AS a, 'x' AS b")
+        expected = [("a",) + (None,) * 6, ("b",) + (None,) * 6]
+        self.assertEqual(cur.description, expected)
+        # The names outlive the rows.
+        cur.fetch_all()
+        self.assertEqual(cur.description, expected)
+
+        # Another cursor's statement replaces the result set.
+        self.conn.cursor().execute("SELECT 1")
+        self.assertIsNone(cur.description)
+
+        # A statement with no columns has no description. Nor does a query
+        # with no rows, as the names come from the first row.
+        cur.execute("INSERT INTO t VALUES (1)")
+        self.assertIsNone(cur.description)
+        cur.execute("SELECT id FROM t WHERE false")
+        self.assertIsNone(cur.description)
+
     def test_values_round_trip(self) -> None:
         """Each supported Python type survives a trip through Postgres."""
         values = [True, -7, 70_000, 2**40, 0.5, 1.5, "héllo", b"\x00\xff", None]

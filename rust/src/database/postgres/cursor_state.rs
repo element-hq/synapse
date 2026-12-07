@@ -102,9 +102,6 @@ pub enum CursorQueryState<S = PgRowStream> {
         /// Live row stream for the current query.
         stream: S,
         /// Column names of the result set, empty if it has no rows.
-        ///
-        /// TODO: not read yet. Kept for a PEP-249 `Cursor.description`
-        /// accessor.
         description: Vec<String>,
     },
     /// The result set has been fully consumed and its end reported. A fetch
@@ -113,11 +110,7 @@ pub enum CursorQueryState<S = PgRowStream> {
     /// `fetch_*` is an error. `rowcount` still returns the count.
     Closed {
         /// Column names of the result set, carried over from
-        /// [`CursorQueryState::Active`]. See the TODO there.
-        #[expect(
-            dead_code,
-            reason = "for PEP-249's `Cursor.description`, which isn't exposed yet"
-        )]
+        /// [`CursorQueryState::Active`].
         description: Vec<String>,
         /// The affected-row count for PEP-249's `rowcount`, if Postgres
         /// reported one.
@@ -276,6 +269,21 @@ impl<S: CursorRowStream> CursorQueryState<S> {
             Self::Idle => Ok(None),
         })
         .await
+    }
+
+    /// The column names of the result set, or [`None`] if there are none.
+    ///
+    /// The names stay available once the rows have been read. There are none
+    /// before a query, after an error, or for a result set with no rows.
+    pub fn description(&self) -> Option<&[String]> {
+        match self {
+            Self::Active { description, .. } | Self::Closed { description, .. }
+                if !description.is_empty() =>
+            {
+                Some(description)
+            }
+            _ => None,
+        }
     }
 
     /// Helper method to reset an active cursor to the idle state if an error
@@ -672,6 +680,34 @@ mod tests {
         // It refuses to replace an active stream, which needs draining first.
         let mut state = active_with(&[&[1]], Some(1));
         assert_err(state.on_command_complete(Some(5)), "active stream");
+    }
+
+    /// [`CursorQueryState::description`] keeps the column names once the rows
+    /// have been read, and has none before a query, for a result set with no
+    /// rows, or after an error.
+    #[test]
+    fn description_outlives_the_rows() {
+        let col = ["col".to_string()];
+
+        let mut state = CursorQueryState::<FakeStream>::default();
+        assert_eq!(state.description(), None);
+
+        state = active_with(&[&[1]], Some(1));
+        assert_eq!(state.description(), Some(&col[..]));
+        block_on(state.fetch_all()).unwrap();
+        assert_eq!(state.description(), Some(&col[..]));
+
+        let mut empty = CursorQueryState::<FakeStream>::default();
+        let stream = FakeStream {
+            steps: VecDeque::new(),
+            rows_affected: Some(0),
+        };
+        empty.on_query_start(stream, Vec::new()).unwrap();
+        assert_eq!(empty.description(), None);
+
+        state = active_with_steps(&[Step::Err("boom")], None);
+        assert_err(block_on(state.fetch_one()), "boom");
+        assert_eq!(state.description(), None);
     }
 
     // ------------------------------------------------------------------
