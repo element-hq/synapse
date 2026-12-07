@@ -206,15 +206,44 @@ class ExperimentalConfig(Config):
             "msc4108_delegation_endpoint", None
         )
 
+        # How long an MSC4108 (2024 version) rendezvous session lasts before it
+        # expires.
+        self.msc4108_session_ttl_ms = self.parse_duration(
+            experimental.get("msc4108_session_ttl", "1m")
+        )
+        if not 60 * 1000 <= self.msc4108_session_ttl_ms <= 5 * 60 * 1000:
+            raise ConfigError(
+                "msc4108_session_ttl must be between 1 and 5 minutes",
+                ("experimental", "msc4108_session_ttl"),
+            )
+
+        # How many MSC4108 (2024 version) rendezvous sessions the server holds.
+        # This is not a hard limit: once a minute, the oldest sessions are
+        # evicted until the server is back at this capacity, and when creating
+        # a session would take it to twice this capacity, they are evicted
+        # immediately. Each session uses up to around 4KiB, for its payload.
+        self.msc4108_session_capacity: int = experimental.get(
+            "msc4108_session_capacity", 100
+        )
+        if (
+            not isinstance(self.msc4108_session_capacity, int)
+            or isinstance(self.msc4108_session_capacity, bool)
+            or self.msc4108_session_capacity < 1
+        ):
+            raise ConfigError(
+                "msc4108_session_capacity must be a positive integer",
+                ("experimental", "msc4108_session_capacity"),
+            )
+
         # MSC4108 (2024 version) requests are unauthenticated, so are
         # ratelimited by client IP address.
         #
         # Creating a session is limited more strictly than other requests: once
         # the server holds as many sessions as it has capacity for, it evicts
         # the oldest ones, so a client which could create sessions without
-        # limit could evict those of sign ins in progress. With these defaults
-        # and the session TTL of 1 minute, a client can hold at most around 16
-        # live sessions at once.
+        # limit could evict those of sign ins in progress. With these defaults,
+        # a client can hold at most around 16 live sessions at once with the
+        # default session TTL of 1 minute, or 40 with the maximum of 5 minutes.
         self.msc4108_rc_create = RatelimitSettings.parse(
             experimental,
             "msc4108_rc_create",

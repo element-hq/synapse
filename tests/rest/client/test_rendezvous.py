@@ -597,3 +597,106 @@ class RendezvousServletTestCase(unittest.HomeserverTestCase):
         self.reactor.advance(10)
         channel = self.make_request("DELETE", session_endpoint, access_token=None)
         self.assertEqual(channel.code, 204)
+
+    @unittest.skip_unless(HAS_AUTHLIB, "requires authlib")
+    @override_config(
+        {
+            "disable_registration": True,
+            "experimental_features": {
+                "msc4108_enabled": True,
+                "msc4108_session_ttl": "2m",
+            },
+            "matrix_authentication_service": {
+                "enabled": True,
+                "endpoint": "http://localhost:8080/",
+                "secret": "secret",
+            },
+        }
+    )
+    def test_msc4108_configured_ttl(self) -> None:
+        """
+        Test that sessions expire after the configured TTL.
+        """
+        channel = self.make_request(
+            "POST",
+            msc4108_endpoint,
+            "foo=bar",
+            content_type=b"text/plain",
+            access_token=None,
+        )
+        self.assertEqual(channel.code, 201)
+        session_endpoint = urlparse(channel.json_body["url"]).path
+
+        # The session outlives the default TTL of 1 minute
+        self.reactor.advance(60)
+        channel = self.make_request("GET", session_endpoint, access_token=None)
+        self.assertEqual(channel.code, 200)
+        self.assertEqual(channel.text_body, "foo=bar")
+
+        # ...but not the configured TTL of 2 minutes
+        self.reactor.advance(60)
+        channel = self.make_request("GET", session_endpoint, access_token=None)
+        self.assertEqual(channel.code, 404)
+
+    @unittest.skip_unless(HAS_AUTHLIB, "requires authlib")
+    @override_config(
+        {
+            "disable_registration": True,
+            "experimental_features": {
+                "msc4108_enabled": True,
+                "msc4108_session_capacity": 5,
+                # Creating this many sessions would otherwise be ratelimited
+                "msc4108_rc_create": {"per_second": 10000, "burst_count": 10000},
+            },
+            "matrix_authentication_service": {
+                "enabled": True,
+                "endpoint": "http://localhost:8080/",
+                "secret": "secret",
+            },
+        }
+    )
+    def test_msc4108_configured_capacity(self) -> None:
+        """
+        Test that the configured capacity is used: the oldest sessions are
+        evicted immediately once creating a session would take the server to
+        twice its capacity.
+        """
+        channel = self.make_request(
+            "POST",
+            msc4108_endpoint,
+            "foo=bar",
+            content_type=b"text/plain",
+            access_token=None,
+        )
+        self.assertEqual(channel.code, 201)
+        session_endpoint = urlparse(channel.json_body["url"]).path
+        # We advance the clock to make sure that this entry is the "lowest" in the session list
+        self.reactor.advance(1)
+
+        # Fill up to twice the capacity
+        for _ in range(9):
+            channel = self.make_request(
+                "POST",
+                msc4108_endpoint,
+                "foo=bar",
+                content_type=b"text/plain",
+                access_token=None,
+            )
+            self.assertEqual(channel.code, 201)
+
+        # The first session is still there
+        channel = self.make_request("GET", session_endpoint, access_token=None)
+        self.assertEqual(channel.code, 200)
+
+        # Creating one more session evicts the oldest
+        channel = self.make_request(
+            "POST",
+            msc4108_endpoint,
+            "foo=bar",
+            content_type=b"text/plain",
+            access_token=None,
+        )
+        self.assertEqual(channel.code, 201)
+
+        channel = self.make_request("GET", session_endpoint, access_token=None)
+        self.assertEqual(channel.code, 404)

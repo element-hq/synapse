@@ -1213,7 +1213,11 @@ class HomeServer(metaclass=abc.ABCMeta):
 
     @cache_in_self
     def get_rendezvous_handler(self) -> RendezvousHandler:
-        return RendezvousHandler(self)
+        return RendezvousHandler(
+            self,
+            capacity=self.config.experimental.msc4108_session_capacity,
+            ttl=self.config.experimental.msc4108_session_ttl_ms,
+        )
 
     @cache_in_self
     def get_msc4388_rendezvous_handler(self) -> MSC4388RendezvousHandler:
