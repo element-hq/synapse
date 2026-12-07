@@ -12,6 +12,7 @@
 
 import threading
 import time
+from decimal import Decimal
 from typing import Any, Callable
 
 from twisted.internet.testing import MemoryReactor
@@ -190,6 +191,105 @@ class PostgresConnectionTestCase(HomeserverTestCase):
 
         # `True == 1` and `1.0 == 1`, so compare the types as well.
         self.assertEqual([type(v) for v in rows[0]], [type(v) for v in values])
+
+    def test_numeric_columns(self) -> None:
+        """A `NUMERIC` column becomes a `Decimal` that keeps its scale, as
+        psycopg2 returns it."""
+        values = [
+            "1.50",
+            "0.0001",
+            "0.00000001",
+            "-12345.678",
+            "0",
+            "0.00",
+            "100000000000000000000",
+            "123456789012345678901234567890.123456789",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+        ]
+
+        cur = self.conn.cursor()
+        cur.execute(
+            "SELECT v::numeric FROM unnest($1::text[]) WITH ORDINALITY AS u(v, i)"
+            " ORDER BY i",
+            ["{" + ",".join(values) + "}"],
+        )
+        rows = cur.fetch_all()
+        self.assertEqual([type(v) for (v,) in rows], [Decimal] * len(values))
+        self.assertEqual([str(v) for (v,) in rows], [str(Decimal(v)) for v in values])
+
+        # `SUM` of a bigint is a `NUMERIC`.
+        cur.execute("SELECT SUM(x) FROM generate_series(1::bigint, 3) x")
+        self.assertEqual(cur.fetch_all(), [(Decimal(6),)])
+
+    def test_decimal_parameters(self) -> None:
+        """A `Decimal` parameter is a `NUMERIC` that keeps its scale, so a
+        `NUMERIC` read from a row can be passed back in."""
+        values = [Decimal("1.50"), Decimal("1E+2"), Decimal("-0.001"), Decimal("NaN")]
+
+        cur = self.conn.cursor()
+        cur.execute(
+            "SELECT pg_typeof($1)::text, $1, $2, $3, $4",
+            values,
+        )
+        (row,) = cur.fetch_all()
+        self.assertEqual(row[0], "numeric")
+        self.assertEqual([str(v) for v in row[1:]], ["1.50", "100", "-0.001", "NaN"])
+
+    def test_parameter_types(self) -> None:
+        """Parameters take the types psycopg2's literals would."""
+        cur = self.conn.cursor()
+
+        # A string takes the type the query needs, like a quoted literal.
+        cur.execute("SELECT x FROM generate_series(1, 3) x WHERE x = $1", ["2"])
+        self.assertEqual(cur.fetch_all(), [(2,)])
+        cur.execute("SELECT $1::timestamptz < now()", ["2000-01-01T00:00:00Z"])
+        self.assertEqual(cur.fetch_all(), [(True,)])
+
+        # An integer that fits is an `INT4`, which a function taking an `INT4`
+        # accepts. Postgres won't cast an `INT8` to it implicitly.
+        cur.execute("SELECT repeat('ab', $1)", [2])
+        self.assertEqual(cur.fetch_all(), [("abab",)])
+
+        # A larger one is an `INT8`.
+        cur.execute("SELECT pg_typeof($1)::text, pg_typeof($2)::text", [1, 2**40])
+        self.assertEqual(cur.fetch_all(), [("integer", "bigint")])
+
+        # A float is a `NUMERIC`, so it picks the `NUMERIC` overload of a
+        # function and arithmetic on it stays exact.
+        cur.execute("SELECT pg_typeof($1)::text, round($1, 2), $2 * 3", [1.2345, 0.1])
+        self.assertEqual(
+            cur.fetch_all(), [("numeric", Decimal("1.23"), Decimal("0.3"))]
+        )
+
+        # Storing it in an integer column rounds half away from zero.
+        cur.execute("INSERT INTO t VALUES ($1), ($2)", [2.5, -2.5])
+        self.conn.commit()
+        self.assertEqual(self.committed_ids(), [-3, 3])
+
+        # NaN and ±infinity can be sent too.
+        cur.execute(
+            "SELECT $1::text, $2::float8, $3::float8",
+            [float("nan"), float("inf"), float("-inf")],
+        )
+        self.assertEqual(cur.fetch_all(), [("NaN", float("inf"), float("-inf"))])
+
+    def test_error_before_first_row(self) -> None:
+        """A statement that fails before its first row raises from `execute`."""
+        cur = self.conn.cursor()
+        with self.assertRaisesRegex(RuntimeError, SERVER_ERROR):
+            cur.execute("SELECT 1 / 0")
+        with self.assertRaisesRegex(RuntimeError, ABORTED):
+            cur.execute("SELECT 1")
+
+    def test_statement_without_rows(self) -> None:
+        """A statement that returns no rows reads as an empty result set."""
+        cur = self.conn.cursor()
+        cur.execute("INSERT INTO t VALUES (1)")
+        self.assertIsNone(cur.fetch_one())
+        with self.assertRaisesRegex(RuntimeError, EXHAUSTED):
+            cur.fetch_one()
 
     def test_commit(self) -> None:
         """Writes are in a transaction, and visible to others once committed."""
