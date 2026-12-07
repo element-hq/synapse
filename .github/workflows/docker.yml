@@ -207,7 +207,7 @@ jobs:
           sparse-checkout: .github
       # Since we don't want the `staging` tag to ever go backwards (e.g. a patch for an
       # older version must not replace a newer RC), we only move it if this is the
-      # highest version tag (newest and next in line).
+      # highest version tag (newest).
       #
       #  - `versionsort.suffix=rc` makes git sort `v1.2.0rc1` before `v1.2.0`.
       #  - `--sort=-v:refname` to get "tag names are treated as versions"
@@ -222,7 +222,7 @@ jobs:
             --exclude='refs/tags/*[!v0-9.rc]*' \
             --format='%(refname:lstrip=2)' --count=1)
           echo "Newest release: $NEWEST; this build: $GITHUB_REF_NAME"
-          echo "is_next=$([ "$NEWEST" = "$GITHUB_REF_NAME" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "is_newest_release=$([ "$NEWEST" = "$GITHUB_REF_NAME" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
       - name: Calculate docker image tag
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
@@ -234,7 +234,7 @@ jobs:
             type=raw,value=develop,enable=${{ github.ref == 'refs/heads/develop' }}
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/master' }}
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-            type=raw,value=staging,enable=${{ steps.staging-tag.outputs.is_next == 'true' }}
+            type=raw,value=staging,enable=${{ steps.staging-tag.outputs.is_newest_release == 'true' }}
             type=pep440,pattern={{raw}}
             type=sha
 
