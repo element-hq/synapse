@@ -287,6 +287,75 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             response_body["rooms"][left_room_id]["membership"], Membership.LEAVE
         )
 
+    def test_rooms_lists(self) -> None:
+        """
+        Test that the `rooms` include the names of the `lists` that they're in.
+        """
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+        user2_id = self.register_user("user2", "pass")
+        user2_tok = self.login(user2_id, "pass")
+
+        joined_room_id = self.helper.create_room_as(user1_id, tok=user1_tok)
+        invited_room_id = self.helper.create_room_as(user2_id, tok=user2_tok)
+        self.helper.invite(invited_room_id, src=user2_id, targ=user1_id, tok=user2_tok)
+
+        # Make the Sliding Sync request
+        sync_body = {
+            "lists": {
+                "all-list": {
+                    "ranges": [[0, 99]],
+                    "required_state": [],
+                    "timeline_limit": 1,
+                },
+                "invite-list": {
+                    "ranges": [[0, 99]],
+                    "required_state": [],
+                    "timeline_limit": 1,
+                    "filters": {"is_invited": True},
+                },
+            }
+        }
+        response_body, _ = self.do_sync(sync_body, tok=user1_tok)
+
+        self.assertEqual(response_body["rooms"][joined_room_id]["lists"], ["all-list"])
+        self.assertCountEqual(
+            response_body["rooms"][invited_room_id]["lists"],
+            ["all-list", "invite-list"],
+        )
+
+    def test_rooms_lists_omitted_for_room_subscription(self) -> None:
+        """
+        Test that `lists` is omitted for rooms that are only included because of a
+        room subscription.
+        """
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+
+        room_id1 = self.helper.create_room_as(user1_id, tok=user1_tok)
+
+        # Make the Sliding Sync request
+        sync_body = {
+            "lists": {
+                "invite-list": {
+                    "ranges": [[0, 99]],
+                    "required_state": [],
+                    "timeline_limit": 1,
+                    "filters": {"is_invited": True},
+                },
+            },
+            "room_subscriptions": {
+                room_id1: {
+                    "required_state": [],
+                    "timeline_limit": 1,
+                }
+            },
+        }
+        response_body, _ = self.do_sync(sync_body, tok=user1_tok)
+
+        self.assertIn(room_id1, response_body["rooms"])
+        self.assertNotIn("lists", response_body["rooms"][room_id1])
+
     def test_rooms_meta_when_joined_incremental_no_change(self) -> None:
         """
         Test that the `rooms` `name` and `avatar` aren't included in an incremental sync
