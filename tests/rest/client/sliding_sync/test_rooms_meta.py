@@ -240,6 +240,53 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             response_body["rooms"][room_id1].get("is_dm"),
         )
 
+    def test_rooms_membership(self) -> None:
+        """
+        Test that the `rooms` include the user's current `membership`.
+        """
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+        user2_id = self.register_user("user2", "pass")
+        user2_tok = self.login(user2_id, "pass")
+
+        joined_room_id = self.helper.create_room_as(user1_id, tok=user1_tok)
+        invited_room_id = self.helper.create_room_as(user2_id, tok=user2_tok)
+        self.helper.invite(invited_room_id, src=user2_id, targ=user1_id, tok=user2_tok)
+        left_room_id = self.helper.create_room_as(user2_id, tok=user2_tok)
+        self.helper.join(left_room_id, user1_id, tok=user1_tok)
+
+        # Make the Sliding Sync request
+        sync_body = {
+            "lists": {
+                "foo-list": {
+                    "ranges": [[0, 99]],
+                    "required_state": [],
+                    "timeline_limit": 1,
+                }
+            }
+        }
+        response_body, from_token = self.do_sync(sync_body, tok=user1_tok)
+
+        self.assertEqual(
+            response_body["rooms"][joined_room_id]["membership"], Membership.JOIN
+        )
+        self.assertEqual(
+            response_body["rooms"][invited_room_id]["membership"], Membership.INVITE
+        )
+        self.assertEqual(
+            response_body["rooms"][left_room_id]["membership"], Membership.JOIN
+        )
+
+        # Leave the room
+        self.helper.leave(left_room_id, user1_id, tok=user1_tok)
+
+        # Make an incremental Sliding Sync request
+        response_body, _ = self.do_sync(sync_body, since=from_token, tok=user1_tok)
+
+        self.assertEqual(
+            response_body["rooms"][left_room_id]["membership"], Membership.LEAVE
+        )
+
     def test_rooms_meta_when_joined_incremental_no_change(self) -> None:
         """
         Test that the `rooms` `name` and `avatar` aren't included in an incremental sync
