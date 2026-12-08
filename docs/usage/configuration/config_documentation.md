@@ -1169,13 +1169,11 @@ This setting has the following sub-options:
 
   This setting has the following sub-options:
 
-  * `min_lifetime`: Minimum message retention time of the default message retention policy. Synapse doesn't take this option into account yet. Defaults to `null`.
-
   * `max_lifetime`: Maximum message retention time of the default message retention policy. Defaults to `null`.
 
-* `allowed_lifetime_min`: Retention policy limit. If set, and the state of a room contains a `m.room.retention` event in its state which contains a `min_lifetime` that's beyond this bound, Synapse will cap the room's policy to these limits when running purge jobs. Defaults to `null`.
+* `allowed_lifetime_min`: Retention policy limit: the minimum allowed value for `max_lifetime`. If set, and the `max_lifetime` that applies to a room is below this bound, Synapse will use this value instead when running purge jobs. This applies both to a room's explicit retention policy (its `m.room.retention` state event) and to the default policy used when the room has none. Defaults to `null`.
 
-* `allowed_lifetime_max`: Retention policy limit. If set, and the state of a room contains a `m.room.retention` event in its state which contains a `max_lifetime` that's beyond this bound, Synapse will cap the room's policy to these limits when running purge jobs. Defaults to `null`.
+* `allowed_lifetime_max`: Retention policy limit: the maximum allowed value for `max_lifetime`. If set, and the `max_lifetime` that applies to a room is above this bound, Synapse will use this value instead when running purge jobs. This applies both to a room's explicit retention policy (its `m.room.retention` state event) and to the default policy used when the room has none. Defaults to `null`.
 
 * `purge_jobs` (array|null): Server admins can define the settings of the background jobs purging the events whose lifetime has expired under the `purge_jobs` section.
 
@@ -1202,7 +1200,6 @@ Example configuration:
 retention:
   enabled: true
   default_policy:
-    min_lifetime: 1d
     max_lifetime: 1y
   allowed_lifetime_min: 1d
   allowed_lifetime_max: 1y
@@ -2747,6 +2744,14 @@ This setting has the following sub-options:
 
     Clients that don't support `url` will use `livekit_service_url` to directly interact with the LiveKit authorization service. This mode of operation is deprecated and should only be used for backwards compatibility.
 
+* `advertise_msc4195_stable` (boolean): Whether to advertise the `org.matrix.msc4195.stable` feature flag from [MSC4195](https://github.com/matrix-org/matrix-spec-proposals/pull/4195), which indicates to clients that Synapse serves the stable endpoints for interacting with LiveKit SFUs, when an application service proxies these endpoints.
+
+  By default, Synapse serves the stable endpoints itself and always advertises the feature flag, regardless of this option, as it doesn't include an SFU of its own. This only lets users obtain tokens for the SFUs of _other_ homeservers over federation.
+
+  When an SFU is configured and https://github.com/element-hq/lk-jwt-service is set up as an application service, it proxies all [MSC4195](https://github.com/matrix-org/matrix-spec-proposals/pull/4195) endpoints instead and skips Synapse's default implementation. In this case, the feature flag is only advertised if this option is set to `true`, which should be done if at least version 0.10.0 of lk-jwt-service is used. Earlier versions don't include the stable endpoints.
+
+  Defaults to `false`.
+
 Example configuration:
 ```yaml
 matrix_rtc:
@@ -2756,6 +2761,7 @@ matrix_rtc:
   - type: livekit
     url: wss://livekit.example.com
     livekit_service_url: https://matrix-rtc.example.com/livekit/jwt
+  advertise_msc4195_stable: true
 ```
 ---
 ## Registration

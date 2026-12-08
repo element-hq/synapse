@@ -22,15 +22,16 @@ from unittest.mock import patch
 
 from twisted.test.proto_helpers import MemoryReactor
 
-from synapse.api.constants import AccountDataTypes
+from synapse.api.constants import AccountDataTypes, EventTypes
 from synapse.api.room_versions import RoomVersions
 from synapse.events import EventBase, make_event_from_dict
 from synapse.events.snapshot import EventContext
 from synapse.rest import admin
 from synapse.rest.client import login, room
 from synapse.server import HomeServer
-from synapse.types import create_requester
+from synapse.types import JsonDict, create_requester
 from synapse.util.clock import Clock
+from synapse.util.duration import Duration
 from synapse.visibility import (
     filter_and_transform_events_for_client,
     filter_events_for_server,
@@ -97,6 +98,7 @@ class FilterEventsForServerTestCase(unittest.HomeserverTestCase):
         filtered = self.get_success(
             filter_events_for_server(
                 self._storage_controllers,
+                self.clock,
                 "test_server",
                 "hs",
                 events_to_filter,
@@ -136,6 +138,7 @@ class FilterEventsForServerTestCase(unittest.HomeserverTestCase):
             self.get_success(
                 filter_events_for_server(
                     self._storage_controllers,
+                    self.clock,
                     "remote_hs",
                     "hs",
                     [outlier],
@@ -155,6 +158,7 @@ class FilterEventsForServerTestCase(unittest.HomeserverTestCase):
         filtered = self.get_success(
             filter_events_for_server(
                 self._storage_controllers,
+                self.clock,
                 "remote_hs",
                 "local_hs",
                 [outlier, evt],
@@ -173,6 +177,7 @@ class FilterEventsForServerTestCase(unittest.HomeserverTestCase):
         filtered = self.get_success(
             filter_events_for_server(
                 self._storage_controllers,
+                self.clock,
                 "other_server",
                 "local_hs",
                 [outlier, evt],
@@ -186,6 +191,11 @@ class FilterEventsForServerTestCase(unittest.HomeserverTestCase):
         self.assertNotIn("body", filtered[1].content)
 
     def test_erased_user(self) -> None:
+        # test_server is in the room
+        self.get_success(
+            inject_member_event(self.hs, TEST_ROOM_ID, "@resident:test_server", "join")
+        )
+
         # 4 message events, from erased and unerased users, with a membership
         # change in the middle of them.
         events_to_filter = []
@@ -229,6 +239,7 @@ class FilterEventsForServerTestCase(unittest.HomeserverTestCase):
         filtered = self.get_success(
             filter_events_for_server(
                 self._storage_controllers,
+                self.clock,
                 "test_server",
                 "local_hs",
                 events_to_filter,
@@ -275,6 +286,177 @@ class FilterEventsForServerTestCase(unittest.HomeserverTestCase):
             )
         )
         return event
+
+
+class FilterEventsForServerStickyEventsTestCase(HomeserverTestCase):
+    """
+    Tests that MSC4354 Sticky Events are exempt from history visibility checks
+    when filtering events for remote servers.
+    """
+
+    servlets = [
+        admin.register_servlets,
+        login.register_servlets,
+        room.register_servlets,
+    ]
+
+    def default_config(self) -> JsonDict:
+        config = super().default_config()
+        config["experimental_features"] = {"msc4354_enabled": True}
+        return config
+
+    def test_joined_history_visibility_sticky_events_visible_to_newly_joined_server(
+        self,
+    ) -> None:
+        """
+        Tests that, in a joined history visibility room, a newly-joined server
+        can see sticky events from before it joined, but not regular events.
+        Once the sticky events expire, the exemption no longer applies.
+        """
+        self.register_user("resident", "password")
+        tok = self.login("resident", "password")
+        room_id = self.helper.create_room_as("resident", tok=tok)
+        self.helper.send_state(
+            room_id,
+            "m.room.history_visibility",
+            body={"history_visibility": "joined"},
+            tok=tok,
+        )
+
+        # Send 3 timeline events: regular, sticky, regular
+        # (We have this 'sandwich' to prove that history visibility filtering is working)
+        regular_1_event_id = self.helper.send(room_id, body="regular 1", tok=tok)[
+            "event_id"
+        ]
+        sticky_event_id = self.helper.send_sticky_event(
+            room_id,
+            type=EventTypes.Message,
+            content={"body": "sticky", "msgtype": "m.text"},
+            duration=Duration(hours=1),
+            tok=tok,
+        )["event_id"]
+        regular_2_event_id = self.helper.send(room_id, body="regular 2", tok=tok)[
+            "event_id"
+        ]
+
+        # Now a user on a remote server joins
+        self.get_success(
+            inject_member_event(self.hs, room_id, "@joiner:remote", "join")
+        )
+
+        events = self.get_success(
+            self.hs.get_datastores().main.get_events_as_list(
+                [regular_1_event_id, sticky_event_id, regular_2_event_id]
+            )
+        )
+
+        def filter_for_remote() -> list[str]:
+            filtered = self.get_success(
+                filter_events_for_server(
+                    self.hs.get_storage_controllers(),
+                    self.clock,
+                    "remote",
+                    "test",
+                    events,
+                    redact=False,
+                    filter_out_erased_senders=True,
+                    filter_out_remote_partial_state_events=True,
+                )
+            )
+            return [e.event_id for e in filtered]
+
+        # The remote server can only see the sticky event
+        self.assertEqual(filter_for_remote(), [sticky_event_id])
+
+        # Once the sticky event expires, the remote server can't see it anymore
+        self.reactor.advance(Duration(hours=1).as_secs())
+        self.assertEqual(filter_for_remote(), [])
+
+    def test_sticky_events_from_erased_senders_not_visible(self) -> None:
+        """
+        Tests that the sticky event exemption from history visibility does not
+        override the filtering of events whose sender has been erased.
+        """
+        self.register_user("resident", "password")
+        resident_tok = self.login("resident", "password")
+        erased_user_id = self.register_user("erased", "password")
+        erased_tok = self.login("erased", "password")
+
+        room_id = self.helper.create_room_as(
+            "resident", tok=resident_tok, is_public=True
+        )
+        self.helper.join(room_id, erased_user_id, tok=erased_tok)
+        self.helper.send_state(
+            room_id,
+            "m.room.history_visibility",
+            body={"history_visibility": "joined"},
+            tok=resident_tok,
+        )
+
+        # Send a sticky event from each of the two users
+        unerased_sticky_event_id = self.helper.send_sticky_event(
+            room_id,
+            type=EventTypes.Message,
+            content={"body": "unerased sticky", "msgtype": "m.text"},
+            duration=Duration(hours=1),
+            tok=resident_tok,
+        )["event_id"]
+        erased_sticky_event_id = self.helper.send_sticky_event(
+            room_id,
+            type=EventTypes.Message,
+            content={"body": "erased sticky", "msgtype": "m.text"},
+            duration=Duration(hours=1),
+            tok=erased_tok,
+        )["event_id"]
+
+        # One of the users gets erased
+        self.get_success(self.hs.get_datastores().main.mark_user_erased(erased_user_id))
+
+        # Now a user on a remote server joins
+        self.get_success(
+            inject_member_event(self.hs, room_id, "@joiner:remote", "join")
+        )
+
+        events = self.get_success(
+            self.hs.get_datastores().main.get_events_as_list(
+                [unerased_sticky_event_id, erased_sticky_event_id]
+            )
+        )
+
+        # Without redaction, the erased user's sticky event is omitted
+        filtered = self.get_success(
+            filter_events_for_server(
+                self.hs.get_storage_controllers(),
+                self.clock,
+                "remote",
+                "test",
+                events,
+                redact=False,
+                filter_out_erased_senders=True,
+                filter_out_remote_partial_state_events=True,
+            )
+        )
+        self.assertEqual([e.event_id for e in filtered], [unerased_sticky_event_id])
+
+        # With redaction, the erased user's sticky event is pruned
+        filtered = self.get_success(
+            filter_events_for_server(
+                self.hs.get_storage_controllers(),
+                self.clock,
+                "remote",
+                "test",
+                events,
+                redact=True,
+                filter_out_erased_senders=True,
+                filter_out_remote_partial_state_events=True,
+            )
+        )
+        self.assertEqual(
+            [e.event_id for e in filtered],
+            [unerased_sticky_event_id, erased_sticky_event_id],
+        )
+        self.assertEqual(filtered[0].content["body"], "unerased sticky")
+        self.assertNotIn("body", filtered[1].content)
 
 
 class FilterEventsForServerAdminsTestCase(HomeserverTestCase):
@@ -589,9 +771,12 @@ class FilterEventsForClientTestCase(HomeserverTestCase):
 class FilterEventsOutOfBandEventsForClientTestCase(
     unittest.FederatingHomeserverTestCase
 ):
-    def test_out_of_band_invite_rejection(self) -> None:
-        # this is where we have received an invite event over federation, and then
-        # rejected it.
+    def _receive_and_reject_invite(self) -> tuple[EventBase, EventBase]:
+        """Receive an invite over federation and reject it locally.
+
+        Returns the invite event and the rejection event, both of which are
+        out-of-band membership events.
+        """
         invite_pdu = {
             "room_id": "!room:id",
             "depth": 1,
@@ -637,6 +822,10 @@ class FilterEventsOutOfBandEventsForClientTestCase(
                 [invite_event_id, reject_event_id]
             )
         )
+        return invite_event, reject_event
+
+    def test_out_of_band_invite_rejection(self) -> None:
+        invite_event, reject_event = self._receive_and_reject_invite()
 
         # the invited user should be able to see both the invite and the rejection
         filtered_events = self.get_success(
@@ -666,6 +855,28 @@ class FilterEventsOutOfBandEventsForClientTestCase(
             ),
             [],
         )
+
+    def test_always_included_event_without_state_has_no_membership(self) -> None:
+        """An event let through by `always_include_ids` that has no state is
+        returned without a membership annotation rather than failing the request.
+
+        Regression test for https://github.com/element-hq/synapse/issues/19858.
+        """
+        invite_event, reject_event = self._receive_and_reject_invite()
+
+        filtered_events = self.get_success(
+            filter_and_transform_events_for_client(
+                self.hs.get_storage_controllers(),
+                "@other:test",
+                [invite_event, reject_event],
+                always_include_ids=frozenset({invite_event.event_id}),
+            )
+        )
+        self.assertEqual(
+            [e.event.event_id for e in filtered_events],
+            [invite_event.event_id],
+        )
+        self.assertEqual([e.membership for e in filtered_events], [None])
 
 
 async def inject_visibility_event(
