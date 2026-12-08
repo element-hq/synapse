@@ -18,6 +18,8 @@
 # [This file includes modifications made by New Vector Limited]
 #
 #
+from typing import TypeVar
+
 import pydantic_core.core_schema
 from pydantic import (
     ConfigDict,
@@ -36,6 +38,13 @@ from synapse.api.constants import SlidingSync, StickyEvent
 from synapse.types import Absent, AbsentType, NonNegativeStrictInt
 from synapse.types.rest import RequestBodyModel
 from synapse.util.threepids import validate_email
+
+T = TypeVar("T")
+
+
+def _none_to_absent(value: T | None) -> T | AbsentType:
+    """Map a `None` (from a legacy request body) onto `Absent`."""
+    return Absent if value is None else value
 
 
 class AuthenticationData(RequestBodyModel):
@@ -266,15 +275,15 @@ class SlidingSyncBody(RequestBodyModel):
                     list of favourite rooms again.
             """
 
-            is_dm: StrictBool | None = None
-            spaces: list[StrictStr] | None = None
-            is_encrypted: StrictBool | None = None
-            is_invite: StrictBool | None = None
-            room_types: list[StrictStr | None] | None = None
-            not_room_types: list[StrictStr | None] | None = None
-            room_name_like: StrictStr | None = None
-            tags: list[StrictStr] | None = None
-            not_tags: list[StrictStr] | None = None
+            is_dm: StrictBool | AbsentType = Absent
+            spaces: list[StrictStr] | AbsentType = Absent
+            is_encrypted: StrictBool | AbsentType = Absent
+            is_invite: StrictBool | AbsentType = Absent
+            room_types: list[StrictStr | None] | AbsentType = Absent
+            not_room_types: list[StrictStr | None] | AbsentType = Absent
+            room_name_like: StrictStr | AbsentType = Absent
+            tags: list[StrictStr] | AbsentType = Absent
+            not_tags: list[StrictStr] | AbsentType = Absent
 
         ranges: (
             list[
@@ -286,10 +295,10 @@ class SlidingSyncBody(RequestBodyModel):
                     Field(strict=False),
                 ]
             ]
-            | None
-        ) = None
-        slow_get_all_rooms: StrictBool | None = False
-        filters: Filters | None = None
+            | AbsentType
+        ) = Absent
+        slow_get_all_rooms: StrictBool = False
+        filters: Filters | AbsentType = Absent
 
     class RoomSubscription(CommonRoomParameters):
         pass
@@ -454,24 +463,23 @@ class SlidingSyncBody(RequestBodyModel):
             Absent, alias="org.matrix.msc4262.profiles"
         )
 
-    conn_id: StrictStr | None = None
-    lists: (
-        dict[
-            Annotated[str, StringConstraints(max_length=64, strict=True)],
-            SlidingSyncList,
-        ]
-        | None
-    ) = None
-    room_subscriptions: dict[StrictStr, RoomSubscription] | None = None
+    # This defaulting to empty string is slightly out of spec (or rather: spec is ambiguous about
+    # whether empty string and absent field should be distinguished),
+    # but it's what Synapse has always done and it probably won't cause any problems.
+    conn_id: StrictStr = ""
+    lists: dict[
+        Annotated[str, StringConstraints(max_length=64, strict=True)],
+        SlidingSyncList,
+    ] = {}
+    room_subscriptions: dict[StrictStr, RoomSubscription] = {}
     extensions: Extensions | None = None
 
     @field_validator("lists")
     @classmethod
     def lists_length_check(
-        cls, value: dict[str, SlidingSyncList] | None
-    ) -> dict[str, SlidingSyncList] | None:
-        if value is not None:
-            assert len(value) <= 100, f"Max lists: 100 but saw {len(value)}"
+        cls, value: dict[str, SlidingSyncList]
+    ) -> dict[str, SlidingSyncList]:
+        assert len(value) <= 100, f"Max lists: 100 but saw {len(value)}"
         return value
 
 
@@ -502,23 +510,17 @@ class LegacySlidingSyncBody(RequestBodyModel):
 
     def convert(self) -> SlidingSyncBody:
         return SlidingSyncBody.model_construct(
-            conn_id=self.conn_id,
-            lists=(
-                {
-                    list_key: sliding_sync_list.convert()
-                    for list_key, sliding_sync_list in self.lists.items()
-                }
-                if self.lists is not None
-                else None
-            ),
-            room_subscriptions=(
-                {
-                    room_id: room_subscription.convert()
-                    for room_id, room_subscription in self.room_subscriptions.items()
-                }
-                if self.room_subscriptions is not None
-                else None
-            ),
+            conn_id=self.conn_id or "",
+            lists={
+                list_key: sliding_sync_list.convert()
+                for list_key, sliding_sync_list in (self.lists or {}).items()
+            },
+            room_subscriptions={
+                room_id: room_subscription.convert()
+                for room_id, room_subscription in (
+                    self.room_subscriptions or {}
+                ).items()
+            },
             extensions=(
                 self.extensions.convert() if self.extensions is not None else None
             ),
@@ -596,9 +598,11 @@ class LegacySlidingSyncBody(RequestBodyModel):
             return SlidingSyncBody.SlidingSyncList.model_construct(
                 required_state=self.required_state,
                 timeline_limit=self.timeline_limit,
-                ranges=self.ranges,
-                slow_get_all_rooms=self.slow_get_all_rooms,
-                filters=self.filters.convert() if self.filters is not None else None,
+                ranges=_none_to_absent(self.ranges),
+                slow_get_all_rooms=bool(self.slow_get_all_rooms),
+                filters=(
+                    self.filters.convert() if self.filters is not None else Absent
+                ),
             )
 
         class Filters(RequestBodyModel):
@@ -651,15 +655,15 @@ class LegacySlidingSyncBody(RequestBodyModel):
 
             def convert(self) -> SlidingSyncBody.SlidingSyncList.Filters:
                 return SlidingSyncBody.SlidingSyncList.Filters.model_construct(
-                    is_dm=self.is_dm,
-                    spaces=self.spaces,
-                    is_encrypted=self.is_encrypted,
-                    is_invite=self.is_invite,
-                    room_types=self.room_types,
-                    not_room_types=self.not_room_types,
-                    room_name_like=self.room_name_like,
-                    tags=self.tags,
-                    not_tags=self.not_tags,
+                    is_dm=_none_to_absent(self.is_dm),
+                    spaces=_none_to_absent(self.spaces),
+                    is_encrypted=_none_to_absent(self.is_encrypted),
+                    is_invite=_none_to_absent(self.is_invite),
+                    room_types=_none_to_absent(self.room_types),
+                    not_room_types=_none_to_absent(self.not_room_types),
+                    room_name_like=_none_to_absent(self.room_name_like),
+                    tags=_none_to_absent(self.tags),
+                    not_tags=_none_to_absent(self.not_tags),
                 )
 
             is_dm: StrictBool | None = None

@@ -75,7 +75,7 @@ class SlidingSyncConnectionStore:
         if from_token is None or from_token.connection_position == 0:
             return PerConnectionState(last_used_ts=None)
 
-        conn_id = sync_config.conn_id or ""
+        conn_id = sync_config.conn_id
 
         device_id = sync_config.requester.device_id
         assert device_id is not None
@@ -112,7 +112,7 @@ class SlidingSyncConnectionStore:
         if from_token is not None and from_token.connection_position != 0:
             previous_connection_position = from_token.connection_position
 
-        conn_id = sync_config.conn_id or ""
+        conn_id = sync_config.conn_id
 
         device_id = sync_config.requester.device_id
         assert device_id is not None
