@@ -253,7 +253,7 @@ class SlidingSyncBody(RequestBodyModel):
                     `m.room.encryption` state event. If unset, both encrypted and
                     unencrypted rooms are returned. If `False`, only unencrypted rooms are
                     returned. If `True`, only encrypted rooms are returned.
-                is_invite: Flag which only returns rooms the user is currently invited
+                is_invited: Flag which only returns rooms the user is currently invited
                     to. If unset, both invited and joined rooms are returned. If `False`, no
                     invited rooms are returned. If `True`, only invited rooms are returned.
                 room_types: If specified, only rooms where the `m.room.create` event has
@@ -277,7 +277,7 @@ class SlidingSyncBody(RequestBodyModel):
             is_dm: StrictBool | AbsentType = Absent
             spaces: list[StrictStr] | AbsentType = Absent
             is_encrypted: StrictBool | AbsentType = Absent
-            is_invite: StrictBool | AbsentType = Absent
+            is_invited: StrictBool | AbsentType = Absent
             room_types: list[StrictStr | None] | AbsentType = Absent
             not_room_types: list[StrictStr | None] | AbsentType = Absent
             tags: list[StrictStr] | AbsentType = Absent
@@ -667,7 +667,7 @@ class LegacySlidingSyncBody(RequestBodyModel):
                     is_dm=_none_to_absent(self.is_dm),
                     spaces=_none_to_absent(self.spaces),
                     is_encrypted=_none_to_absent(self.is_encrypted),
-                    is_invite=_none_to_absent(self.is_invite),
+                    is_invited=_none_to_absent(self.is_invite),
                     room_types=_none_to_absent(self.room_types),
                     not_room_types=_none_to_absent(self.not_room_types),
                     tags=_none_to_absent(self.tags),
