@@ -189,7 +189,8 @@ SITE_LOGO_CONTENT_TYPES = {
     "image/vnd.microsoft.icon",
 }
 
-# Apple touch icons rarely declare their size, but are 180x180 by convention.
+# Apple touch icons rarely say their size. There's no official default, so we guess
+# 180x180. That way a big touch icon beats a tiny favicon.
 _APPLE_TOUCH_ICON_SIZE = 180
 
 
