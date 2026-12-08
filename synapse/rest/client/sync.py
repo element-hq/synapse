@@ -1029,6 +1029,8 @@ class SlidingSyncRestServlet(RestServlet):
             if room_result.initial:
                 serialized_rooms[room_id]["initial"] = room_result.initial
 
+            serialized_rooms[room_id]["membership"] = room_result.membership
+
             if room_result.expanded_timeline:
                 serialized_rooms[room_id]["expanded_timeline"] = (
                     room_result.expanded_timeline
