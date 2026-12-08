@@ -588,6 +588,12 @@ class PurgeTests(HomeserverTestCase):
             sum(1 for _, same_state_as in state_groups if same_state_as is None), 210
         )
 
+        # No event references a skip group either. The three in this room are
+        # still in use, so they must not be deleted.
+        self.assertEqual(
+            sum(1 for _, same_state_as in state_groups if same_state_as is not None), 3
+        )
+
 
 class PurgeLocalEventsTests(HomeserverTestCase):
     """Tests that purging history with ``delete_local_events=False`` preserves

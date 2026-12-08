@@ -376,6 +376,95 @@ class StateSkipChainTestCase(HomeserverTestCase):
         )
         self.assertEqual(self._delta(groups[4]), (skip_group, delta))
 
+    def _reference(self, groups: Collection[int]) -> None:
+        """Give each of `groups` an event, which is what stops purging from
+        deleting a state group."""
+        self.get_success(
+            self.main_store.db_pool.simple_insert_many(
+                table="event_to_state_groups",
+                keys=("event_id", "state_group"),
+                values=[(f"$event{group}", group) for group in groups],
+                desc="_reference",
+            )
+        )
+
+    def _purge(self, groups: Collection[int]) -> set[int]:
+        """Delete the groups that are unreferenced, searching from `groups`, the
+        way purging history does. Returns the groups that are left."""
+        to_delete = self.get_success(
+            self.purge_events._find_unreferenced_groups(groups)
+        )
+        self.get_success(
+            self.state_deletion_store.mark_state_groups_as_pending_deletion(to_delete)
+        )
+        self.reactor.advance(
+            1 + self.state_deletion_store.DELAY_BEFORE_DELETION_MS / 1000
+        )
+        positions, _ = self._state_groups()
+        return set(positions)
+
+    def test_purge_keeps_skip_groups_in_use(self) -> None:
+        """Purging keeps the skip groups that the remaining state groups need,
+        and deletes them once nothing needs them."""
+        # Positions 0 to 27. The skip groups at 8, 12, 20 and 24 are each stored
+        # as a delta from the skip group before, and those at 4 and 16 as a
+        # delta from position 0.
+        groups, states = self._store_chain(21)
+        edges = self._edges()
+        positions, same_state_as = self._state_groups()
+        by_pos = {chain_pos: group for group, chain_pos in positions.items()}
+        self.assertEqual(
+            sorted(positions[g] or 0 for g in same_state_as), list(range(4, 28, 4))
+        )
+
+        # Keep the groups at positions 22 to 27, as if the events of every
+        # earlier group were purged.
+        kept = groups[-5:]
+        self.assertEqual([positions[g] for g in kept], [22, 23, 25, 26, 27])
+        self._reference(kept)
+        remaining = self._purge(groups[:-5])
+
+        # The kept groups reach position 0 through position 21 and the skip
+        # groups at 24, 20 and 16. Those are kept and nothing is de-deltaed.
+        needed = {by_pos[pos] for pos in (0, 16, 20, 21, 24)}
+        self.assertEqual(remaining, {*kept, *needed})
+        self.assertEqual(self._read_states(kept), dict(zip(kept, states[-5:])))
+        self.assertEqual(
+            self._edges(), {g: prev for g, prev in edges.items() if g in remaining}
+        )
+
+        # Once the last groups go, so does every skip group.
+        self.get_success(
+            self.main_store.db_pool.runInteraction(
+                "delete_references",
+                lambda txn: txn.execute("DELETE FROM event_to_state_groups"),
+            )
+        )
+        self.assertEqual(self._purge(kept), set())
+
+    def test_purge_unreferenced_group_on_skip_group(self) -> None:
+        """Purging deletes an unreferenced group that is stored against a skip
+        group, which is the only group it has an edge to."""
+        # Positions 0 to 3, then two groups on top of position 3. Each gets a
+        # skip group at position 4.
+        groups, states = self._store_chain(3)
+        used_delta = {("m.room.name", ""): "$used"}
+        used = self._store(groups[3], used_delta)
+        unused = self._store(groups[3], {("m.room.name", ""): "$unused"})
+        edges = self._edges()
+        _, same_state_as = self._state_groups()
+        self.assertEqual(
+            same_state_as, {edges[used]: groups[3], edges[unused]: groups[3]}
+        )
+
+        # Only one of the two has an event. Its skip group is a delta from
+        # position 0.
+        self._reference([used])
+        remaining = self._purge(groups)
+
+        self.assertEqual(remaining, {used, edges[used], groups[0]})
+        self.assertEqual(self._read_states([used])[used], {**states[3], **used_delta})
+
 
 class SkipTargetTestCase(TestCase):
     def test_skip_target(self) -> None:
