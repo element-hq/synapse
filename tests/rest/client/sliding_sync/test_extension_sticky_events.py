@@ -20,6 +20,7 @@ from twisted.internet.testing import MemoryReactor
 import synapse.rest.admin
 import synapse.rest.client.account_data
 from synapse.api.constants import EventTypes, EventUnsignedContentFields, Membership
+from synapse.api.errors import Codes
 from synapse.rest.client import account_data, login, register, room, sync
 from synapse.server import HomeServer
 from synapse.types import JsonDict, StreamKeyType, UserID, create_requester
@@ -650,6 +651,27 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
         sticky_event_id = self._send_sticky_event(room_id, user2_tok)
         response_body, _ = self.do_sync(sync_body, since=from_token, tok=user1_tok)
         self._assert_sticky_events_response(response_body, {room_id: [sticky_event_id]})
+
+    def test_non_positive_limit_rejected(self) -> None:
+        """
+        Tests that a `limit` below the minimum of 1 is rejected (MSC4480).
+        """
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+
+        for limit in (0, -1):
+            with self.subTest(limit=limit):
+                sync_body = {
+                    "lists": DUMMY_LISTS,
+                    "extensions": {
+                        STICKY_EVENTS_EXT: {"enabled": True, "limit": limit}
+                    },
+                }
+                channel = self.make_sync_request(sync_body, tok=user1_tok)
+                self.assertEqual(channel.code, 400, channel.json_body)
+                self.assertEqual(
+                    channel.json_body["errcode"], Codes.BAD_JSON, channel.json_body
+                )
 
     def test_sticky_event_disabled_does_not_advance(self) -> None:
         """
