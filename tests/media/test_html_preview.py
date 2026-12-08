@@ -485,6 +485,17 @@ class OpenGraphFromHtmlTestCase(unittest.TestCase):
         og = parse_html_to_open_graph(tree)
         self.assertEqual(og["msc4448:site_logo"], "/icon-192.png")
 
+    def test_site_logo_ico(self) -> None:
+        """An icon declared as ICO is not skipped, unlike an SVG."""
+        html = b"""<html>
+            <link rel="icon" href="/icon.svg" type="image/svg+xml" sizes="512x512">
+            <link rel="icon" href="/favicon.ico" type="image/x-icon" sizes="48x48">
+        </html>"""
+        tree = decode_body(html, "http://example.com/test.html")
+        assert tree is not None
+        og = parse_html_to_open_graph(tree)
+        self.assertEqual(og["msc4448:site_logo"], "/favicon.ico")
+
     def test_site_logo_prefers_apple_touch_icon(self) -> None:
         """An Apple touch icon beats a favicon which does not declare its size."""
         html = b"""<html>

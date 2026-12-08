@@ -175,8 +175,9 @@ def _map_twitter_to_open_graph(key: str) -> str | None:
     return "og" + key[7:]
 
 
-# Image formats which clients can safely display inline, matching the images in
-# synapse.media._base.INLINE_CONTENT_TYPES. Notably excludes SVG and ICO.
+# Image formats which clients can safely display: the images in
+# synapse.media._base.INLINE_CONTENT_TYPES, plus ICO as most favicons are ICO
+# files. SVG is excluded as it can contain scripts.
 SITE_LOGO_CONTENT_TYPES = {
     "image/jpeg",
     "image/gif",
@@ -184,6 +185,8 @@ SITE_LOGO_CONTENT_TYPES = {
     "image/apng",
     "image/webp",
     "image/avif",
+    "image/x-icon",
+    "image/vnd.microsoft.icon",
 }
 
 # Apple touch icons rarely declare their size, but are 180x180 by convention.
