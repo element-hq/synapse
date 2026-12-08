@@ -24,7 +24,7 @@ from synapse.server import HomeServer
 from synapse.types import UserID, create_requester
 from synapse.util.clock import Clock
 
-from tests.rest.client.sliding_sync.test_sliding_sync import SlidingSyncBase
+from tests.rest.client.legacy_sliding_sync.test_sliding_sync import SlidingSyncBase
 from tests.unittest import override_config
 
 logger = logging.getLogger(__name__)

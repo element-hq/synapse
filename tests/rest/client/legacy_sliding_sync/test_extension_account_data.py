@@ -26,7 +26,7 @@ from synapse.server import HomeServer
 from synapse.types import StreamKeyType
 from synapse.util.clock import Clock
 
-from tests.rest.client.sliding_sync.test_sliding_sync import SlidingSyncBase
+from tests.rest.client.legacy_sliding_sync.test_sliding_sync import SlidingSyncBase
 from tests.server import TimedOutException
 
 logger = logging.getLogger(__name__)

@@ -27,7 +27,7 @@ from synapse.types.handlers.sliding_sync import StateValues
 from synapse.util.clock import Clock
 from synapse.util.duration import Duration
 
-from tests.rest.client.sliding_sync.test_sliding_sync import SlidingSyncBase
+from tests.rest.client.legacy_sliding_sync.test_sliding_sync import SlidingSyncBase
 from tests.server import TimedOutException
 from tests.unittest import override_config
 

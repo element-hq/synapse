@@ -27,7 +27,7 @@ from synapse.storage.databases.main.events import DeltaState, SlidingSyncTableCh
 from synapse.util.clock import Clock
 from synapse.util.duration import Duration
 
-from tests.rest.client.sliding_sync.test_sliding_sync import SlidingSyncBase
+from tests.rest.client.legacy_sliding_sync.test_sliding_sync import SlidingSyncBase
 from tests.server import TimedOutException
 from tests.test_utils.event_injection import mark_event_as_partial_state
 

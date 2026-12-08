@@ -25,7 +25,7 @@ from synapse.rest.client import login, receipts, room, sync
 from synapse.server import HomeServer
 from synapse.util.clock import Clock
 
-from tests.rest.client.sliding_sync.test_sliding_sync import SlidingSyncBase
+from tests.rest.client.legacy_sliding_sync.test_sliding_sync import SlidingSyncBase
 
 logger = logging.getLogger(__name__)
 
