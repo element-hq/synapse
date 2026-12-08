@@ -1476,12 +1476,12 @@ class SlidingSyncHandler:
 
         # Record the `room_sync_config` if we're `ignore_timeline_bound` (which means
         # that the `timeline_limit` has increased)
-        unstable_expanded_timeline = False
+        expanded_timeline = False
         if ignore_timeline_bound:
             # FIXME: We signal the fact that we're sending down more events to
-            # the client by setting `unstable_expanded_timeline` to true (see
+            # the client by setting `expanded_timeline` to true (see
             # "XXX: Odd behavior" above).
-            unstable_expanded_timeline = True
+            expanded_timeline = True
 
             new_connection_state.room_configs[room_id] = RoomSyncConfig(
                 timeline_limit=room_sync_config.timeline_limit,
@@ -1544,7 +1544,7 @@ class SlidingSyncHandler:
             stripped_state=stripped_state,
             prev_batch=prev_batch_token,
             limited=limited,
-            unstable_expanded_timeline=unstable_expanded_timeline,
+            expanded_timeline=expanded_timeline,
             num_live=num_live,
             bump_stamp=bump_stamp,
             joined_count=joined_count,
