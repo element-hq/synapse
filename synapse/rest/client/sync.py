@@ -1091,13 +1091,7 @@ class SlidingSyncRestServlet(RestServlet):
                 room_result.stripped_state is not None
                 and len(room_result.stripped_state) > 0
             ):
-                # TODO: `knocked_state` but that isn't specced yet.
-                #
-                # TODO: Instead of adding `knocked_state`, it would be good to rename
-                # this to `stripped_state` so it can be shared between invite and knock
-                # rooms, see
-                # https://github.com/matrix-org/matrix-spec-proposals/pull/3575#discussion_r1117629919
-                serialized_rooms[room_id]["invite_state"] = room_result.stripped_state
+                serialized_rooms[room_id]["stripped_state"] = room_result.stripped_state
 
         return serialized_rooms
 
