@@ -265,9 +265,6 @@ class SlidingSyncBody(RequestBodyModel):
                     filter out spaces from the room list. If a type is in both `room_types`
                     and `not_room_types`, then `not_room_types` wins and they are not included
                     in the result.
-                room_name_like: Filter the room name. Case-insensitive partial matching
-                    e.g 'foo' matches 'abFooab'. The term 'like' is inspired by SQL 'LIKE',
-                    and the text here is similar to '%foo%'.
                 tags: Filter the room based on its room tags. If multiple tags are
                     present, a room can have any one of the listed tags (OR'd).
                 not_tags: Filter the room based on its room tags. Takes priority over
@@ -283,7 +280,6 @@ class SlidingSyncBody(RequestBodyModel):
             is_invite: StrictBool | AbsentType = Absent
             room_types: list[StrictStr | None] | AbsentType = Absent
             not_room_types: list[StrictStr | None] | AbsentType = Absent
-            room_name_like: StrictStr | AbsentType = Absent
             tags: list[StrictStr] | AbsentType = Absent
             not_tags: list[StrictStr] | AbsentType = Absent
 
@@ -643,9 +639,8 @@ class LegacySlidingSyncBody(RequestBodyModel):
                     filter out spaces from the room list. If a type is in both `room_types`
                     and `not_room_types`, then `not_room_types` wins and they are not included
                     in the result.
-                room_name_like: Filter the room name. Case-insensitive partial matching
-                    e.g 'foo' matches 'abFooab'. The term 'like' is inspired by SQL 'LIKE',
-                    and the text here is similar to '%foo%'.
+                room_name_like: Synapse never implemented this filter.
+                    It is ignored.
                 tags: Filter the room based on its room tags. If multiple tags are
                     present, a room can have any one of the listed tags (OR'd).
                 not_tags: Filter the room based on its room tags. Takes priority over
@@ -663,7 +658,6 @@ class LegacySlidingSyncBody(RequestBodyModel):
                     is_invite=_none_to_absent(self.is_invite),
                     room_types=_none_to_absent(self.room_types),
                     not_room_types=_none_to_absent(self.not_room_types),
-                    room_name_like=_none_to_absent(self.room_name_like),
                     tags=_none_to_absent(self.tags),
                     not_tags=_none_to_absent(self.not_tags),
                 )
