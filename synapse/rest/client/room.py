@@ -1015,7 +1015,7 @@ class RoomMessageListRestServlet(RestServlet):
 
         requester = await self.auth.get_user_by_req(request, allow_guest=True)
         pagination_config = await PaginationConfig.from_request(
-            self.store, request, default_limit=10
+            self.store, request, default_limit=10, allow_v4_sync_pos=True
         )
         # Twisted will have processed the args by now.
         assert request.args is not None

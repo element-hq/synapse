@@ -27,7 +27,7 @@ from synapse.api.errors import SynapseError
 from synapse.http.servlet import parse_enum, parse_integer, parse_string
 from synapse.http.site import SynapseRequest
 from synapse.storage.databases.main import DataStore
-from synapse.types import StreamToken
+from synapse.types import SlidingSyncStreamToken, StreamToken
 
 logger = logging.getLogger(__name__)
 
@@ -51,8 +51,26 @@ class PaginationConfig:
         request: SynapseRequest,
         default_limit: int,
         default_dir: Direction = Direction.FORWARDS,
+        allow_v4_sync_pos: bool = False,
     ) -> "PaginationConfig":
+        """
+        Args:
+            allow_v4_sync_pos:
+                Whether to also accept a v4 (Sliding) Sync `pos` as the `from` or `to` token.
+        """
         direction = parse_enum(request, "dir", Direction, default=default_dir)
+
+        async def parse_token(tok_str: str) -> StreamToken:
+            # v4 (Sliding) Sync `pos` tokens are of the form
+            # `<connection_position>/<stream_token>`, whereas stream tokens
+            # never contain a `/`.
+            if allow_v4_sync_pos and "/" in tok_str:
+                sliding_sync_token = await SlidingSyncStreamToken.from_string(
+                    store, tok_str
+                )
+                return sliding_sync_token.stream_token
+
+            return await StreamToken.from_string(store, tok_str)
 
         from_tok_str = parse_string(request, "from")
         to_tok_str = parse_string(request, "to")
@@ -62,14 +80,14 @@ class PaginationConfig:
             if from_tok_str == "END":
                 from_tok = None  # For backwards compat.
             elif from_tok_str:
-                from_tok = await StreamToken.from_string(store, from_tok_str)
+                from_tok = await parse_token(from_tok_str)
         except Exception:
             raise SynapseError(400, "'from' parameter is invalid")
 
         try:
             to_tok = None
             if to_tok_str:
-                to_tok = await StreamToken.from_string(store, to_tok_str)
+                to_tok = await parse_token(to_tok_str)
         except Exception:
             raise SynapseError(400, "'to' parameter is invalid")
 

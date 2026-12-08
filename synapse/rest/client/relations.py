@@ -67,7 +67,11 @@ class RelationPaginationServlet(RestServlet):
         requester = await self.auth.get_user_by_req(request, allow_guest=True)
 
         pagination_config = await PaginationConfig.from_request(
-            self._store, request, default_limit=5, default_dir=Direction.BACKWARDS
+            self._store,
+            request,
+            default_limit=5,
+            default_dir=Direction.BACKWARDS,
+            allow_v4_sync_pos=True,
         )
         recurse = parse_boolean(request, "recurse", default=False) or parse_boolean(
             request, "org.matrix.msc3981.recurse", default=False
