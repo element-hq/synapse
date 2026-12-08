@@ -171,10 +171,6 @@ class SlidingSyncResult:
                 own user ID. (same as sync `v2 m.joined_member_count`)
             invited_count: The number of users with membership of invite. (same as sync v2
                 `m.invited_member_count`)
-            notification_count: The total number of unread notifications for this room. (same
-                as sync v2)
-            highlight_count: The number of unread notifications for this room with the highlight
-                flag set. (same as sync v2)
         """
 
         @attr.s(slots=True, frozen=True, auto_attribs=True)
@@ -206,8 +202,6 @@ class SlidingSyncResult:
         bump_stamp: int | None
         joined_count: int | None
         invited_count: int | None
-        notification_count: int
-        highlight_count: int
 
         def __bool__(self) -> bool:
             """Are there any updates that should be returned immediately to

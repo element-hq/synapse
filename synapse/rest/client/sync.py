@@ -812,8 +812,6 @@ class SlidingSyncRestServlet(RestServlet):
                     "prev_batch": "t111_222_333",
                     "joined_count": 41,
                     "invited_count": 1,
-                    "notification_count": 1,
-                    "highlight_count": 0,
                     "num_live": 2"
                 },
                 // rooms from list
@@ -838,8 +836,6 @@ class SlidingSyncRestServlet(RestServlet):
                     "prev_batch": "t111_222_333",
                     "joined_count": 4,
                     "invited_count": 0,
-                    "notification_count": 54,
-                    "highlight_count": 3,
                     "num_live": 1,
                 },
                  // ... 99 more items
@@ -995,10 +991,7 @@ class SlidingSyncRestServlet(RestServlet):
             if not room_result:
                 continue
 
-            serialized_rooms[room_id] = {
-                "notification_count": room_result.notification_count,
-                "highlight_count": room_result.highlight_count,
-            }
+            serialized_rooms[room_id] = {}
 
             if room_result.bump_stamp is not None:
                 serialized_rooms[room_id]["bump_stamp"] = room_result.bump_stamp
@@ -1581,8 +1574,10 @@ class LegacySlidingSyncRestServlet(RestServlet):
                 continue
 
             serialized_rooms[room_id] = {
-                "notification_count": room_result.notification_count,
-                "highlight_count": room_result.highlight_count,
+                # These are just dummy values, kept for compatibility with clients
+                # of the old draft of MSC4186.
+                "notification_count": 0,
+                "highlight_count": 0,
             }
 
             if room_result.bump_stamp is not None:

@@ -1549,11 +1549,6 @@ class SlidingSyncHandler:
             bump_stamp=bump_stamp,
             joined_count=joined_count,
             invited_count=invited_count,
-            # TODO: These are just dummy values. We could potentially just remove these
-            # since notifications can only really be done correctly on the client anyway
-            # (encrypted rooms).
-            notification_count=0,
-            highlight_count=0,
         )
 
     @trace
