@@ -160,6 +160,7 @@ class SlidingSyncBody(RequestBodyModel):
             permalink or by refreshing a webapp currently viewing a specific room. The
             sliding window API alone is insufficient for this use case because there's
             no way to say "please track this room explicitly".
+            Maximum number of subscriptions: 100.
         extensions: Extensions API. A map of extension key to extension config.
     """
 
@@ -489,6 +490,17 @@ class SlidingSyncBody(RequestBodyModel):
         assert len(value) <= 100, f"Max lists: 100 but saw {len(value)}"
         return value
 
+    @field_validator("room_subscriptions")
+    @classmethod
+    def room_subscriptions_length_check(
+        cls, value: dict[str, RoomSubscription]
+    ) -> dict[str, RoomSubscription]:
+        if len(value) > 100:
+            raise ValueError(
+                f"Maximum number of room subscriptions exceeded: {len(value)} > 100"
+            )
+        return value
+
 
 class LegacySlidingSyncBody(RequestBodyModel):
     """
@@ -516,6 +528,9 @@ class LegacySlidingSyncBody(RequestBodyModel):
     """
 
     def convert(self, *, pos: str | AbsentType, timeout: int) -> SlidingSyncBody:
+        # Use `model_construct` to skip validation: the legacy API shouldn't be
+        # subject to constraints added to the v4 API (e.g. the limit on the
+        # number of room subscriptions).
         return SlidingSyncBody.model_construct(
             pos=pos,
             timeout=timeout,
