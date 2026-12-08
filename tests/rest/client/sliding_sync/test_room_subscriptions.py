@@ -101,7 +101,7 @@ class SlidingSyncRoomSubscriptionsTestCase(SlidingSyncBase):
             },
             exact=True,
         )
-        self.assertIsNone(response_body["rooms"][room_id1].get("invite_state"))
+        self.assertIsNone(response_body["rooms"][room_id1].get("stripped_state"))
 
         # We should see some events
         self.assertEqual(
@@ -304,7 +304,7 @@ class SlidingSyncRoomSubscriptionsTestCase(SlidingSyncBase):
             },
             exact=True,
         )
-        self.assertIsNone(response_body["rooms"][room_id1].get("invite_state"))
+        self.assertIsNone(response_body["rooms"][room_id1].get("stripped_state"))
 
         # We should see some before we left (nothing after)
         self.assertEqual(
