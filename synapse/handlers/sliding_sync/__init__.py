@@ -1591,8 +1591,7 @@ class SlidingSyncHandler:
             The sticky events to return, ordered by the sticky events stream.
         """
 
-        # The room is only in scope when the extension is enabled with a
-        # non-zero `limit`.
+        # The room is only in scope when the extension is enabled.
         sticky_events_request = sync_config.extensions.sticky_events
         assert sticky_events_request is not Absent
 

@@ -35,7 +35,11 @@ from pydantic import (
 from typing_extensions import Annotated, Self
 
 from synapse.api.constants import SlidingSync, StickyEvent
-from synapse.types import Absent, AbsentType, NonNegativeStrictInt
+from synapse.types import (
+    Absent,
+    AbsentType,
+    PositiveStrictInt,
+)
 from synapse.types.rest import RequestBodyModel
 from synapse.util.threepids import validate_email
 
@@ -322,7 +326,7 @@ class SlidingSyncBody(RequestBodyModel):
             """
 
             enabled: StrictBool = False
-            limit: StrictInt = 100
+            limit: PositiveStrictInt = 100
             since: StrictStr | AbsentType = Absent
 
             @field_validator("since")
@@ -414,7 +418,7 @@ class SlidingSyncBody(RequestBodyModel):
             """
 
             enabled: StrictBool = False
-            limit: StrictInt = 100
+            limit: PositiveStrictInt = 100
 
         class StickyEventsExtension(RequestBodyModel):
             """The Sticky Events extension (MSC4354 / MSC4480)
@@ -430,9 +434,7 @@ class SlidingSyncBody(RequestBodyModel):
             """
 
             enabled: StrictBool = False
-            limit: NonNegativeStrictInt = (
-                StickyEvent.MAX_EVENTS_PER_ROOM_IN_SLIDING_SYNC
-            )
+            limit: PositiveStrictInt = StickyEvent.MAX_EVENTS_PER_ROOM_IN_SLIDING_SYNC
             # Process all lists defined in the Sliding Window API. (This is the default.)
             lists: list[StrictStr] = [SlidingSync.EXTENSION_WILDCARD]
             # Process all room subscriptions defined in the Room Subscription API. (This is the default.)
@@ -794,7 +796,7 @@ class LegacySlidingSyncBody(RequestBodyModel):
             """
 
             enabled: StrictBool | None = False
-            limit: StrictInt = 100
+            limit: PositiveStrictInt = 100
             since: StrictStr | None = None
 
             @field_validator("since")
@@ -884,7 +886,7 @@ class LegacySlidingSyncBody(RequestBodyModel):
             """
 
             enabled: StrictBool = False
-            limit: StrictInt = 100
+            limit: PositiveStrictInt = 100
 
         class StickyEventsExtension(RequestBodyModel):
             """The Sticky Events extension (MSC4354 / MSC4480)
@@ -900,9 +902,7 @@ class LegacySlidingSyncBody(RequestBodyModel):
             """
 
             enabled: StrictBool = False
-            limit: NonNegativeStrictInt = (
-                StickyEvent.MAX_EVENTS_PER_ROOM_IN_SLIDING_SYNC
-            )
+            limit: PositiveStrictInt = StickyEvent.MAX_EVENTS_PER_ROOM_IN_SLIDING_SYNC
             # Process all lists defined in the Sliding Window API. (This is the default.)
             lists: list[StrictStr] = [SlidingSync.EXTENSION_WILDCARD]
             # Process all room subscriptions defined in the Room Subscription API. (This is the default.)

@@ -936,13 +936,7 @@ class SlidingSyncRoomLists:
             return _EMPTY_STICKY_EVENTS_SCOPE
 
         sticky_events_request = sync_config.extensions.sticky_events
-        if (
-            sticky_events_request is Absent
-            or not sticky_events_request.enabled
-            # A `limit` of 0 means there is nothing to fetch, so treat the rooms as
-            # out of scope (which keeps track of what we aren't sending).
-            or sticky_events_request.limit <= 0
-        ):
+        if sticky_events_request is Absent or not sticky_events_request.enabled:
             return _EMPTY_STICKY_EVENTS_SCOPE
 
         return _StickyEventsScope(
