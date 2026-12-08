@@ -321,19 +321,21 @@ class SlidingSyncBody(RequestBodyModel):
                 since: The `next_batch` from the previous sync response
             """
 
-            enabled: StrictBool | None = False
+            enabled: StrictBool = False
             limit: StrictInt = 100
-            since: StrictStr | None = None
+            since: StrictStr | AbsentType = Absent
 
             @field_validator("since")
             @classmethod
-            def since_token_check(cls, value: StrictStr | None) -> StrictStr | None:
+            def since_token_check(
+                cls, value: StrictStr | AbsentType
+            ) -> StrictStr | AbsentType:
+                if value is Absent:
+                    return value
+
                 # `since` comes in as an opaque string token but we know that it's just
                 # an integer representing the position in the device inbox stream. We
                 # want to pre-validate it to make sure it works fine in downstream code.
-                if value is None:
-                    return value
-
                 try:
                     int(value)
                 except ValueError:
@@ -448,13 +450,13 @@ class SlidingSyncBody(RequestBodyModel):
             # Optionally filter on specific fields
             fields: list[StrictStr] | AbsentType = Absent
 
-        to_device: ToDeviceExtension | None = None
-        e2ee: E2eeExtension | None = None
-        account_data: AccountDataExtension | None = None
-        receipts: ReceiptsExtension | None = None
-        typing: TypingExtension | None = None
-        thread_subscriptions: ThreadSubscriptionsExtension | None = Field(
-            None, alias="io.element.msc4308.thread_subscriptions"
+        to_device: ToDeviceExtension | AbsentType = Absent
+        e2ee: E2eeExtension | AbsentType = Absent
+        account_data: AccountDataExtension | AbsentType = Absent
+        receipts: ReceiptsExtension | AbsentType = Absent
+        typing: TypingExtension | AbsentType = Absent
+        thread_subscriptions: ThreadSubscriptionsExtension | AbsentType = Field(
+            Absent, alias="io.element.msc4308.thread_subscriptions"
         )
         sticky_events: StickyEventsExtension | AbsentType = Field(
             Absent, alias="org.matrix.msc4354.sticky_events"
@@ -472,7 +474,7 @@ class SlidingSyncBody(RequestBodyModel):
         SlidingSyncList,
     ] = {}
     room_subscriptions: dict[StrictStr, RoomSubscription] = {}
-    extensions: Extensions | None = None
+    extensions: Extensions = Field(default_factory=Extensions)
 
     @field_validator("lists")
     @classmethod
@@ -522,7 +524,9 @@ class LegacySlidingSyncBody(RequestBodyModel):
                 ).items()
             },
             extensions=(
-                self.extensions.convert() if self.extensions is not None else None
+                self.extensions.convert()
+                if self.extensions is not None
+                else SlidingSyncBody.Extensions()
             ),
         )
 
@@ -711,19 +715,19 @@ class LegacySlidingSyncBody(RequestBodyModel):
             return SlidingSyncBody.Extensions.model_construct(
                 to_device=(
                     SlidingSyncBody.Extensions.ToDeviceExtension.model_construct(
-                        enabled=self.to_device.enabled,
+                        enabled=bool(self.to_device.enabled),
                         limit=self.to_device.limit,
-                        since=self.to_device.since,
+                        since=_none_to_absent(self.to_device.since),
                     )
                     if self.to_device is not None
-                    else None
+                    else Absent
                 ),
                 e2ee=(
                     SlidingSyncBody.Extensions.E2eeExtension.model_construct(
                         enabled=self.e2ee.enabled,
                     )
                     if self.e2ee is not None
-                    else None
+                    else Absent
                 ),
                 account_data=(
                     SlidingSyncBody.Extensions.AccountDataExtension.model_construct(
@@ -732,7 +736,7 @@ class LegacySlidingSyncBody(RequestBodyModel):
                         rooms=self.account_data.rooms,
                     )
                     if self.account_data is not None
-                    else None
+                    else Absent
                 ),
                 receipts=(
                     SlidingSyncBody.Extensions.ReceiptsExtension.model_construct(
@@ -741,7 +745,7 @@ class LegacySlidingSyncBody(RequestBodyModel):
                         rooms=self.receipts.rooms,
                     )
                     if self.receipts is not None
-                    else None
+                    else Absent
                 ),
                 typing=(
                     SlidingSyncBody.Extensions.TypingExtension.model_construct(
@@ -750,7 +754,7 @@ class LegacySlidingSyncBody(RequestBodyModel):
                         rooms=self.typing.rooms,
                     )
                     if self.typing is not None
-                    else None
+                    else Absent
                 ),
                 thread_subscriptions=(
                     SlidingSyncBody.Extensions.ThreadSubscriptionsExtension.model_construct(
@@ -758,7 +762,7 @@ class LegacySlidingSyncBody(RequestBodyModel):
                         limit=self.thread_subscriptions.limit,
                     )
                     if self.thread_subscriptions is not None
-                    else None
+                    else Absent
                 ),
                 sticky_events=(
                     SlidingSyncBody.Extensions.StickyEventsExtension.model_construct(

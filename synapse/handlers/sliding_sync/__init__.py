@@ -1593,7 +1593,6 @@ class SlidingSyncHandler:
 
         # The room is only in scope when the extension is enabled with a
         # non-zero `limit`.
-        assert sync_config.extensions is not None
         sticky_events_request = sync_config.extensions.sticky_events
         assert sticky_events_request is not Absent
 

@@ -932,7 +932,7 @@ class SlidingSyncRoomLists:
         """Get the lists/room subscriptions in scope for the sticky events extension
         (see `RoomSyncConfig.sticky_events`).
         """
-        if not self._enable_sticky_events or sync_config.extensions is None:
+        if not self._enable_sticky_events:
             return _EMPTY_STICKY_EVENTS_SCOPE
 
         sticky_events_request = sync_config.extensions.sticky_events
