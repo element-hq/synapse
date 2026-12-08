@@ -1470,7 +1470,7 @@ class LegacySlidingSyncRestServlet(RestServlet):
         # in.
         body = parse_and_validate_json_object_from_request(
             request, LegacySlidingSyncBody
-        )
+        ).convert()
 
         # Tag and log useful data to differentiate requests.
         set_tag(

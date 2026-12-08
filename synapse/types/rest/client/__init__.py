@@ -500,6 +500,30 @@ class LegacySlidingSyncBody(RequestBodyModel):
         extensions: Extensions API. A map of extension key to extension config.
     """
 
+    def convert(self) -> SlidingSyncBody:
+        return SlidingSyncBody.model_construct(
+            conn_id=self.conn_id,
+            lists=(
+                {
+                    list_key: sliding_sync_list.convert()
+                    for list_key, sliding_sync_list in self.lists.items()
+                }
+                if self.lists is not None
+                else None
+            ),
+            room_subscriptions=(
+                {
+                    room_id: room_subscription.convert()
+                    for room_id, room_subscription in self.room_subscriptions.items()
+                }
+                if self.room_subscriptions is not None
+                else None
+            ),
+            extensions=(
+                self.extensions.convert() if self.extensions is not None else None
+            ),
+        )
+
     class CommonRoomParameters(RequestBodyModel):
         """
         Common parameters shared between the sliding window and room subscription APIs.
@@ -568,6 +592,15 @@ class LegacySlidingSyncBody(RequestBodyModel):
             filters: Filters to apply to the list before sorting.
         """
 
+        def convert(self) -> SlidingSyncBody.SlidingSyncList:
+            return SlidingSyncBody.SlidingSyncList.model_construct(
+                required_state=self.required_state,
+                timeline_limit=self.timeline_limit,
+                ranges=self.ranges,
+                slow_get_all_rooms=self.slow_get_all_rooms,
+                filters=self.filters.convert() if self.filters is not None else None,
+            )
+
         class Filters(RequestBodyModel):
             """
             All fields are applied with AND operators, hence if `is_dm: True` and
@@ -616,6 +649,19 @@ class LegacySlidingSyncBody(RequestBodyModel):
                     list of favourite rooms again.
             """
 
+            def convert(self) -> SlidingSyncBody.SlidingSyncList.Filters:
+                return SlidingSyncBody.SlidingSyncList.Filters.model_construct(
+                    is_dm=self.is_dm,
+                    spaces=self.spaces,
+                    is_encrypted=self.is_encrypted,
+                    is_invite=self.is_invite,
+                    room_types=self.room_types,
+                    not_room_types=self.not_room_types,
+                    room_name_like=self.room_name_like,
+                    tags=self.tags,
+                    not_tags=self.not_tags,
+                )
+
             is_dm: StrictBool | None = None
             spaces: list[StrictStr] | None = None
             is_encrypted: StrictBool | None = None
@@ -642,7 +688,11 @@ class LegacySlidingSyncBody(RequestBodyModel):
         filters: Filters | None = None
 
     class RoomSubscription(CommonRoomParameters):
-        pass
+        def convert(self) -> SlidingSyncBody.RoomSubscription:
+            return SlidingSyncBody.RoomSubscription.model_construct(
+                required_state=self.required_state,
+                timeline_limit=self.timeline_limit,
+            )
 
     class Extensions(RequestBodyModel):
         """The extensions section of the request.
@@ -652,6 +702,79 @@ class LegacySlidingSyncBody(RequestBodyModel):
         compatibility between clients and servers is broken when a newer client tries to
         communicate with an older server).
         """
+
+        def convert(self) -> SlidingSyncBody.Extensions:
+            return SlidingSyncBody.Extensions.model_construct(
+                to_device=(
+                    SlidingSyncBody.Extensions.ToDeviceExtension.model_construct(
+                        enabled=self.to_device.enabled,
+                        limit=self.to_device.limit,
+                        since=self.to_device.since,
+                    )
+                    if self.to_device is not None
+                    else None
+                ),
+                e2ee=(
+                    SlidingSyncBody.Extensions.E2eeExtension.model_construct(
+                        enabled=self.e2ee.enabled,
+                    )
+                    if self.e2ee is not None
+                    else None
+                ),
+                account_data=(
+                    SlidingSyncBody.Extensions.AccountDataExtension.model_construct(
+                        enabled=self.account_data.enabled,
+                        lists=self.account_data.lists,
+                        rooms=self.account_data.rooms,
+                    )
+                    if self.account_data is not None
+                    else None
+                ),
+                receipts=(
+                    SlidingSyncBody.Extensions.ReceiptsExtension.model_construct(
+                        enabled=self.receipts.enabled,
+                        lists=self.receipts.lists,
+                        rooms=self.receipts.rooms,
+                    )
+                    if self.receipts is not None
+                    else None
+                ),
+                typing=(
+                    SlidingSyncBody.Extensions.TypingExtension.model_construct(
+                        enabled=self.typing.enabled,
+                        lists=self.typing.lists,
+                        rooms=self.typing.rooms,
+                    )
+                    if self.typing is not None
+                    else None
+                ),
+                thread_subscriptions=(
+                    SlidingSyncBody.Extensions.ThreadSubscriptionsExtension.model_construct(
+                        enabled=self.thread_subscriptions.enabled,
+                        limit=self.thread_subscriptions.limit,
+                    )
+                    if self.thread_subscriptions is not None
+                    else None
+                ),
+                sticky_events=(
+                    SlidingSyncBody.Extensions.StickyEventsExtension.model_construct(
+                        enabled=self.sticky_events.enabled,
+                        limit=self.sticky_events.limit,
+                        lists=self.sticky_events.lists,
+                        rooms=self.sticky_events.rooms,
+                    )
+                    if self.sticky_events is not Absent
+                    else Absent
+                ),
+                profiles=(
+                    SlidingSyncBody.Extensions.ProfilesExtension.model_construct(
+                        enabled=self.profiles.enabled,
+                        fields=self.profiles.fields,
+                    )
+                    if self.profiles is not Absent
+                    else Absent
+                ),
+            )
 
         class ToDeviceExtension(RequestBodyModel):
             """The to-device extension (MSC3885)
