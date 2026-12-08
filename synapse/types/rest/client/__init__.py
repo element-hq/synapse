@@ -460,6 +460,16 @@ class SlidingSyncBody(RequestBodyModel):
             Absent, alias="org.matrix.msc4262.profiles"
         )
 
+    pos: StrictStr | AbsentType = Absent
+    """
+    Omitted if this is the first request of a connection (initial sync). Otherwise, the `pos` token from the previous call to `/sync`
+    """
+
+    timeout: StrictInt = 0
+    """
+    How long to wait for new events in milliseconds. If omitted (or set to 0) the response is always returned immediately, even if there are no changes. Ignored when no `pos` is set.
+    """
+
     # This defaulting to empty string is slightly out of spec (or rather: spec is ambiguous about
     # whether empty string and absent field should be distinguished),
     # but it's what Synapse has always done and it probably won't cause any problems.
@@ -505,8 +515,10 @@ class LegacySlidingSyncBody(RequestBodyModel):
         extensions: Extensions API. A map of extension key to extension config.
     """
 
-    def convert(self) -> SlidingSyncBody:
+    def convert(self, *, pos: str | AbsentType, timeout: int) -> SlidingSyncBody:
         return SlidingSyncBody.model_construct(
+            pos=pos,
+            timeout=timeout,
             conn_id=self.conn_id or "",
             lists={
                 list_key: sliding_sync_list.convert()
