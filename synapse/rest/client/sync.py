@@ -71,7 +71,7 @@ from synapse.types import (
     SlidingSyncStreamToken,
     StreamToken,
 )
-from synapse.types.rest.client import SlidingSyncBody
+from synapse.types.rest.client import LegacySlidingSyncBody, SlidingSyncBody
 from synapse.util.caches.lrucache import LruCache
 from synapse.util.cancellation import cancellable
 from synapse.util.json import json_decoder
@@ -1468,7 +1468,9 @@ class LegacySlidingSyncRestServlet(RestServlet):
         # maybe some filters like sync v2  where they are built up once and referenced
         # by filter ID. For now, we will just prototype with always passing everything
         # in.
-        body = parse_and_validate_json_object_from_request(request, SlidingSyncBody)
+        body = parse_and_validate_json_object_from_request(
+            request, LegacySlidingSyncBody
+        )
 
         # Tag and log useful data to differentiate requests.
         set_tag(
