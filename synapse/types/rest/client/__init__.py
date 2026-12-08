@@ -195,8 +195,6 @@ class SlidingSyncBody(RequestBodyModel):
             ranges: Sliding window ranges. If this field is missing, no sliding window
                 is used and all rooms are returned in this list. Integers are
                 *inclusive*.
-            slow_get_all_rooms: Just get all rooms (for clients that don't want to deal with
-                sliding windows). When true, the `ranges` field is ignored.
             required_state: Required state for each room returned. An array of event
                 type and state key tuples. Elements in this array are ORd together to
                 produce the final set of state events to return.
@@ -301,7 +299,6 @@ class SlidingSyncBody(RequestBodyModel):
             ]
             | AbsentType
         ) = Absent
-        slow_get_all_rooms: StrictBool = False
         filters: Filters | AbsentType = Absent
 
     class RoomSubscription(CommonRoomParameters):
@@ -605,7 +602,6 @@ class LegacySlidingSyncBody(RequestBodyModel):
                 required_state=self.required_state,
                 timeline_limit=self.timeline_limit,
                 ranges=_none_to_absent(self.ranges),
-                slow_get_all_rooms=bool(self.slow_get_all_rooms),
                 filters=(
                     self.filters.convert() if self.filters is not None else Absent
                 ),
