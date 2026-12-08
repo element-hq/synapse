@@ -964,7 +964,7 @@ class SlidingSyncRestServlet(RestServlet):
         if serialized_lists:
             response["lists"] = serialized_lists
         response["rooms"] = await self.encode_rooms(
-            requester, sliding_sync_result.rooms
+            requester, sliding_sync_result.rooms, sliding_sync_result.lists
         )
         response["extensions"] = await self.encode_extensions(
             requester, sliding_sync_result.extensions, sliding_sync_result.rooms
@@ -999,8 +999,17 @@ class SlidingSyncRestServlet(RestServlet):
         self,
         requester: Requester,
         rooms: dict[str, SlidingSyncResult.RoomResult],
+        lists: Mapping[str, SlidingSyncResult.SlidingWindowList],
     ) -> JsonDict:
         time_now = self.clock.time_msec()
+
+        # Map from room ID to the names of the lists that the room is in
+        room_id_to_list_names: dict[str, list[str]] = defaultdict(list)
+        for list_name, list_result in lists.items():
+            for room_id in {
+                room_id for op in list_result.ops for room_id in op.room_ids
+            }:
+                room_id_to_list_names[room_id].append(list_name)
 
         serialize_options = await self.event_serializer.create_config(
             event_format=EventFormat.ClientV2WithoutRoomId,
@@ -1052,6 +1061,10 @@ class SlidingSyncRestServlet(RestServlet):
                 serialized_rooms[room_id]["initial"] = room_result.initial
 
             serialized_rooms[room_id]["membership"] = room_result.membership
+
+            if room_id in room_id_to_list_names:
+                # (omitted if the room is only included due to a room subscription)
+                serialized_rooms[room_id]["lists"] = room_id_to_list_names[room_id]
 
             if room_result.expanded_timeline:
                 serialized_rooms[room_id]["expanded_timeline"] = (
