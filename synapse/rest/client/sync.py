@@ -854,6 +854,13 @@ class SlidingSyncRestServlet(RestServlet):
         self.filtering = hs.get_filtering()
         self.sliding_sync_handler = hs.get_sliding_sync_handler()
         self.event_serializer = hs.get_event_client_serializer()
+        self.presence_handler = hs.get_presence_handler()
+
+        self._presence_per_user_limiter = Ratelimiter(
+            store=self.store,
+            clock=self.clock,
+            cfg=hs.config.ratelimiting.rc_presence_per_user,
+        )
 
     async def on_POST(self, request: SynapseRequest) -> tuple[int, JsonDict]:
         requester = await self.auth.get_user_by_req(request, allow_guest=True)
@@ -906,15 +913,30 @@ class SlidingSyncRestServlet(RestServlet):
             extensions=body.extensions,
         )
 
-        (
-            sliding_sync_results,
-            did_wait,
-        ) = await self.sliding_sync_handler.wait_for_sync_for_user(
-            requester,
-            sync_config,
-            from_token,
-            body.timeout,
+        # ignore the presence update if the ratelimit is exceeded but do not pause the request
+        allowed, _ = await self._presence_per_user_limiter.can_do_action(requester)
+        if not allowed:
+            affect_presence = False
+            logger.debug("User set_presence ratelimit exceeded; ignoring it.")
+        else:
+            affect_presence = body.set_presence != PresenceState.OFFLINE
+
+        context = await self.presence_handler.user_syncing(
+            user.to_string(),
+            requester.device_id,
+            affect_presence=affect_presence,
+            presence_state=body.set_presence,
         )
+        with context:
+            (
+                sliding_sync_results,
+                did_wait,
+            ) = await self.sliding_sync_handler.wait_for_sync_for_user(
+                requester,
+                sync_config,
+                from_token,
+                body.timeout,
+            )
         # Knowing whether we waited is useful in traces to filter out long-running
         # requests where we were just waiting.
         set_tag("sliding_sync.did_wait", str(did_wait))
