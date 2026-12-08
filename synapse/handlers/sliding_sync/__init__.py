@@ -48,6 +48,7 @@ from synapse.storage.roommember import (
 )
 from synapse.types import (
     Absent,
+    AbsentType,
     JsonDict,
     MutableStateMap,
     PersistedEventPosition,
@@ -968,7 +969,7 @@ class SlidingSyncHandler:
         # TODO: Should we also check for `EventTypes.CanonicalAlias`
         # (`m.room.canonical_alias`) as a fallback for the room name? see
         # https://github.com/matrix-org/matrix-spec-proposals/pull/4186/changes#r2860107511
-        room_name: str | None = None
+        room_name: str | None | AbsentType = Absent
         if initial or name_changed:
             # Check whether the room has a name set
             name_states = await self.get_current_state_at(
@@ -981,8 +982,12 @@ class SlidingSyncHandler:
             if name_event is not None:
                 name_event_content: StrictJsonMapping = name_event.content
                 unchecked_room_name = name_event_content.get("name")
-                if isinstance(unchecked_room_name, str):
+                if isinstance(unchecked_room_name, str) and unchecked_room_name:
                     room_name = unchecked_room_name
+
+            if room_name is Absent and not initial:
+                # The room name has been removed: tell the client with a `null`
+                room_name = None
 
         # We only need the room summary for calculating heroes, however if we do
         # fetch it then we can use it to calculate `joined_count` and
