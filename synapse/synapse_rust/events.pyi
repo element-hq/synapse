@@ -143,6 +143,7 @@ def event_visible_to_server(
     sender: str,
     target_server_name: str,
     history_visibility: str,
+    sticky: bool,
     erased_senders: Mapping[str, bool],
     partial_state_invisible: bool,
     memberships: list[tuple[str, str]],
@@ -153,6 +154,9 @@ def event_visible_to_server(
         sender: The sender of the event.
         target_server_name: The server we want to send the event to.
         history_visibility: The history_visibility value at the event.
+        sticky: Whether the event is an unexpired MSC4354 sticky event that is still sticky.
+            If True, the history visibility check is skipped.
+            Erasure and partial state checks still apply.
         erased_senders: A mapping of users and whether they have requested erasure. If a
             user is not in the map, it is treated as though they haven't requested erasure.
         partial_state_invisible: Whether the event should be treated as invisible due to
@@ -436,6 +440,20 @@ class SerializeEventConfig:
         """Whether MSC4354 (sticky events) is enabled. When ``True``, the
         remaining stickiness TTL is computed and added to ``unsigned``."""
 
+class SerializeEventFilter:
+    """
+    Filters on events applied at serialisation time.
+    """
+
+    def __init__(self, *, sticky_only: bool = False) -> None: ...
+    @property
+    def sticky_only(self) -> bool:
+        """
+        Only serialise events that are sticky and haven't expired.
+        When set, all serialised events are guaranteed to have a `unsigned.sticky_duration_remaining_ms` field
+        (and the field will have a positive value).
+        """
+
 def serialize_events(
     events: list[tuple[Event, str | None]],
     time_now_ms: int,
@@ -444,7 +462,8 @@ def serialize_events(
     bundle_aggregations: Mapping[str, BundledAggregations] | None = None,
     redaction_map: Mapping[str, Event] | None = None,
     unsigned_additions: Mapping[str, JsonDict] | None = None,
-) -> list[JsonDict]:
+    filter: SerializeEventFilter | None = None,
+) -> list[JsonDict | None]:
     """Synchronously serialize a batch of events for clients using pre-fetched data.
 
     All DB/IO must already have been done by the caller; the keyword maps below
@@ -465,6 +484,24 @@ def serialize_events(
 
     Returns:
         The serialized events, in the same order as `events`.
+    """
+
+def serialize_synthetic_event(
+    event: JsonDict, config: SerializeEventConfig
+) -> JsonDict:
+    """Serialize an event that only exists as JSON, such as a synthetic event
+    that is never persisted.
+
+    Only the event format and the field allowlist from `config` apply: there is
+    no stored event to take the age, transaction ID, redaction or bundled
+    aggregations from.
+
+    Args:
+        event: The event's JSON, in federation format.
+        config: The serialization config.
+
+    Returns:
+        The serialized event.
     """
 
 # The standalone `format_event_*` transforms below are a backwards

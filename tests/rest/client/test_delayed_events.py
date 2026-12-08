@@ -14,7 +14,6 @@
 
 """Tests REST events for /delayed_events paths."""
 
-import sqlite3
 from http import HTTPStatus
 from typing import Literal, overload
 from unittest.mock import Mock, patch
@@ -30,7 +29,6 @@ from synapse.api.constants import (
     EventUnsignedContentFields,
     GuestAccess,
     Membership,
-    StickyEvent,
 )
 from synapse.api.errors import Codes, NotFoundError
 from synapse.appservice import ApplicationService
@@ -54,7 +52,6 @@ from tests import unittest
 from tests.replication._base import BaseMultiWorkerStreamTestCase
 from tests.server import FakeChannel, make_request
 from tests.unittest import HomeserverTestCase
-from tests.utils import USE_POSTGRES_FOR_TESTS
 
 _MANAGEMENT_PATH_PREFIX = "/_matrix/client/unstable/org.matrix.msc4140/delayed_events"
 
@@ -63,16 +60,6 @@ _EVENT_TYPE = "com.example.test"
 
 class DelayedEventsUnstableSupportTestCase(HomeserverTestCase):
     servlets = [versions.register_servlets]
-
-    def tearDown(self) -> None:
-        # MemoryReactor doesn't trigger the shutdown phases, and we want the
-        # Tokio thread pool to be stopped
-        # XXX: This logic should probably get moved somewhere else
-        shutdown_triggers = self.reactor.triggers.get("shutdown", {})
-        for phase in ["before", "during", "after"]:
-            triggers = shutdown_triggers.get(phase, [])
-            for callbable, args, kwargs in triggers:
-                callbable(*args, **kwargs)
 
     def test_false_by_default(self) -> None:
         channel = self.make_request("GET", "/_matrix/client/versions")
@@ -1503,27 +1490,12 @@ class DelayedEventsTestCase(DelayedEventsTestCaseBase):
 class DelayedStickyEventsTestCase(DelayedEventsTestCaseBase):
     """Tests scheduling delayed sticky events (MSC4354)."""
 
-    if not USE_POSTGRES_FOR_TESTS and sqlite3.sqlite_version_info < (3, 40, 0):
-        # We need the JSON functionality in SQLite
-        # (the sticky events store refuses to start without it, so this has to be
-        # a class-level skip: the homeserver is built before the test body runs)
-        skip = f"SQLite version is too old to support sticky events: {sqlite3.sqlite_version_info} (See https://github.com/element-hq/synapse/issues/19428)"
-
     def default_config(self) -> JsonDict:
         config = super().default_config()
         config["experimental_features"] = {"msc4354_enabled": True}
         return config
 
-    @parameterized.expand(
-        (
-            (False, True),
-            (True, False),
-            (True, True),
-        )
-    )
-    def test_delayed_sticky_event_is_sent_with_sticky_duration(
-        self, param_in_body: bool, param_in_query: bool
-    ) -> None:
+    def test_delayed_sticky_event_is_sent_with_sticky_duration(self) -> None:
         """Test that the sticky duration given when scheduling a delayed event
         is applied to the event once it is sent."""
         path = self.helper.build_delayed_event_request_path(
@@ -1532,13 +1504,9 @@ class DelayedStickyEventsTestCase(DelayedEventsTestCaseBase):
         )
         body = self.helper.build_delayed_event_request_body(
             delay=Duration(milliseconds=900),
+            sticky_duration=Duration(minutes=1),
             content={"body": "sticky"},
         )
-        sticky_duration = Duration(minutes=1)
-        if param_in_body:
-            body[StickyEvent.REQUEST_PARAM_NAME] = sticky_duration.as_millis()
-        if param_in_query:
-            path += f"?{StickyEvent.REQUEST_PARAM_NAME}={sticky_duration.as_millis()}"
         channel = self.make_request("PUT", path, body, self.user1_access_token)
         self.assertEqual(HTTPStatus.OK, channel.code, channel.result)
         delay_id = channel.json_body.get("delay_id")
@@ -1557,8 +1525,7 @@ class DelayedStickyEventsTestCase(DelayedEventsTestCaseBase):
             event,
         )
 
-    @parameterized.expand((False, True))
-    def test_delayed_sticky_state_event(self, param_in_body: bool) -> None:
+    def test_delayed_sticky_state_event(self) -> None:
         """Test that delayed event requests forbid scheduling a sticky state event."""
         path = self.helper.build_delayed_event_request_path(
             room_id=self.room_id,
@@ -1566,24 +1533,15 @@ class DelayedStickyEventsTestCase(DelayedEventsTestCaseBase):
         )
         body = self.helper.build_delayed_event_request_body(
             delay=Duration(milliseconds=900),
+            sticky_duration=Duration(minutes=1),
             content={"topic": "This is a topic"},
             state_key="",
         )
-        sticky_duration = Duration(minutes=1)
-        if param_in_body:
-            body[StickyEvent.REQUEST_PARAM_NAME] = sticky_duration.as_millis()
-        else:
-            path += f"?{StickyEvent.REQUEST_PARAM_NAME}={sticky_duration.as_millis()}"
         channel = self.make_request("PUT", path, body, self.user1_access_token)
         self.assertEqual(HTTPStatus.BAD_REQUEST, channel.code, channel.result)
         self.assertEqual(Codes.INVALID_PARAM, channel.json_body["errcode"])
 
-    @parameterized.expand(
-        ((Duration(days=1), param_in_body) for param_in_body in (False, True))
-    )
-    def test_delayed_sticky_event_with_extreme_duration(
-        self, sticky_duration: Duration, param_in_body: bool
-    ) -> None:
+    def test_delayed_sticky_event_with_extreme_duration(self) -> None:
         """Test that delayed event requests permit a very long sticky duration.
         (The actual sticky duration is clamped at event send time.)"""
         path = self.helper.build_delayed_event_request_path(
@@ -1592,29 +1550,17 @@ class DelayedStickyEventsTestCase(DelayedEventsTestCaseBase):
         )
         body = self.helper.build_delayed_event_request_body(
             delay=Duration(milliseconds=900),
+            sticky_duration=Duration(days=1),
             content={"body": "sticky"},
         )
-        if param_in_body:
-            body[StickyEvent.REQUEST_PARAM_NAME] = sticky_duration.as_millis()
-        else:
-            path += f"?{StickyEvent.REQUEST_PARAM_NAME}={sticky_duration.as_millis()}"
         channel = self.make_request("PUT", path, body, self.user1_access_token)
         self.assertEqual(HTTPStatus.OK, channel.code, channel.result)
         delay_id = channel.json_body.get("delay_id")
         assert delay_id is not None
 
-    @parameterized.expand(
-        (
-            (sticky_duration, param_in_body)
-            for sticky_duration in (
-                Duration(),
-                Duration(seconds=-2000),
-            )
-            for param_in_body in (False, True)
-        )
-    )
+    @parameterized.expand((Duration(), Duration(seconds=-2000)))
     def test_delayed_sticky_event_require_positive_duration(
-        self, sticky_duration: Duration, param_in_body: bool
+        self, sticky_duration: Duration
     ) -> None:
         """Test that delayed event requests forbid a zero or negative sticky duration."""
         path = self.helper.build_delayed_event_request_path(
@@ -1623,32 +1569,16 @@ class DelayedStickyEventsTestCase(DelayedEventsTestCaseBase):
         )
         body = self.helper.build_delayed_event_request_body(
             delay=Duration(milliseconds=900),
+            sticky_duration=sticky_duration,
             content={"body": "sticky"},
         )
-        if param_in_body:
-            body[StickyEvent.REQUEST_PARAM_NAME] = sticky_duration.as_millis()
-        else:
-            path += f"?{StickyEvent.REQUEST_PARAM_NAME}={sticky_duration.as_millis()}"
         channel = self.make_request("PUT", path, body, self.user1_access_token)
         self.assertEqual(channel.code, HTTPStatus.BAD_REQUEST, channel.result)
-        self.assertEqual(channel.json_body["errcode"], Codes.INVALID_PARAM)
-
-    def test_delayed_sticky_event_with_conflicting_sticky_durations(self) -> None:
-        """Test that delayed event requests reject having a different sticky duration
-        in the query parameter & request body."""
-        path = self.helper.build_delayed_event_request_path(
-            room_id=self.room_id,
-            event_type=_EVENT_TYPE,
-        )
-        body = self.helper.build_delayed_event_request_body(
-            delay=Duration(milliseconds=900),
-            content={"body": "sticky"},
-        )
-        path += f"?{StickyEvent.REQUEST_PARAM_NAME}=10000"
-        body[StickyEvent.REQUEST_PARAM_NAME] = 20000
-        channel = self.make_request("PUT", path, body, self.user1_access_token)
-        self.assertEqual(HTTPStatus.BAD_REQUEST, channel.code, channel.result)
-        self.assertEqual(Codes.INVALID_PARAM, channel.json_body["errcode"])
+        # Fails with BAD_JSON instead of INVALID_PARAM because the invalid value
+        # actually causes two ValidationErrors (as the value is neither of the
+        # two accepted types of PositiveInt or Absent), and the function for
+        # request body validation uses BAD_JSON when multiple errors are raised.
+        self.assertEqual(channel.json_body["errcode"], Codes.BAD_JSON)
 
 
 class DelayedEventsWorkerTestCase(
