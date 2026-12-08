@@ -34,7 +34,7 @@ from pydantic import (
 )
 from typing_extensions import Annotated, Self
 
-from synapse.api.constants import SlidingSync, StickyEvent
+from synapse.api.constants import PresenceState, SlidingSync, StickyEvent
 from synapse.types import (
     Absent,
     AbsentType,
@@ -471,6 +471,11 @@ class SlidingSyncBody(RequestBodyModel):
     How long to wait for new events in milliseconds. If omitted (or set to 0) the response is always returned immediately, even if there are no changes. Ignored when no `pos` is set.
     """
 
+    set_presence: StrictStr = PresenceState.ONLINE
+    """
+    Same as in `/v3/sync`, controls whether the client is automatically marked as online by polling this API.
+    """
+
     # This defaulting to empty string is slightly out of spec (or rather: spec is ambiguous about
     # whether empty string and absent field should be distinguished),
     # but it's what Synapse has always done and it probably won't cause any problems.
@@ -481,6 +486,17 @@ class SlidingSyncBody(RequestBodyModel):
     ] = {}
     room_subscriptions: dict[StrictStr, RoomSubscription] = {}
     extensions: Extensions = Field(default_factory=Extensions)
+
+    @field_validator("set_presence")
+    @classmethod
+    def set_presence_check(cls, value: StrictStr) -> StrictStr:
+        if value not in (
+            PresenceState.ONLINE,
+            PresenceState.OFFLINE,
+            PresenceState.UNAVAILABLE,
+        ):
+            raise ValueError(f"Unknown 'set_presence' value: {value!r}")
+        return value
 
     @field_validator("lists")
     @classmethod
