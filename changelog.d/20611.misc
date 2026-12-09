@@ -1,0 +1,1 @@
+Speed up validation of local events by building JSON schema validators once and no longer validating each event twice.
