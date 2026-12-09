@@ -465,6 +465,12 @@ class ExperimentalConfig(Config):
         # (`/_matrix/client/unstable/org.matrix.experimental.fermion.v1/` and
         # `/_matrix/federation/unstable/org.matrix.experimental.fermion.v1/`)
         # must not be routed to workers.
+        #
+        # Also enables
+        # `/_matrix/client/unstable/org.matrix.experimental.hadron.v1/witness`,
+        # by which this server signs that a logged-in session of a user's
+        # made a statement (see `FermionArbiterHandler.witness`). It is under
+        # the same restriction.
         self.fermion_arbiter_enabled: bool = experimental.get(
             "fermion_arbiter_enabled", False
         )

@@ -26,7 +26,10 @@ from synapse.api.errors import (
     SynapseError,
 )
 from synapse.api.urls import FEDERATION_UNSTABLE_PREFIX
-from synapse.handlers.fermion_arbiter import check_room_id
+from synapse.handlers.fermion_arbiter import (
+    MAX_WITNESS_STATEMENT_LENGTH,
+    check_room_id,
+)
 from synapse.http import servlet
 from synapse.http.server import HttpServer
 from synapse.http.servlet import (
@@ -161,6 +164,53 @@ class FermionArbiterCommitsServlet(servlet.RestServlet):
             raise SynapseError(502, "Failed to reach the arbiter")
 
 
+class WitnessServlet(servlet.RestServlet):
+    """Has this server witness that the requesting session, logged in now,
+    made a statement. See `FermionArbiterHandler.witness`.
+
+    POST /_matrix/client/unstable/org.matrix.experimental.hadron.v1/witness
+    { "statement": "<string>" }
+
+    HTTP/1.1 200 OK
+    {
+        "witness": {
+            "user_id": "@alice:example.org",
+            "statement": "<string>",
+            "index": 3,
+            "ts": 1700000000000,
+            "signatures": { "example.org": { "ed25519:a_key": "..." } }
+        }
+    }
+    """
+
+    PATTERNS = client_patterns(
+        "/org.matrix.experimental.hadron.v1/witness$", releases=(), unstable=True
+    )
+    CATEGORY = "Encryption requests"
+
+    def __init__(self, hs: "HomeServer"):
+        super().__init__()
+        self._auth = hs.get_auth()
+        self._arbiter = hs.get_fermion_arbiter_handler()
+
+    async def on_POST(self, request: SynapseRequest) -> tuple[int, JsonDict]:
+        requester = await self._auth.get_user_by_req(request)
+        body = parse_json_object_from_request(request)
+        statement = body.get("statement")
+        if (
+            not isinstance(statement, str)
+            or len(statement) > MAX_WITNESS_STATEMENT_LENGTH
+        ):
+            raise SynapseError(
+                400,
+                f"'statement' must be a string of at most {MAX_WITNESS_STATEMENT_LENGTH} characters",
+                Codes.INVALID_PARAM,
+            )
+        witness = await self._arbiter.witness(requester.user.to_string(), statement)
+        return 200, {"witness": witness}
+
+
 def register_servlets(hs: "HomeServer", http_server: HttpServer) -> None:
     if hs.config.experimental.fermion_arbiter_enabled:
         FermionArbiterCommitsServlet(hs).register(http_server)
+        WitnessServlet(hs).register(http_server)
