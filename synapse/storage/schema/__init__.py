@@ -189,6 +189,8 @@ Changes in SCHEMA_VERSION = 96
     - Readers of `state_groups_state` treat a row with a NULL `event_id` as a
       tombstone: the key is absent from the group's state. Nothing writes such
       rows yet.
+    - Add `fermion_arbiter_rooms` and `fermion_arbiter_commits` tables for the
+      experimental fermion arbiter.
 """
 
 
