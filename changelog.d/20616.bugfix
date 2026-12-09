@@ -1,0 +1,1 @@
+Fix several cache invalidation bugs introduced in Synapse v1.109.0 and Synapse v1.51.0 where the `event_arbitrary_relations` background update didn't invalidate some thread related caches.
