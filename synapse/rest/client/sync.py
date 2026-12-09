@@ -1072,16 +1072,18 @@ class SlidingSyncRestServlet(RestServlet):
                 )
 
             # This will be omitted for invite/knock rooms with `stripped_state`
-            if (
-                room_result.required_state is not None
-                and len(room_result.required_state) > 0
-            ):
+            if room_result.required_state or room_result.deleted_required_state:
                 serialized_required_state = (
                     await self.event_serializer.serialize_events(
                         [FilteredEvent.state(e) for e in room_result.required_state],
                         time_now,
                         config=serialize_options,
                     )
+                )
+                # Deleted state is returned as a stub without any `content`
+                serialized_required_state.extend(
+                    {"type": event_type, "state_key": state_key}
+                    for event_type, state_key in room_result.deleted_required_state
                 )
                 serialized_rooms[room_id]["required_state"] = serialized_required_state
 
