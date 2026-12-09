@@ -107,14 +107,9 @@ class EventValidator:
                 )
 
         elif event.type == EventTypes.PowerLevels:
-            try:
-                jsonschema.validate(
-                    instance=event.content,
-                    schema=POWER_LEVELS_SCHEMA,
-                    cls=POWER_LEVELS_VALIDATOR,
-                )
-            except jsonschema.ValidationError as e:
-                raise _validation_error_to_api_error(e)
+            _validate_against_schema(
+                event.content, POWER_LEVELS_SCHEMA, POWER_LEVELS_VALIDATOR
+            )
 
         elif event.type == EventTypes.RoomEncryption:
             if config.room.prevent_room_encryption_setup:
@@ -126,14 +121,11 @@ class EventValidator:
 
         # If the event contains a mentions key, validate it.
         if EventContentFields.MENTIONS in event.content:
-            try:
-                jsonschema.validate(
-                    instance=event.content[EventContentFields.MENTIONS],
-                    schema=MENTIONS_SCHEMA,
-                    cls=MENTIONS_VALIDATOR,
-                )
-            except jsonschema.ValidationError as e:
-                raise _validation_error_to_api_error(e)
+            _validate_against_schema(
+                event.content[EventContentFields.MENTIONS],
+                MENTIONS_SCHEMA,
+                MENTIONS_VALIDATOR,
+            )
 
     def _validate_retention(self, event: EventBase) -> None:
         """Checks that an event that defines the retention policy for a room respects the
@@ -333,6 +325,20 @@ def _validation_error_to_api_error(err: jsonschema.ValidationError) -> SynapseEr
         msg=message,
         errcode=Codes.BAD_JSON,
     )
+
+
+def _validate_against_schema(
+    instance: object, schema: JsonDict, validator: type[jsonschema.Draft7Validator]
+) -> None:
+    """Check `instance` against `schema`.
+
+    Raises:
+        SynapseError: 400 with `M_BAD_JSON` if `instance` does not match.
+    """
+    try:
+        jsonschema.validate(instance=instance, schema=schema, cls=validator)
+    except jsonschema.ValidationError as e:
+        raise _validation_error_to_api_error(e)
 
 
 POWER_LEVELS_VALIDATOR = _create_validator(POWER_LEVELS_SCHEMA)
