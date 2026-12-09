@@ -751,7 +751,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -790,7 +790,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -846,7 +846,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -937,7 +937,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -1033,7 +1033,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -1145,7 +1145,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -1187,7 +1187,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -1257,7 +1257,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -1314,7 +1314,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -1378,7 +1378,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -1459,7 +1459,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -1534,7 +1534,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -1606,7 +1606,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -1682,7 +1682,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -1769,7 +1769,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -1856,7 +1856,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -1901,7 +1901,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -1953,7 +1953,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -2032,7 +2032,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -2108,7 +2108,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -2199,7 +2199,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -2281,7 +2281,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -2362,7 +2362,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -2431,7 +2431,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -2532,7 +2532,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -2634,7 +2634,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -2720,7 +2720,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -2768,7 +2768,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -2850,7 +2850,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -2943,7 +2943,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -3062,7 +3062,7 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )
@@ -3302,7 +3302,7 @@ class ComputeInterestedRoomsShardTestCase(
                     requester=create_requester(user_id=user1_id),
                     lists={
                         "foo-list": SlidingSyncConfig.SlidingSyncList(
-                            ranges=[(0, 99)],
+                            range=(0, 99),
                             required_state=[],
                             timeline_limit=1,
                         )

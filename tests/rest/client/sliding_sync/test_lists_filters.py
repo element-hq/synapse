@@ -109,28 +109,28 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 # Absence of filters does not imply "False" values
                 "all": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 1,
                     "filters": {},
                 },
                 # Test single truthy filter
                 "dms": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 1,
                     "filters": {"is_dm": True},
                 },
                 # Test single falsy filter
                 "non-dms": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 1,
                     "filters": {"is_dm": False},
                 },
                 # Test how multiple filters should stack (AND'd together)
                 "room-invites": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 1,
                     "filters": {"is_dm": False, "is_invited": True},
@@ -211,13 +211,13 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "all-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {},
                 },
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 1,
                     "filters": {
@@ -255,13 +255,13 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "all-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {},
                 },
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 1,
                     "filters": {
@@ -316,7 +316,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -336,7 +336,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -375,7 +375,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -396,7 +396,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -446,7 +446,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -470,7 +470,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -533,7 +533,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -557,7 +557,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -619,7 +619,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -653,7 +653,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -710,7 +710,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -732,7 +732,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -799,7 +799,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -821,7 +821,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -881,7 +881,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -903,7 +903,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -934,7 +934,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -989,7 +989,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1009,7 +1009,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1059,7 +1059,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1079,7 +1079,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1099,7 +1099,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1119,7 +1119,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1140,7 +1140,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1190,7 +1190,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1210,7 +1210,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1230,7 +1230,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1251,7 +1251,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1274,7 +1274,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1296,7 +1296,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1345,7 +1345,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1369,7 +1369,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1431,7 +1431,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1455,7 +1455,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1504,7 +1504,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1526,7 +1526,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1587,7 +1587,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1609,7 +1609,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1669,7 +1669,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1691,7 +1691,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1768,7 +1768,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1788,7 +1788,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1808,7 +1808,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1830,7 +1830,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1894,7 +1894,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1914,7 +1914,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1935,7 +1935,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
@@ -1958,7 +1958,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {

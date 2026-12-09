@@ -39,7 +39,7 @@ DUMMY_LISTS = {
     "main": {
         # Include (up to) the first 11 rooms in the window, but don't return any
         # timeline events for them.
-        "ranges": [[0, 10]],
+        "range": [0, 10],
         "required_state": [],
         "timeline_limit": 0,
     }
@@ -471,7 +471,7 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "main": {
-                    "ranges": [[0, 10]],
+                    "range": [0, 10],
                     "required_state": [],
                     # In this test we ask for 10 events of timeline.
                     "timeline_limit": 10,
@@ -555,7 +555,7 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "main": {
-                    "ranges": [[0, 10]],
+                    "range": [0, 10],
                     "required_state": [],
                     # In this test, we ask for 10 events of timeline.
                     "timeline_limit": 10,
@@ -850,7 +850,7 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "main": {
-                    "ranges": [[0, 10]],
+                    "range": [0, 10],
                     "required_state": [],
                     # In this test, we want a timeline window of the 2 latest messages
                     "timeline_limit": 2,
@@ -1150,7 +1150,7 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "main": {
-                    "ranges": [[0, 0]],
+                    "range": [0, 0],
                     "required_state": [],
                     "timeline_limit": 0,
                 }
@@ -1473,7 +1473,7 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "main": {
-                    "ranges": [[0, 10]],
+                    "range": [0, 10],
                     "required_state": [[EventTypes.Member, StateValues.LAZY]],
                     # No timeline, so that sticky events only come down the
                     # `sticky_events` extension.
@@ -1570,7 +1570,7 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "main": {
-                    "ranges": [[0, 10]],
+                    "range": [0, 10],
                     "required_state": [[EventTypes.Member, StateValues.LAZY]],
                     # No timeline, so that neither the sticky event nor the leave
                     # come down the timeline.
@@ -1624,7 +1624,7 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "main": {
-                    "ranges": [[0, 10]],
+                    "range": [0, 10],
                     "required_state": [[EventTypes.Member, StateValues.LAZY]],
                     # Only the latest event comes down the timeline
                     "timeline_limit": 1,
@@ -1685,7 +1685,7 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "main": {
-                    "ranges": [[0, 10]],
+                    "range": [0, 10],
                     "required_state": [[EventTypes.Member, StateValues.LAZY]],
                     # Only the latest event comes down the timeline
                     "timeline_limit": 1,
@@ -1740,7 +1740,7 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
 
         lists = {
             "main": {
-                "ranges": [[0, 10]],
+                "range": [0, 10],
                 "required_state": [[EventTypes.Member, StateValues.LAZY]],
                 # No timeline, so that sticky events only come down the
                 # `sticky_events` extension.
@@ -1834,7 +1834,7 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "main": {
-                    "ranges": [[0, 10]],
+                    "range": [0, 10],
                     "required_state": [[EventTypes.Member, StateValues.LAZY]],
                     # No timeline, so that sticky events only come down the
                     # `sticky_events` extension and user2 isn't a timeline sender.
@@ -2050,13 +2050,13 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
             "lists": {
                 # Just room 1, in scope
                 "in-scope": {
-                    "ranges": [[0, 0]],
+                    "range": [0, 0],
                     "required_state": [],
                     "timeline_limit": 0,
                 },
                 # Rooms 1 and 2, out of scope
                 "out-of-scope": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [],
                     "timeline_limit": 0,
                 },

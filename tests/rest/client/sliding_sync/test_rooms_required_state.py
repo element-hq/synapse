@@ -94,7 +94,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     # Empty `required_state`
                     "required_state": [],
                     "timeline_limit": 0,
@@ -126,7 +126,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Create, ""],
                         [EventTypes.RoomHistoryVisibility, ""],
@@ -169,7 +169,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Create, ""],
                         [EventTypes.RoomHistoryVisibility, ""],
@@ -210,7 +210,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Create, ""],
                         [EventTypes.RoomHistoryVisibility, ""],
@@ -274,7 +274,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [StateValues.WILDCARD, StateValues.WILDCARD],
                     ],
@@ -328,7 +328,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [StateValues.WILDCARD, user2_id],
                     ],
@@ -372,7 +372,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Member, StateValues.WILDCARD],
                     ],
@@ -420,7 +420,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Create, ""],
                         [EventTypes.Member, StateValues.LAZY],
@@ -476,7 +476,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Create, ""],
                         [EventTypes.Member, StateValues.LAZY],
@@ -575,7 +575,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Create, ""],
                         [EventTypes.Member, StateValues.LAZY],
@@ -682,7 +682,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Create, ""],
                     ],
@@ -771,7 +771,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Create, ""],
                     ],
@@ -861,7 +861,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Member, StateValues.LAZY],
                     ],
@@ -956,7 +956,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Member, StateValues.LAZY],
                     ],
@@ -1041,7 +1041,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "conn_id": "first-connection",
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Member, StateValues.LAZY],
                     ],
@@ -1068,7 +1068,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "conn_id": "second-connection",
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Member, StateValues.LAZY],
                     ],
@@ -1136,7 +1136,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Member, StateValues.LAZY],
                     ],
@@ -1208,7 +1208,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Member, StateValues.ME],
                     ],
@@ -1310,7 +1310,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Create, ""],
                         [EventTypes.Member, StateValues.ME],
@@ -1354,7 +1354,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Create, ""],
                         [EventTypes.Member, "*"],
@@ -1422,7 +1422,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Create, ""],
                         [EventTypes.Member, "*"],
@@ -1487,7 +1487,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Create, ""],
                         [EventTypes.Member, "*"],
@@ -1536,7 +1536,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Create, ""],
                         [EventTypes.Member, "*"],
@@ -1600,7 +1600,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Create, ""],
                         [EventTypes.Member, user1_id],
@@ -1608,7 +1608,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
                     "timeline_limit": 0,
                 },
                 "bar-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Member, StateValues.WILDCARD],
                         ["org.matrix.foo_state", ""],
@@ -1666,19 +1666,19 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "no-state-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [],
                     "timeline_limit": 0,
                 },
                 "other-state-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Create, ""],
                     ],
                     "timeline_limit": 0,
                 },
                 "lazy-load-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Create, ""],
                         # Lazy-load room members
@@ -1689,7 +1689,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
                     "timeline_limit": 0,
                 },
                 "local-members-only-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         # Own user ID
                         [EventTypes.Member, user1_id],
@@ -1699,7 +1699,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
                     "timeline_limit": 0,
                 },
                 "me-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         # Own user ID
                         [EventTypes.Member, StateValues.ME],
@@ -1709,7 +1709,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
                     "timeline_limit": 0,
                 },
                 "wildcard-type-local-state-key-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         ["*", user1_id],
                         # Not a user ID
@@ -1770,14 +1770,14 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "wildcard-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         ["*", "*"],
                     ],
                     "timeline_limit": 0,
                 },
                 "wildcard-type-remote-state-key-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         ["*", "@some:remote"],
                         # Not a user ID
@@ -1790,7 +1790,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
                     "timeline_limit": 0,
                 },
                 "remote-member-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         # Own user ID
                         [EventTypes.Member, user1_id],
@@ -1802,7 +1802,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
                     "timeline_limit": 0,
                 },
                 "lazy-but-remote-member-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         # Lazy-load room members
                         [EventTypes.Member, StateValues.LAZY],
@@ -1870,7 +1870,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Create, ""],
                     ],
@@ -1944,7 +1944,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Create, ""],
                     ],
@@ -2046,7 +2046,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Create, ""],
                     ],
@@ -2145,7 +2145,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Member, StateValues.LAZY],
                     ],
@@ -2265,7 +2265,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [],
                     "timeline_limit": 0,
                 }

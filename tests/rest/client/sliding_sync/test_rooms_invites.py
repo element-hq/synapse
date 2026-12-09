@@ -146,7 +146,7 @@ class SlidingSyncRoomsInvitesTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [],
                     "timeline_limit": 3,
                 }
@@ -250,7 +250,7 @@ class SlidingSyncRoomsInvitesTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [],
                     "timeline_limit": 3,
                 }
@@ -380,7 +380,7 @@ class SlidingSyncRoomsInvitesTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [],
                     # Large enough to see the latest events and before the invite
                     "timeline_limit": 4,
@@ -502,7 +502,7 @@ class SlidingSyncRoomsInvitesTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [],
                     # Large enough to see the latest events and before the invite
                     "timeline_limit": 4,

@@ -488,7 +488,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 1,
                 }
@@ -542,7 +542,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 1,
                 }
@@ -589,7 +589,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 0]],
+                    "range": [0, 0],
                     "required_state": [],
                     "timeline_limit": 1,
                 }
@@ -645,7 +645,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 0]],
+                    "range": [0, 0],
                     "required_state": [],
                     "timeline_limit": 1,
                 }
@@ -697,7 +697,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {},
@@ -746,7 +746,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                 }
@@ -797,7 +797,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                 }
@@ -848,7 +848,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [(EventTypes.Member, StateValues.ME)],
                     "timeline_limit": 3,
                 }
@@ -915,7 +915,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                 },
@@ -976,7 +976,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                 },
@@ -1022,7 +1022,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [],
                     "timeline_limit": 1,
                 }
@@ -1053,7 +1053,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 1,
                 }
@@ -1083,7 +1083,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
 
     def test_sliced_windows(self) -> None:
         """
-        Test that the `lists` `ranges` are sliced correctly. Both sides of each range
+        Test that the `lists` `range` is sliced correctly. Both sides of the range
         are inclusive.
         """
         user1_id = self.register_user("user1", "pass")
@@ -1097,7 +1097,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 0]],
+                    "range": [0, 0],
                     "required_state": [],
                     "timeline_limit": 1,
                 }
@@ -1128,7 +1128,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [],
                     "timeline_limit": 1,
                 }
@@ -1169,7 +1169,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [],
                     "timeline_limit": 0,
                 }
@@ -1199,7 +1199,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [],
                     "timeline_limit": 0,
                 }
@@ -1237,7 +1237,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         # Request all state just to see what we get back when we are
                         # state reset out of the room
@@ -1377,7 +1377,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         # Request all state just to see what we get back when we are
                         # state reset out of the room
@@ -1552,7 +1552,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 0]],
+                    "range": [0, 0],
                     "required_state": [
                         # Request all state just to see what we get back when we are
                         # state reset out of the room
@@ -1619,7 +1619,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     # Expand the range to include all rooms
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         # Request all state just to see what we get back when we are
                         # state reset out of the room
@@ -1690,7 +1690,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 99]],
+                    "range": [0, 99],
                     "required_state": [],
                     "timeline_limit": 0,
                 },

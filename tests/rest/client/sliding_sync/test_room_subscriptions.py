@@ -144,7 +144,7 @@ class SlidingSyncRoomSubscriptionsTestCase(SlidingSyncBase):
         sync_body: JsonDict = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 0]],
+                    "range": [0, 0],
                     "required_state": [],
                     "timeline_limit": 0,
                 }
