@@ -1101,6 +1101,11 @@ class EventCreationHandler:
         # extremities to pile up, which in turn leads to state resolution
         # taking longer.
         room_id = event_dict["room_id"]
+        # A module sending into a room with a module callback in flight is most
+        # likely re-entering from inside a callback that holds the limiter for
+        # this room, so queuing would deadlock. We can't tell which request the
+        # callback belongs to, so this is best-effort: an unrelated module send
+        # to the same room during that window is also not linearised.
         limiter_cm: contextlib.AbstractAsyncContextManager[None]
         if from_module and self._rooms_in_module_callback[room_id]:
             limiter_cm = contextlib.nullcontext()
@@ -1139,6 +1144,13 @@ class EventCreationHandler:
 
     @contextlib.contextmanager
     def _module_callback_running(self, room_id: str) -> Iterator[None]:
+        """Mark that a module callback is in flight for `room_id`.
+
+        Callbacks are usually awaited while we hold `self.limiter` for the room.
+        If the module sends an event into the same room from inside the callback,
+        that send would queue behind us on the limiter and deadlock, so module
+        sends check this marker and skip the limiter.
+        """
         self._rooms_in_module_callback[room_id] += 1
         try:
             yield
