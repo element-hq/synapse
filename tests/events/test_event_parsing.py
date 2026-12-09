@@ -114,20 +114,20 @@ class MappingNonStrKeyTestCase(TestCase):
         self.event = make_event_from_dict(create_minimal_event_dict(), RoomVersions.V1)
 
     def test_contains(self) -> None:
-        """A key that is not a string is not in the event."""
+        """`1` and `None` are not in the event, as with a dict."""
         self.assertTrue("type" in self.event)
         self.assertFalse(1 in self.event)  # type: ignore[operator]
         self.assertFalse(None in self.event)  # type: ignore[operator]
 
     def test_getitem(self) -> None:
-        """Looking up a key that is not a string raises `KeyError` with the key as
-        its argument, as a dict does."""
+        """Looking up `1`, `None` or `(1, 2)` raises `KeyError` with the key as its
+        argument, as a dict does."""
         for key in (1, None, (1, 2)):
             with self.assertRaises(KeyError) as cm:
                 _ = self.event[key]  # type: ignore[index]
             self.assertEqual(cm.exception.args, (key,))
 
     def test_get(self) -> None:
-        """`get` returns the default for a key that is not a string."""
+        """`get` returns the default for the key `1`, as a dict does."""
         self.assertIsNone(self.event.get(1))  # type: ignore[arg-type]
         self.assertEqual(self.event.get(1, "default"), "default")  # type: ignore[arg-type]

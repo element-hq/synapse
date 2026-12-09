@@ -1,1 +1,0 @@
-Fix a bug where `key in event`, `event[key]` and `event.get(key)` raised `TypeError` for a key that is not a string, instead of returning `False`, raising `KeyError` or returning the default, which could break modules. Introduced in v1.155.0. Contributed by @l5yth.

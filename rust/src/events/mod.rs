@@ -1042,9 +1042,9 @@ mod tests {
 
     #[test]
     fn test_mapping_methods_with_non_str_key() {
-        // A key that is not a string gets the answers of a dict, through the
-        // same Python slots a module calls: `False`, `KeyError` and the
-        // default, never `TypeError`.
+        // The key `1` gets the answers of a dict, through the same Python
+        // calls a module makes: `False`, `KeyError` and the default, not
+        // `TypeError`.
         Python::initialize();
         Python::attach(|py| {
             let json = r#"{"auth_events":[],"prev_events":[],"type":"m.room.message","sender":"@user:id","content":{},"depth":0,"room_id":"!room:id","event_id":"$event:id","origin_server_ts":0,"hashes":{},"signatures":{}}"#;
