@@ -546,17 +546,18 @@ class SlidingSyncRoomLists:
 
                     ops: list[SlidingSyncResult.SlidingWindowList.Operation] = []
 
-                    if list_config.ranges:
+                    list_config_ranges = list_config.ranges()
+                    if list_config_ranges:
                         # Optimization: If we are asking for the full range, we don't
                         # need to sort the list.
                         if (
                             # We're looking for a single range that covers the entire list
-                            len(list_config.ranges) == 1
+                            len(list_config_ranges) == 1
                             # Range starts at 0
-                            and list_config.ranges[0][0] == 0
+                            and list_config_ranges[0][0] == 0
                             # And the range extends to the end of the list or more. Each
                             # side is inclusive.
-                            and list_config.ranges[0][1]
+                            and list_config_ranges[0][1]
                             >= len(filtered_sync_room_map) - 1
                         ):
                             sorted_room_info: list[RoomsForUserType] = list(
@@ -574,10 +575,10 @@ class SlidingSyncRoomLists:
                                 # We only need to sort the rooms up to the end
                                 # of the largest range. Both sides of range are
                                 # inclusive so we `+ 1`.
-                                limit=max(range[1] + 1 for range in list_config.ranges),
+                                limit=max(range[1] + 1 for range in list_config_ranges),
                             )
 
-                        for range in list_config.ranges:
+                        for range in list_config_ranges:
                             room_ids_in_list: list[str] = []
 
                             # We're going to loop through the sorted list of rooms starting
@@ -789,8 +790,9 @@ class SlidingSyncRoomLists:
                     )
 
                     ops: list[SlidingSyncResult.SlidingWindowList.Operation] = []
-                    if list_config.ranges:
-                        for range in list_config.ranges:
+                    list_config_ranges = list_config.ranges()
+                    if list_config_ranges:
+                        for range in list_config_ranges:
                             room_ids_in_list: list[str] = []
 
                             # We're going to loop through the sorted list of rooms starting

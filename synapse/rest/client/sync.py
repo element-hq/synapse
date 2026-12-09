@@ -749,7 +749,7 @@ class SlidingSyncRestServlet(RestServlet):
             // Sliding Window API
             "lists": {
                 "foo-list": {
-                    "ranges": [ [0, 99] ],
+                    "range": [0, 99],
                     "required_state": [
                         ["m.room.join_rules", ""],
                         ["m.room.history_visibility", ""],
@@ -885,7 +885,7 @@ class SlidingSyncRestServlet(RestServlet):
             {
                 "sliding_sync.lists": {
                     list_name: {
-                        "ranges": list_config.ranges,
+                        "range": list_config.range,
                         "timeline_limit": list_config.timeline_limit,
                     }
                     for list_name, list_config in body.lists.items()
@@ -1497,7 +1497,7 @@ class LegacySlidingSyncRestServlet(RestServlet):
             {
                 "sliding_sync.lists": {
                     list_name: {
-                        "ranges": list_config.ranges,
+                        "ranges": list_config.ranges(),
                         "timeline_limit": list_config.timeline_limit,
                     }
                     for list_name, list_config in body.lists.items()
