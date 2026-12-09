@@ -10,6 +10,8 @@ from typing import Any, Mapping, MutableMapping, NoReturn
 
 import jinja2
 
+SETPRIV_PATH = "/usr/bin/setpriv"
+
 
 # Utility functions
 def log(txt: str) -> None:
@@ -48,6 +50,18 @@ def strtobool(val: str) -> bool:
         return False
     else:
         raise ValueError("invalid truth value %r" % (val,))
+
+
+def setpriv_prefix(ownership: str) -> list[str]:
+    """Build a command prefix which runs a command as the given user and group
+
+    The command is run with no supplementary groups.
+
+    Args:
+        ownership: "<user>:<group>" string of the user and group to run as.
+    """
+    uid, gid = ownership.split(":")
+    return [SETPRIV_PATH, f"--reuid={uid}", f"--regid={gid}", "--clear-groups", "--"]
 
 
 def convert(src: str, dst: str, environ: Mapping[str, object]) -> None:
@@ -158,7 +172,7 @@ def generate_config_from_template(
     if ownership is not None:
         log(f"Setting ownership on /data to {ownership}")
         subprocess.run(["chown", "-R", ownership, "/data"], check=True)
-        args = ["gosu", ownership] + args
+        args = setpriv_prefix(ownership) + args
 
     subprocess.run(args, check=True)
 
@@ -225,7 +239,7 @@ def run_generate_config(environ: Mapping[str, str], ownership: str | None) -> No
         # make sure that synapse has perms to write to the data dir.
         log(f"Setting ownership on {data_dir} to {ownership}")
         subprocess.run(["chown", ownership, data_dir], check=True)
-        args = ["gosu", ownership] + args
+        args = setpriv_prefix(ownership) + args
 
     # log("running %s" % (args, ))
     subprocess.run(args, check=True)
@@ -309,9 +323,9 @@ running with 'migrate_config'. See the README for more details.
 
     args = [sys.executable] + args
     if ownership is not None:
-        args = ["gosu", ownership] + args
+        args = setpriv_prefix(ownership) + args
         flush_buffers()
-        os.execve("/usr/sbin/gosu", args, environ)
+        os.execve(SETPRIV_PATH, args, environ)
     else:
         flush_buffers()
         os.execve(sys.executable, args, environ)

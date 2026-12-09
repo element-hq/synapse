@@ -30,7 +30,6 @@ RUN \
     zlib1g-dev \
     git \
     curl \
-    gosu \
     libjpeg62-turbo \
     libpq5 \
     libwebp7 \
