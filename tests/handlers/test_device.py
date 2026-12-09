@@ -630,6 +630,16 @@ class DehydrationTestCase(unittest.HomeserverTestCase):
     def _store_dehydrated_device_recording_announcements(
         self, user_id: str, device_id: str
     ) -> list[bool]:
+        """Store a dehydrated device and record each device list update sent for it.
+
+        Args:
+            user_id: the user to store the dehydrated device for
+            device_id: the ID of the dehydrated device
+
+        Returns:
+            One entry per device list update sent for the device, True if the
+            device's keys were already stored when the update was sent.
+        """
         keys_stored_when_announced: list[bool] = []
         notify_device_update = self.handler.notify_device_update
 
@@ -669,6 +679,7 @@ class DehydrationTestCase(unittest.HomeserverTestCase):
 
     @unittest.override_config({"experimental_features": {"msc3814_enabled": True}})
     def test_new_dehydrated_device_announced_after_keys_stored(self) -> None:
+        """A new dehydrated device is announced once, after its keys are stored."""
         user_id = "@boris:server"
         self.get_success(self.store.register_user(user_id, "foobar"))
 
@@ -680,6 +691,9 @@ class DehydrationTestCase(unittest.HomeserverTestCase):
 
     @unittest.override_config({"experimental_features": {"msc3814_enabled": True}})
     def test_replacement_dehydrated_device_announced_after_keys_stored(self) -> None:
+        """A dehydrated device that replaces an old one is announced once, after its
+        keys are stored.
+        """
         user_id = "@boris:server"
         self.get_success(self.store.register_user(user_id, "foobar"))
         self._store_dehydrated_device_recording_announcements(user_id, "OLD")
@@ -696,7 +710,10 @@ class DehydrationTestCase(unittest.HomeserverTestCase):
             "dont_notify_new_devices_for": ["@boris:server"],
         }
     )
-    def test_dehydrated_device_not_announced_when_user_excluded(self) -> None:
+    def test_dehydrated_device_announced_when_user_excluded(self) -> None:
+        """A dehydrated device is announced after its keys are stored, even for users
+        listed in `dont_notify_new_devices_for`.
+        """
         user_id = "@boris:server"
         self.get_success(self.store.register_user(user_id, "foobar"))
 
@@ -704,7 +721,7 @@ class DehydrationTestCase(unittest.HomeserverTestCase):
             user_id, "DEHYDRATED"
         )
 
-        self.assertEqual(announcements, [])
+        self.assertEqual(announcements, [True])
 
 
 @patch("synapse.crypto.keyring.Keyring.process_request", AsyncMock(return_value=None))

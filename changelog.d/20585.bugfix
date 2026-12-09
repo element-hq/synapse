@@ -1,1 +1,1 @@
-Fix a bug where a new MSC3814 dehydrated device was announced to other users before its keys were stored, so they could miss it.
+Fix a bug where a new [MSC3814](https://github.com/matrix-org/matrix-spec-proposals/pull/3814) dehydrated device was announced to other users before its keys were stored, so they could miss it.

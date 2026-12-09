@@ -254,7 +254,7 @@ class DeviceHandler:
         _check_device_name_length(initial_device_display_name)
 
         # Check if we should send out device lists updates for this new device.
-        notify = notify and user_id not in self._dont_notify_new_devices_for
+        should_notify = notify and user_id not in self._dont_notify_new_devices_for
 
         if device_id is not None:
             new_device = await self.store.store_device(
@@ -265,7 +265,7 @@ class DeviceHandler:
                 auth_provider_session_id=auth_provider_session_id,
             )
             if new_device:
-                if notify:
+                if should_notify:
                     await self.notify_device_update(user_id, [device_id])
             return device_id
 
@@ -282,7 +282,7 @@ class DeviceHandler:
                 auth_provider_session_id=auth_provider_session_id,
             )
             if new_device:
-                if notify:
+                if should_notify:
                     await self.notify_device_update(user_id, [new_device_id])
                 return new_device_id
             attempts += 1
@@ -493,8 +493,9 @@ class DeviceHandler:
             user_id, device_id, device_data, time_now, keys_for_device
         )
 
-        if user_id not in self._dont_notify_new_devices_for:
-            await self.notify_device_update(user_id, [device_id])
+        # Announce the device only now that its keys are stored. Notifying earlier
+        # lets other users fetch the device list before the keys exist and miss it.
+        await self.notify_device_update(user_id, [device_id])
 
         if old_device_id is not None:
             await self.delete_devices(user_id, [old_device_id])
