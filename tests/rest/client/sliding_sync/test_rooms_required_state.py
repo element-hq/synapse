@@ -2252,6 +2252,82 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             first_event_id,
         )
 
+    def test_rooms_required_state_deleted_state_incremental_sync(self) -> None:
+        """
+        Test that when state is deleted (e.g. by a state reset), we return a stub
+        (with only `type` and `state_key`) in `required_state` in an incremental sync.
+        """
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+
+        room_id1 = self.helper.create_room_as(
+            user1_id,
+            tok=user1_tok,
+            extra_content={
+                "name": "my super room",
+                "topic": "my topic",
+            },
+        )
+
+        sync_body = {
+            "lists": {
+                "foo-list": {
+                    "range": [0, 1],
+                    "required_state": [
+                        [EventTypes.Topic, ""],
+                    ],
+                    "timeline_limit": 1,
+                }
+            }
+        }
+        response_body, from_token = self.do_sync(sync_body, tok=user1_tok)
+
+        state_map = self.get_success(
+            self.storage_controllers.state.get_current_state(room_id1)
+        )
+        self._assertRequiredStateIncludes(
+            response_body["rooms"][room_id1]["required_state"],
+            {
+                state_map[(EventTypes.Topic, "")],
+            },
+            exact=True,
+        )
+
+        # Fake a state reset which removes the room topic and name
+        persist_event_store = self.hs.get_datastores().persist_events
+        assert persist_event_store is not None
+
+        self.get_success(
+            persist_event_store.update_current_state(
+                room_id1,
+                DeltaState(
+                    to_insert={},
+                    to_delete=[(EventTypes.Topic, ""), (EventTypes.Name, "")],
+                ),
+                # We don't need to worry about sliding sync changes for this test
+                SlidingSyncTableChanges(
+                    room_id=room_id1,
+                    joined_room_bump_stamp_to_fully_insert=None,
+                    joined_room_updates={},
+                    membership_snapshot_shared_insert_values={},
+                    to_insert_membership_snapshots=[],
+                    to_delete_membership_snapshots=[],
+                ),
+            )
+        )
+
+        # Send a message so that the room comes down sync
+        self.helper.send(room_id1, "msg", tok=user1_tok)
+
+        response_body, _ = self.do_sync(sync_body, since=from_token, tok=user1_tok)
+
+        # We should see a stub for the deleted topic, but not for the deleted name
+        # as that isn't in the `required_state`
+        self.assertEqual(
+            response_body["rooms"][room_id1]["required_state"],
+            [{"type": EventTypes.Topic, "state_key": ""}],
+        )
+
     def test_changing_required_state_returns_immediately(self) -> None:
         """Test that if we change the `required_state`, then we return immediately
         with the new `required_state`."""
