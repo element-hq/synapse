@@ -533,7 +533,8 @@ class SlidingSyncBody(RequestBodyModel):
     def lists_length_check(
         cls, value: dict[str, SlidingSyncList]
     ) -> dict[str, SlidingSyncList]:
-        assert len(value) <= 100, f"Max lists: 100 but saw {len(value)}"
+        if len(value) > 100:
+            raise ValueError(f"Maximum number of lists exceeded: {len(value)} > 100")
         return value
 
     @field_validator("room_subscriptions")
