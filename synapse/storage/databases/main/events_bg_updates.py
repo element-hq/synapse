@@ -1414,17 +1414,6 @@ class EventsBackgroundUpdatesStore(
                         if r[3] == RelationTypes.THREAD
                     },
                 )
-                self._invalidate_cache_and_stream_bulk(
-                    txn,
-                    self.get_threads,  # type: ignore[attr-defined]
-                    {
-                        (
-                            r[0],  # room_id
-                        )
-                        for r in relations_to_insert
-                        if r[3] == RelationTypes.THREAD
-                    },
-                )
 
             if results:
                 latest_event_id = results[-1][0]
