@@ -29,7 +29,10 @@ async-trait = "0.1.89"
 anyhow = "1.0.95"
 base64 = "0.23.1"
 bytes = "1.10.0"
-ed25519-dalek = "3.0.0"
+# We allow for both 2.x and 3.x major versions of `ed25519-dalek` so that
+# downstream packagers on Linux distros which haven't packaged 3.x yet
+# (e.g. Fedora) can still build Synapse.
+ed25519-dalek = ">=2.0, <4.0"
 headers = "0.4.0"
 http = "1.1.0"
 lazy_static = "1.4.0"
