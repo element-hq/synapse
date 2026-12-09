@@ -29,7 +29,10 @@ async-trait = "0.1.89"
 anyhow = "1.0.95"
 base64 = "0.23.1"
 bytes = "1.10.0"
-ed25519-dalek = "3.0.0"
+# We allow for both 2.x and 3.x major versions of `ed25519-dalek` so that
+# downstream packagers on Linux distros which haven't packaged 3.x yet
+# (e.g. Fedora) can still build Synapse.
+ed25519-dalek = ">=2.0, <4.0"
 headers = "0.4.0"
 http = "1.1.0"
 lazy_static = "1.4.0"
@@ -67,7 +70,7 @@ reqwest = { version = "0.12.15", default-features = false, features = [
 http-body-util = "0.1.3"
 futures = "0.3.31"
 tokio = { version = "1.44.2", features = ["rt", "rt-multi-thread", "sync", "time"] }
-tokio-postgres = "0.7.9"
+tokio-postgres = "0.7.12"
 once_cell = "1.21.0"
 itertools = "0.15.0"
 ipnet = "2.11.0"
