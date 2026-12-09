@@ -1,1 +1,1 @@
-Fix `current_user_participated` and the `include=participated` thread filter staying `false` after the user replies in a thread.
+Fix a bug introduced in Synapse v1.69.0 where `current_user_participated` and `/threads?include=participated` could be stale after replying in a thread.
