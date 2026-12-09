@@ -163,7 +163,14 @@ def generate_config_from_template(
         log(f"Setting ownership on /data to {ownership}")
         subprocess.run(["chown", "-R", ownership, "/data"], check=True)
 
-    subprocess.run(args, check=True, user=user, group=group)
+    # Clear `extra_groups` here to prevent CWE-273 by providing an empty Iterable.
+    subprocess.run(
+        args,
+        check=True,
+        user=user,
+        group=group,
+        extra_groups=[] if user is not None else None,
+    )
 
 
 def run_generate_config(
@@ -238,7 +245,14 @@ def run_generate_config(
         subprocess.run(["chown", ownership, data_dir], check=True)
 
     # log("running %s" % (args, ))
-    subprocess.run(args, check=True, user=user, group=group)
+    # Clear `extra_groups` here to prevent CWE-273 by providing an empty Iterable.
+    subprocess.run(
+        args,
+        check=True,
+        user=user,
+        group=group,
+        extra_groups=[] if user is not None else None,
+    )
 
 
 def main(args: list[str], environ: MutableMapping[str, str]) -> None:
@@ -325,12 +339,17 @@ running with 'migrate_config'. See the README for more details.
 
     args = [sys.executable] + args
 
-    if desired_gid:
+    if desired_uid is not None:
+        # Drop root's supplementary groups, as gosu did. setgid/setuid alone
+        # leave them in place.
+        os.setgroups([])
+
+    if desired_gid is not None:
         # Try and set the group first, because if the user is changed first you may not
         # have permission to change the group
         os.setgid(desired_gid)
 
-    if desired_uid:
+    if desired_uid is not None:
         os.setuid(desired_uid)
 
     flush_buffers()
