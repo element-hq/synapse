@@ -1,0 +1,1 @@
+Remove `gosu` as a dependency for starting Synapse and preparing Complement in Dockerfiles. Contributed by @jason-famedly @famedly.
