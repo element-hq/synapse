@@ -37,6 +37,7 @@ from synapse.rest.client import (
     devices,
     directory,
     events,
+    fermion,
     filter,
     initial_sync,
     keys,
@@ -117,6 +118,7 @@ CLIENT_SERVLET_FUNCTIONS: tuple[RegisterServletsFunc, ...] = (
     devices.register_servlets,
     thirdparty.register_servlets,
     sendtodevice.register_servlets,
+    fermion.register_servlets,
     user_directory.register_servlets,
     room_upgrade_rest_servlet.register_servlets,
     capabilities.register_servlets,
@@ -199,6 +201,7 @@ class ClientRestResource(JsonResource):
                     mutual_rooms.register_servlets,
                     login_token_request.register_servlets,
                     rendezvous.register_servlets,
+                    fermion.register_servlets,
                 ]:
                     continue
 
