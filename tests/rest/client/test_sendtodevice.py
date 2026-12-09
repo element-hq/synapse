@@ -633,7 +633,8 @@ class SendToDeviceTestCase(HomeserverTestCase):
 
 
 class SharedToDeviceTestCase(HomeserverTestCase):
-    """`/sendToDevice` with the content once and a cached recipient set."""
+    """`/sendToDevice` with the content once and the recipients as a delta
+    against a cached set (`photon_shared_to_device_enabled`)."""
 
     servlets = [
         admin.register_servlets,
@@ -658,7 +659,8 @@ class SharedToDeviceTestCase(HomeserverTestCase):
             self.tokens[(user, name.upper())] = self.login(name, "pass", name.upper())
         self.txn = 0
 
-    def send(self, recipients: JsonDict, body: str) -> FakeChannel:
+    def send(self, recipients: object, body: str) -> FakeChannel:
+        """Send `body` from the sender's device `S` to `recipients`."""
         self.txn += 1
         return self.make_request(
             "PUT",
@@ -680,9 +682,12 @@ class SharedToDeviceTestCase(HomeserverTestCase):
         return got
 
     def pair(self, name: str) -> tuple[str, str]:
+        """The `(user_id, device_id)` of the recipient registered as `name`."""
         return (f"@{name}:test", name.upper())
 
     def test_base_plus_add_minus_remove(self) -> None:
+        """The recipients are the base set, minus `remove`, plus `add`, and
+        every set addressed can be the base of a later request."""
         a, b, c, d = (self.pair(n) for n in "abcd")
         abc = recipient_set_hash(frozenset([a, b, c]))
 
@@ -704,12 +709,34 @@ class SharedToDeviceTestCase(HomeserverTestCase):
         self.assertEqual(self.received(), {a, b, c})
 
     def test_unknown_base(self) -> None:
+        """A base the server does not hold is refused with its own errcode,
+        and nothing is sent."""
         channel = self.send({"base": "nope", "add": [self.pair("a")]}, "x")
         self.assertEqual(channel.code, 400)
         self.assertEqual(channel.json_body["errcode"], UNKNOWN_RECIPIENT_SET)
         self.assertEqual(self.received(), set())
 
+    def test_malformed_recipients(self) -> None:
+        """Malformed recipients are refused, and nothing is sent."""
+        a = self.pair("a")
+        for recipients in (
+            [a],
+            {"base": 1},
+            {"base": ["x"]},
+            {"add": "@a:test"},
+            {"add": [["@a:test"]]},
+            {"add": [["@a:test", 1]]},
+            {"add": [a], "remove": [{}]},
+        ):
+            channel = self.send(recipients, "x")
+            self.assertEqual(channel.code, 400, recipients)
+            self.assertEqual(
+                channel.json_body["errcode"], Codes.INVALID_PARAM, recipients
+            )
+        self.assertEqual(self.received(), set())
+
     def test_sets_are_per_sending_device(self) -> None:
+        """One device of a user cannot name a set another device cached."""
         a = self.pair("a")
         self.assertEqual(self.send({"add": [a]}, "1").code, 200)
         other_tok = self.login("sender", "pass", "S2")
@@ -728,6 +755,7 @@ class SharedToDeviceTestCase(HomeserverTestCase):
         {"experimental_features": {"photon_shared_to_device_enabled": False}}
     )
     def test_disabled(self) -> None:
+        """Without the experimental flag the new body is not understood."""
         channel = self.send({"add": [self.pair("a")]}, "x")
         self.assertEqual(channel.code, 400)
         self.assertEqual(channel.json_body["errcode"], Codes.MISSING_PARAM)
