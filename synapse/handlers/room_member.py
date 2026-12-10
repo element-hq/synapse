@@ -847,6 +847,8 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
         if effective_membership_state not in Membership.LIST:
             raise SynapseError(400, "Invalid membership key")
 
+        content["membership"] = effective_membership_state
+
         # Add profile data for joins etc, if no per-room profile.
         if (
             effective_membership_state
@@ -1019,6 +1021,9 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
                         errcode=Codes.BAD_STATE,
                     )
 
+                if old_membership in ["ban", "leave"] and action == "kick":
+                    raise AuthError(403, "The target user is not in the room")
+
                 if old_state:
                     same_content = content == old_state.content
                     same_membership = old_membership == effective_membership_state
@@ -1031,9 +1036,6 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
                             old_state.event_id,
                             old_state.internal_metadata.stream_ordering,
                         )
-
-                if old_membership in ["ban", "leave"] and action == "kick":
-                    raise AuthError(403, "The target user is not in the room")
 
                 # we don't allow people to reject invites to the server notice
                 # room, but they can leave it once they are joined.
@@ -1118,8 +1120,6 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
                 inviter = await self._get_inviter(target.to_string(), room_id)
                 if inviter and not self.hs.is_mine(inviter):
                     remote_room_hosts.append(inviter.domain)
-
-                content["membership"] = Membership.JOIN
 
                 try:
                     profile = self.profile_handler
@@ -1208,10 +1208,9 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
                 # as `deduplicate_state_event` does in rooms we are in.
                 elif current_membership_type == Membership.LEAVE:
                     leave = await self.store.get_event(current_membership_event_id)
-                    expected_content = {**content, "membership": Membership.LEAVE}
                     if (
                         leave.sender == requester.user.to_string()
-                        and leave.content == expected_content
+                        and leave.content == content
                     ):
                         # we know it was persisted, so must have a stream ordering.
                         assert leave.internal_metadata.stream_ordering
@@ -1221,7 +1220,6 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
             if not is_host_in_room:
                 # we used to add the domain of the room ID to remote_room_hosts.
                 # This is not safe in MSC4291 rooms which do not have a domain.
-                content["membership"] = Membership.KNOCK
 
                 try:
                     profile = self.profile_handler
