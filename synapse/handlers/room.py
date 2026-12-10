@@ -1639,45 +1639,42 @@ class RoomCreationHandler:
                 creation_event.event_id
             )
 
-        logger.debug("Sending %s in new room", EventTypes.Member)
         ev = await self.event_creation_handler.handle_new_client_event(
             requester=creator,
             events_and_context=[(creation_event, creation_context)],
             ratelimit=False,
             ignore_shadow_ban=True,
         )
-        last_sent_event_id = ev.event_id
         if room_version.msc4242_state_dags:
             prev_state_events = [ev.event_id]
 
-        member_event_id, _ = await self.room_member_handler.update_membership(
-            creator,
-            creator.user,
-            room_id,
-            "join",
-            ratelimit=False,
-            content=creator_join_profile,
-            new_room=True,
-            prev_event_ids=[last_sent_event_id],
-            depth=depth,
-            prev_state_events=prev_state_events,
+        logger.debug("Sending %s in new room", EventTypes.Member)
+        join_content = await self.room_member_handler.prepare_membership_content(
+            creator, creator.user, Membership.JOIN, creator_join_profile
         )
-        prev_event = [member_event_id]
-        if room_version.msc4242_state_dags:
-            prev_state_events = [member_event_id]
+        join_event, join_context = await create_event(
+            EventTypes.Member, join_content, True, state_key=creator_id
+        )
 
-        # update the depth and state map here as the membership event has been created
-        # through a different code path
-        depth += 1
-        state_map[(EventTypes.Member, creator.user.to_string())] = member_event_id
-
-        # we need the state group of the membership event as it is the current state group
-        event_to_state = (
-            await self._storage_controllers.state.get_state_group_for_events(
-                [member_event_id]
+        assert creation_context.state_group is not None
+        join_event_and_context = (
+            await UnpersistedEventContext.batch_persist_unpersisted_contexts(
+                [(join_event, join_context)],
+                room_id,
+                creation_context.state_group,
+                self.hs.get_datastores().state,
             )
         )
-        current_state_group = event_to_state[member_event_id]
+        await self.event_creation_handler.handle_new_client_event(
+            creator,
+            join_event_and_context,
+            ignore_shadow_ban=True,
+            ratelimit=False,
+        )
+
+        # The state group of the join, which the rest of the room builds on.
+        current_state_group = join_event_and_context[0][1].state_group
+        assert current_state_group is not None
 
         events_to_send = []
         # We treat the power levels override specially as this needs to be one
