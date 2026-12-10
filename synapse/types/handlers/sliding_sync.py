@@ -14,12 +14,14 @@
 
 import logging
 from collections import ChainMap
+from collections.abc import Set
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
     AbstractSet,
     Any,
     Callable,
+    Collection,
     Final,
     Generic,
     Mapping,
@@ -51,7 +53,9 @@ from synapse.types import (
     ThreadSubscriptionsToken,
     UserID,
 )
-from synapse.types.rest.client import SlidingSyncBody, StateValues
+from synapse.types.collections import FiniteCofiniteSet
+from synapse.types.rest.client import SlidingSyncBody
+from synapse.types.state import StateSet
 from synapse.util.clock import Clock
 from synapse.util.duration import Duration
 
@@ -527,6 +531,149 @@ class SlidingSyncResult:
         )
 
 
+@attr.s(slots=True, auto_attribs=True, frozen=True)
+class RequiredStateConfig:
+    """
+    A description of what state is required.
+
+    Unified model used by both old-draft MSC4186 and v4 Sync.
+    """
+
+    static_set: StateSet
+    """
+    Set of statically-requested state (i.e. the state excluding lazy-loading members).
+    """
+
+    add_lazy_members: bool
+    """
+    Whether the client has requested the inclusion of lazy-loading members.
+    """
+
+    def requires(self, state_key_tuple: StateKey, *, lazy_members: Set[str]) -> bool:
+        """
+        Does this config require the given state?
+
+        For an intuitive explanation:
+            - we first add what's in `include`
+            - we then add all state whose state key is in `include_state_keys_for_any_type`,
+              no matter what event type
+            - we then subtract what's in `exclude`
+            - we then subtract all state whose state key is in `exclude_state_keys_for_any_type`,
+              no matter what event type
+            - we then add the `m.room.member` state for each lazy member
+
+        Since this is a boolean filter with early exit, the code is written in reverse order.
+
+        Args:
+            state_key_tuple: the (event type, state key) pair of the state event we are considering
+                including
+
+            lazy_members: set of User IDs that are the lazy-loaded members in this sync
+        """
+
+        if state_key_tuple in self.static_set:
+            return True
+
+        event_type, state_key = state_key_tuple
+
+        if (
+            self.add_lazy_members
+            and event_type == EventTypes.Member
+            and state_key in lazy_members
+        ):
+            return True
+
+        return False
+
+    @staticmethod
+    def from_v4_sync_request(
+        request: SlidingSyncBody.CommonRoomParameters.RequiredStateRequest,
+    ) -> "RequiredStateConfig":
+        """
+        Create a RequiredStateConfig from the `required_state` request parameter.
+        """
+
+        def convert_elements(
+            elements: Collection[
+                SlidingSyncBody.CommonRoomParameters.RequiredStateRequest.Element
+            ],
+            *,
+            is_include_for_lazy_members: bool,
+        ) -> StateSet:
+            """
+            Given the list of `RequiredStateRequestElement`, convert to:
+                - a matching StateFilter
+                - a matching set of state keys in (*, state_key) patterns, as
+                  StateFilter currently can't handle those
+
+            Args:
+                is_include_for_lazy_members:
+                    True if this is the `include` filter for lazy-loaded members.
+                    In that case, the 'all state' element `{}` becomes 'all non-member state'.
+            """
+
+            base_set = StateSet.NONE
+
+            # (event_type, state_key), (None, state_key) and (event_type, None) pairs,
+            # with None meaning 'all event types' or 'all state keys'.
+            pairs: set[tuple[str | None, str | None]] = set()
+
+            for element in elements:
+                if element.type is Absent and element.state_key is Absent:
+                    # This is the 'all state' element
+                    if is_include_for_lazy_members:
+                        # But since `lazy_members` is enabled and this is the `include`
+                        # list, we treat it as 'all non-member state'.
+                        base_set = StateSet.ALL_NON_MEMBER
+                    else:
+                        # If we include all state, then nothing else we can include
+                        # matters
+                        return StateSet.ALL
+                else:
+                    pairs.add(
+                        (
+                            None if element.type is Absent else element.type,
+                            None if element.state_key is Absent else element.state_key,
+                        )
+                    )
+
+            return base_set | StateSet.from_pairs(pairs)
+
+        include = convert_elements(
+            request.include, is_include_for_lazy_members=request.lazy_members
+        )
+        exclude = convert_elements(request.exclude, is_include_for_lazy_members=False)
+
+        return RequiredStateConfig(
+            static_set=include - exclude,
+            add_lazy_members=request.lazy_members,
+        )
+
+    def union(self, other: "RequiredStateConfig") -> "RequiredStateConfig":
+        """
+        Returns a RequiredStateConfig that would return the union of state given by
+        this RequiredStateConfig and the other RequiredStateConfig.
+        """
+
+        static_set = self.static_set | other.static_set
+
+        # `lazy_members` is meaningful if the set of statically-requested state
+        # doesn't already contain all `m.room.member` events
+        # (If it _does_ contain all member events, then there's no point to have lazy members)
+        lazy_members_meaningful = (
+            static_set.get_state_keys_for_event_type(EventTypes.Member)
+            != FiniteCofiniteSet.ALL
+        )
+
+        add_lazy_members = (
+            self.add_lazy_members or other.add_lazy_members
+        ) and lazy_members_meaningful
+
+        return RequiredStateConfig(
+            static_set=static_set, add_lazy_members=add_lazy_members
+        )
+
+
 # We can't freeze this class because we want to update it in place with the
 # de-duplicated data.
 @attr.s(slots=True, auto_attribs=True, frozen=True)
@@ -537,9 +684,7 @@ class RoomSyncConfig:
     Attributes:
         timeline_limit: The maximum number of events to return in the timeline.
 
-        required_state_map: Map from state event type to state_keys requested for the
-            room. The values are close to `StateKey` but actually use a syntax where you
-            can provide `*` wildcard and `$LAZY` for lazy-loading room members.
+        required_state: What state the client has requested. See `RequiredStateConfig`
 
         sticky_events: Whether to fetch sticky events for the room, i.e. the room is
             in scope for the sticky events extension (MSC4480), as per its
@@ -564,7 +709,7 @@ class RoomSyncConfig:
     """
 
     timeline_limit: int
-    required_state_map: Mapping[str, AbstractSet[str]]
+    required_state: RequiredStateConfig
     sticky_events: bool = False
 
     @classmethod
@@ -582,63 +727,11 @@ class RoomSyncConfig:
             sticky_events: Whether to fetch sticky events for the room (see
                 `RoomSyncConfig.sticky_events`).
         """
-        required_state_map: dict[str, set[str]] = {}
-        for (
-            state_type,
-            state_key,
-        ) in room_params.required_state:
-            # If we already have a wildcard for this specific `state_key`, we don't need
-            # to add it since the wildcard already covers it.
-            if state_key in required_state_map.get(StateValues.WILDCARD, set()):
-                continue
-
-            # If we already have a wildcard `state_key` for this `state_type`, we don't need
-            # to add anything else
-            if StateValues.WILDCARD in required_state_map.get(state_type, set()):
-                continue
-
-            # If we're getting wildcards for the `state_type` and `state_key`, that's
-            # all that matters so get rid of any other entries
-            if state_type == StateValues.WILDCARD and state_key == StateValues.WILDCARD:
-                required_state_map = {StateValues.WILDCARD: {StateValues.WILDCARD}}
-                # We can break, since we don't need to add anything else
-                break
-
-            # If we're getting a wildcard for the `state_type`, get rid of any other
-            # entries with the same `state_key`, since the wildcard will cover it already.
-            elif state_type == StateValues.WILDCARD:
-                # Get rid of any entries that match the `state_key`
-                #
-                # Make a copy so we don't run into an error: `dictionary changed size
-                # during iteration`, when we remove items
-                for (
-                    existing_state_type,
-                    existing_state_key_set,
-                ) in list(required_state_map.items()):
-                    # Make a copy so we don't run into an error: `Set changed size during
-                    # iteration`, when we filter out and remove items
-                    for existing_state_key in existing_state_key_set.copy():
-                        if existing_state_key == state_key:
-                            existing_state_key_set.remove(state_key)
-
-                    # If we've the left the `set()` empty, remove it from the map
-                    if existing_state_key_set == set():
-                        required_state_map.pop(existing_state_type, None)
-
-            # If we're getting a wildcard `state_key`, get rid of any other state_keys
-            # for this `state_type` since the wildcard will cover it already.
-            if state_key == StateValues.WILDCARD:
-                required_state_map[state_type] = {state_key}
-            # Otherwise, just add it to the set
-            else:
-                if required_state_map.get(state_type) is None:
-                    required_state_map[state_type] = {state_key}
-                else:
-                    required_state_map[state_type].add(state_key)
-
         return cls(
             timeline_limit=room_params.timeline_limit,
-            required_state_map=required_state_map,
+            required_state=RequiredStateConfig.from_v4_sync_request(
+                room_params.required_state
+            ),
             sticky_events=sticky_events,
         )
 
@@ -650,83 +743,19 @@ class RoomSyncConfig:
         superset union of the two.
         """
         timeline_limit = self.timeline_limit
-        required_state_map = {
-            event_type: set(state_keys)
-            for event_type, state_keys in self.required_state_map.items()
-        }
 
         # Take the highest timeline limit
         if timeline_limit < other_room_sync_config.timeline_limit:
             timeline_limit = other_room_sync_config.timeline_limit
 
         # Union the required state
-        for (
-            state_type,
-            state_key_set,
-        ) in other_room_sync_config.required_state_map.items():
-            # If we already have a wildcard for everything, we don't need to add
-            # anything else
-            if StateValues.WILDCARD in required_state_map.get(
-                StateValues.WILDCARD, set()
-            ):
-                break
-
-            # If we already have a wildcard `state_key` for this `state_type`, we don't need
-            # to add anything else
-            if StateValues.WILDCARD in required_state_map.get(state_type, set()):
-                continue
-
-            # If we're getting wildcards for the `state_type` and `state_key`, that's
-            # all that matters so get rid of any other entries
-            if (
-                state_type == StateValues.WILDCARD
-                and StateValues.WILDCARD in state_key_set
-            ):
-                required_state_map = {state_type: {StateValues.WILDCARD}}
-                # We can break, since we don't need to add anything else
-                break
-
-            for state_key in state_key_set:
-                # If we already have a wildcard for this specific `state_key`, we don't need
-                # to add it since the wildcard already covers it.
-                if state_key in required_state_map.get(StateValues.WILDCARD, set()):
-                    continue
-
-                # If we're getting a wildcard for the `state_type`, get rid of any other
-                # entries with the same `state_key`, since the wildcard will cover it already.
-                if state_type == StateValues.WILDCARD:
-                    # Get rid of any entries that match the `state_key`
-                    #
-                    # Make a copy so we don't run into an error: `dictionary changed size
-                    # during iteration`, when we remove items
-                    for existing_state_type, existing_state_key_set in list(
-                        required_state_map.items()
-                    ):
-                        # Make a copy so we don't run into an error: `Set changed size during
-                        # iteration`, when we filter out and remove items
-                        for existing_state_key in existing_state_key_set.copy():
-                            if existing_state_key == state_key:
-                                existing_state_key_set.remove(state_key)
-
-                        # If we've the left the `set()` empty, remove it from the map
-                        if existing_state_key_set == set():
-                            required_state_map.pop(existing_state_type, None)
-
-                # If we're getting a wildcard `state_key`, get rid of any other state_keys
-                # for this `state_type` since the wildcard will cover it already.
-                if state_key == StateValues.WILDCARD:
-                    required_state_map[state_type] = {state_key}
-                    break
-                # Otherwise, just add it to the set
-                else:
-                    if required_state_map.get(state_type) is None:
-                        required_state_map[state_type] = {state_key}
-                    else:
-                        required_state_map[state_type].add(state_key)
+        required_state = self.required_state.union(
+            other_room_sync_config.required_state
+        )
 
         return RoomSyncConfig(
             timeline_limit,
-            required_state_map,
+            required_state,
             sticky_events=self.sticky_events or other_room_sync_config.sticky_events,
         )
 
@@ -747,7 +776,7 @@ class RoomSyncConfig:
         combined = other_room_sync_config.combine_room_sync_config(self)
         return (
             combined.timeline_limit != other_room_sync_config.timeline_limit
-            or combined.required_state_map != other_room_sync_config.required_state_map
+            or combined.required_state != other_room_sync_config.required_state
         )
 
     def must_await_full_state(
@@ -769,53 +798,36 @@ class RoomSyncConfig:
             is_mine_id: a callable which confirms if a given state_key matches a mxid
                of a local user
         """
-        wildcard_state_keys = self.required_state_map.get(StateValues.WILDCARD)
         # Requesting *all* state in the room so we have to wait
-        if (
-            wildcard_state_keys is not None
-            and StateValues.WILDCARD in wildcard_state_keys
-        ):
+        if self.required_state.static_set == StateSet.ALL:
             return True
 
-        # If the wildcards don't refer to remote user IDs, then we don't need to wait
-        # for full state.
-        if wildcard_state_keys is not None:
-            for possible_user_id in wildcard_state_keys:
-                if not possible_user_id[0].startswith(UserID.SIGIL):
-                    # Not a user ID
-                    continue
+        membership_state_keys_set = (
+            self.required_state.static_set.get_state_keys_for_event_type(
+                EventTypes.Member
+            )
+        )
 
-                localpart_hostname = possible_user_id.split(":", 1)
-                if len(localpart_hostname) < 2:
-                    # Not a user ID
-                    continue
+        membership_state_keys = membership_state_keys_set.finite_values()
+        if membership_state_keys is None:
+            # The user is requesting a cofinite set of member state, which therefore
+            # may include unknown remote users.
+            # We have to wait.
+            return True
 
-                if not is_mine_id(possible_user_id):
+        # We must wait if any remote users.
+        # If it's only local users, the partial state will cover us.
+        for user_id in membership_state_keys:
+            # Check if the requested state key actually looks like a user ID.
+            # It's possible the client requested a state_key with wildcard event types,
+            # e.g. `include: {"state_key": "wombat"}`,
+            # in which case we should avoid blocking on an impossible membership event.
+            if user_id.startswith(UserID.SIGIL) and ":" in user_id:
+                # This looks like a User ID
+                if not is_mine_id(user_id):
+                    # This is not our User ID, so we have to wait
                     return True
 
-        membership_state_keys = self.required_state_map.get(EventTypes.Member)
-        # We aren't requesting any membership events at all so the partial state will
-        # cover us.
-        if membership_state_keys is None:
-            return False
-
-        # If we're requesting entirely local users, the partial state will cover us.
-        for user_id in membership_state_keys:
-            if user_id == StateValues.ME:
-                continue
-            # We're lazy-loading membership so we can just return the state we have.
-            # Lazy-loading means we include membership for any event `sender` or
-            # membership change target in the timeline but since we had to auth those
-            # timeline events, we will have the membership state for them (including
-            # from remote senders).
-            elif user_id == StateValues.LAZY:
-                continue
-            elif user_id == StateValues.WILDCARD:
-                return False
-            elif not is_mine_id(user_id):
-                return True
-
-        # Local users only so the partial state will cover us.
         return False
 
 

@@ -1488,6 +1488,7 @@ class LegacySlidingSyncRestServlet(RestServlet):
         ).convert(
             pos=from_token_string if from_token_string is not None else Absent,
             timeout=timeout,
+            requester_user_id=user,
         )
 
         # Tag and log useful data to differentiate requests.
