@@ -133,6 +133,14 @@ and it self-heals after the upgrade completes.
 Where it's easy to do so, we may make a best-effort attempt at keeping replication compatible
 between adjacent Synapse versions, but administrators should not rely on this.
 
+# Upgrading to v1.168.0
+
+## Packagers: the Rust extension now uses aws-lc-rs
+
+Synapse's Rust extension now uses rustls with its aws-lc-rs crypto provider.
+This needs the `aws-lc-rs` and `aws-lc-sys` crates, and rustls's `aws_lc_rs`
+feature.
+
 # Upgrading to v1.167.0
 
 ## Default MatrixRTC LiveKit endpoints and `org.matrix.msc4195.stable`
