@@ -1878,6 +1878,15 @@ class RoomCreationHandler:
         )
 
         if preset_config["encrypted"] or room_encryption_event:
+            if self.config.room.prevent_room_encryption_setup:
+                # This check also exists in `EventValidator` but raising it here prevents
+                # rooms being half-created.
+                raise SynapseError(
+                    HTTPStatus.FORBIDDEN,
+                    "Enabling end-to-end encryption is not allowed on this homeserver",
+                    errcode=Codes.FORBIDDEN,
+                )
+
             if self._default_power_level_content_override:
                 override = self._default_power_level_content_override.get(preset_name)
                 if override is not None:
@@ -2069,6 +2078,16 @@ class RoomContextHandler:
         filtered = await filter_evts([event])
         if not filtered:
             raise AuthError(403, "You don't have permission to access that event.")
+
+        if (
+            event.internal_metadata.outlier
+            and event.type == EventTypes.Member
+            and event.state_key == user.to_string()
+        ):
+            # An out-of-band membership (a remote invite, a knock, or a leave that
+            # rejects either) has no state or neighbouring events on this server.
+            # The event itself is served by `/rooms/{roomId}/event/{eventId}`.
+            raise NotFoundError("No context is available for this event")
 
         results = await self.store.get_events_around(
             room_id, event_id, before_limit, after_limit, event_filter

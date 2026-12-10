@@ -1,3 +1,120 @@
+# Synapse 1.167.0 (2026-12-08)
+
+Please check [the relevant section in the upgrade notes](https://github.com/element-hq/synapse/blob/develop/docs/upgrade.md#upgrading-to-v11670) as this release includes built-in support for [MSC4195](https://github.com/matrix-org/matrix-spec-proposals/pull/4195) LiveKit endpoints.
+
+No significant changes since 1.167.0rc1.
+
+
+
+
+# Synapse 1.167.0rc1 (2026-12-01)
+
+Please check [the relevant section in the upgrade notes](https://github.com/element-hq/synapse/blob/develop/docs/upgrade.md#upgrading-to-v11670) as this release includes built-in support for [MSC4195](https://github.com/matrix-org/matrix-spec-proposals/pull/4195) LiveKit endpoints.
+
+## Features
+
+- Include sticky event senders in lazy-loaded members for sliding sync, and apply the `limit` of the sticky events extension per room. ([\#20376](https://github.com/element-hq/synapse/issues/20376))
+- Serve the LiveKit endpoints from [MSC4195](https://github.com/matrix-org/matrix-spec-proposals/pull/4195) by default when no application service proxies them and add the `matrix_rtc.advertise_msc4195_stable` (defaults to `false`) config option for advertising `org.matrix.msc4195.stable`. ([\#20569](https://github.com/element-hq/synapse/issues/20569))
+
+## Bugfixes
+
+- Fix a bug where an initial `/sync` would not return the leave when a remote invite was rescinded by the inviter or, with `include_leave`, rejected by the user. ([\#20453](https://github.com/element-hq/synapse/issues/20453))
+- Fix a bug where appservices could stay down indefinitely if a failed send had already started a recoverer for one of them before the scheduler started. ([\#20458](https://github.com/element-hq/synapse/issues/20458))
+- Fix a long-standing bug where an event purged (e.g. by message retention) before its [MSC2228](https://github.com/matrix-org/matrix-spec-proposals/pull/2228) expiry time would prevent all subsequent self-destructing events from being expired. ([\#20493](https://github.com/element-hq/synapse/issues/20493))
+- Fix 500s for a room the server is not in, after the user rejected its invite or rescinded their knock: `GET /_matrix/client/v3/rooms/{roomId}/state`, `/state/{eventType}/{stateKey}`, `/members` and `/rooms/{roomId}/initialSync` now return a 403, and `/rooms/{roomId}/context/{eventId}` on the user's own membership event a 404. ([\#20500](https://github.com/element-hq/synapse/issues/20500))
+- Fix a long-standing bug where a user could forget a room they still had a pending invite to or knock on, if the server was not in the room. ([\#20501](https://github.com/element-hq/synapse/issues/20501))
+- Expose the `Retry-After` header to cross-origin browser clients on rate-limited responses. ([\#20548](https://github.com/element-hq/synapse/issues/20548))
+- Refuse outbound federation requests to a destination whose port is not 1-5 ASCII digits up to 65535. ([\#20560](https://github.com/element-hq/synapse/issues/20560))
+- Fix OpenID Connect Back-Channel Logout answering with a 500 instead of a 400 for a logout token signed with a `kid` that is not in the provider's JWKS. ([\#20581](https://github.com/element-hq/synapse/issues/20581))
+
+## Updates to the Docker image
+
+- Fix the `amd64` Docker image shipping an unusable copy of the `arm64` system libraries, including a second copy of glibc that was never updated by `apt`. Contributed by @FrenchGithubUser @Famedly. ([\#20529](https://github.com/element-hq/synapse/issues/20529))
+
+## Improved Documentation
+
+- Document `thread_subscriptions` stream writer and fix documentation of `quarantined_media_changes` stream writer. ([\#19746](https://github.com/element-hq/synapse/issues/19746))
+- Fix the documentation of the `allowed_lifetime_min` and `allowed_lifetime_max` retention options, and remove the `min_lifetime` retention option, which Synapse doesn't act on, from the documentation. ([\#20520](https://github.com/element-hq/synapse/issues/20520))
+
+## Deprecations and Removals
+
+- Drop support for SQLite versions older than 3.40.0. The older versions had previously been announced as unsupported but Synapse would not check the version at startup. ([\#20426](https://github.com/element-hq/synapse/issues/20426))
+
+## Internal Changes
+
+- Add undocumented option to prevent local users setting up end-to-end encryption in rooms. ([\#20558](https://github.com/element-hq/synapse/issues/20558))
+- Add foundations for a Rust backed database pool. ([\#19997](https://github.com/element-hq/synapse/issues/19997), [\#19998](https://github.com/element-hq/synapse/issues/19998))
+- Improve the rendering of the list/sequence inequality errors produced by `assertEqual` in the tests. ([\#20260](https://github.com/element-hq/synapse/issues/20260))
+- Improve memory usage of `get_server_acl_for_room` cache by not compiling regex for non-glob, `*` and `*suffix` entries on a room's server ACL, and matching them directly instead. Contributed by [Sky](https://matrix.to/#/@sky:codestorm.net). ([\#20382](https://github.com/element-hq/synapse/issues/20382))
+- Add a Rust `Clock::sleep` method. ([\#20508](https://github.com/element-hq/synapse/issues/20508))
+- Fix cache reloading when multiple homeservers are loaded in the same process. ([\#20512](https://github.com/element-hq/synapse/issues/20512))
+- Pin Python versions used in CI (avoid using new incompatible Python versions). ([\#20531](https://github.com/element-hq/synapse/issues/20531))
+- Auto-format CI scripts with VSCode. ([\#20532](https://github.com/element-hq/synapse/issues/20532))
+- Prevent "Schema Diff" CI job outputting spurious `pg_attver` changes. ([\#20533](https://github.com/element-hq/synapse/issues/20533))
+- Fix failing PyO3 Cargo CI builds when Python interpreter changes (e.g. a new GitHub runner image with a new Python version). ([\#20539](https://github.com/element-hq/synapse/issues/20539))
+- Add a script for checking signed json signatures. ([\#20540](https://github.com/element-hq/synapse/issues/20540))
+- Build the federation `Authorization` header in Rust, signing the same encoded body that is sent. ([\#20545](https://github.com/element-hq/synapse/issues/20545))
+- Support reading null event IDs from the `state_groups_state` table. Future versions of Synapse will start writing such rows. ([\#20556](https://github.com/element-hq/synapse/issues/20556))
+- Support undocumented options in the configuration schema. ([\#20557](https://github.com/element-hq/synapse/issues/20557))
+- Fix the minimum Rust dependency versions in `rust/Cargo.toml`, some of which were too old to build Synapse, and test them in CI. Contributed by @l5yth. ([\#20565](https://github.com/element-hq/synapse/issues/20565), [\#20571](https://github.com/element-hq/synapse/issues/20571), [\#20572](https://github.com/element-hq/synapse/issues/20572))
+- Add a Rust parser for the server names the federation client accepts. ([\#20567](https://github.com/element-hq/synapse/issues/20567))
+- Add a Rust IP blocklist for IP-literal federation destinations. ([\#20568](https://github.com/element-hq/synapse/issues/20568))
+- Cancelling a Deferred backed by a Rust future now aborts the Rust task. ([\#20576](https://github.com/element-hq/synapse/issues/20576))
+- Small simplification to `add_local_messages_from_client_to_device_inbox`. ([\#20579](https://github.com/element-hq/synapse/issues/20579))
+
+
+
+
+# Synapse 1.166.0 (2026-11-24)
+
+No significant changes since 1.166.0rc1.
+
+
+
+
+# Synapse 1.166.0rc1 (2026-11-17)
+
+## Features
+
+- Allow guest user access for application service proxying to `/rtc/transports` and `/rtc/livekit/*`. ([\#20299](https://github.com/element-hq/synapse/issues/20299))
+- Add experimental support for [MSC4536](https://github.com/matrix-org/matrix-spec-proposals/pull/4536) profiles query endpoint. ([\#20332](https://github.com/element-hq/synapse/issues/20332))
+- Update experimental [MSC4388](https://github.com/matrix-org/matrix-spec-proposals/pull/4388) (sign-in with QR code) implementation to add rate limiting, configurable session TTL, and correct auth responses. ([\#20404](https://github.com/element-hq/synapse/issues/20404))
+- Add a `synapse_thread_cpu_seconds_total` metric that reports CPU time per thread type, e.g. the main thread, each threadpool and the Rust tokio runtime. ([\#20405](https://github.com/element-hq/synapse/issues/20405))
+
+## Bugfixes
+
+- Fix a bug where downloading remote media over federation could fail when the multipart response was split across network chunks, for example with a long redirect URL. Contributed by @ankit373. ([\#20282](https://github.com/element-hq/synapse/issues/20282))
+- Fix a bug introduced in Synapse v1.30.0 where `synapse.logging.RemoteHandler` stopped sending logs shortly after connecting. Thanks to @haarp for the diagnosis. ([\#20389](https://github.com/element-hq/synapse/issues/20389))
+- Fix the `/_synapse/admin/v1/statistics/database/rooms` Admin API failing with a 500 error when Postgres has no statistics, or no most common `room_id` values, for one of the tables it checks. ([\#20390](https://github.com/element-hq/synapse/issues/20390))
+- Fix logging breaking after a `SIGHUP` reload when stdout and stderr are redirected to the logs. ([\#20402](https://github.com/element-hq/synapse/issues/20402))
+- Fix a bug introduced in Synapse v1.146.0 where failed remote media downloads and URL previews would leave behind empty files in the media store. ([\#20429](https://github.com/element-hq/synapse/issues/20429))
+- Fix race where a sync from an older token, built while another sync for the device was still running, did not return some memberships in rooms. Introduced in v1.163.0. ([\#20435](https://github.com/element-hq/synapse/issues/20435))
+- Ignore events from other rooms in `latest_events` when handling experimental [MSC4242](https://github.com/matrix-org/matrix-spec-proposals/pull/4242) state DAG `/get_missing_events` requests. ([\#20436](https://github.com/element-hq/synapse/issues/20436))
+- Fix a bug introduced in Synapse 1.149.0 where an empty `m.invite_permission_config` account data event would take precedence over [MSC4155](https://github.com/matrix-org/matrix-spec-proposals/pull/4155) invite filtering rules. ([\#20476](https://github.com/element-hq/synapse/issues/20476))
+- Fix notary key queries without a `minimum_valid_until_ts` being rejected since the switch to Pydantic v2. ([\#20477](https://github.com/element-hq/synapse/issues/20477))
+- Fix sliding sync and `/keys/changes` not reporting a user in `device_lists.changed` when they join a room after being invited. ([\#20487](https://github.com/element-hq/synapse/issues/20487))
+- Fix `/leave`, `/invite`, `/ban` and `/kick` returning a 500 error in some rooms the server is not in, such as when leaving a room again after rejecting an invite or rescinding a knock that could not be sent over federation. ([\#20499](https://github.com/element-hq/synapse/issues/20499))
+
+## Improved Documentation
+
+- Clarify in the admin API docs that per-user ratelimit overrides only apply to message sending, and what deleting an override does. Contributed by @chiliec. ([\#20245](https://github.com/element-hq/synapse/issues/20245))
+- Document that the [MSC4143](https://github.com/matrix-org/matrix-spec-proposals/pull/4143) transports endpoint can be run on a worker process. ([\#20482](https://github.com/element-hq/synapse/issues/20482))
+
+## Internal Changes
+
+- Add "ESS" to the bug report template. ([\#20475](https://github.com/element-hq/synapse/issues/20475))
+- Note that the `experimental_features.server_announcements.room_avatar_path` option is not currently functional. ([\#20490](https://github.com/element-hq/synapse/issues/20490))
+- Reload the TLS certificate on SIGHUP by rebuilding the server TLS context in place rather than replacing each listener's TLS factory. ([\#20491](https://github.com/element-hq/synapse/issues/20491))
+- Mitigate potential database performance issues with Postgres 18 by updating the statistics for `device_lists_changes_in_room`. ([\#20495](https://github.com/element-hq/synapse/issues/20495))
+- Remove useless "is the tag checked out?" check in the upload stage of the release process. ([\#20505](https://github.com/element-hq/synapse/issues/20505))
+- Fix running homeserver shutdown handlers at the end of each test. ([\#20509](https://github.com/element-hq/synapse/issues/20509))
+- Avoid using apt-key in CI as it was removed in Ubuntu 26.04. ([\#20511](https://github.com/element-hq/synapse/issues/20511))
+- Reduce memory usage of running the unit tests. ([\#20513](https://github.com/element-hq/synapse/issues/20513))
+- Fix the `portdb` CI test job by upgrading the PostgreSQL client that the runner image preinstalls. ([\#20522](https://github.com/element-hq/synapse/issues/20522))
+
+
+
+
 # Synapse 1.165.0 (2026-11-10)
 
 Please check the [relevant section in the upgrade

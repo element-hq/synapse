@@ -17,8 +17,11 @@
 
 """Tests REST events for /rtc/transports and RTC config parsing and /versions setup."""
 
+import os
+import tempfile
 import unittest as stdlib_unittest
 
+import yaml
 from pydantic import ValidationError
 
 from twisted.internet.testing import MemoryReactor
@@ -27,6 +30,7 @@ from synapse.config.matrixrtc import TransportConfigModel
 from synapse.rest import admin
 from synapse.rest.client import login, matrixrtc, register, room, versions
 from synapse.server import HomeServer
+from synapse.types import JsonDict
 from synapse.util.clock import Clock
 
 from tests import unittest
@@ -65,6 +69,11 @@ class MatrixRtcTestCase(HomeserverTestCase):
         matrixrtc.register_servlets,
     ]
 
+    def default_config(self) -> JsonDict:
+        config = super().default_config()
+        config["allow_guest_access"] = True
+        return config
+
     def prepare(
         self, reactor: MemoryReactor, clock: Clock, homeserver: HomeServer
     ) -> None:
@@ -84,6 +93,25 @@ class MatrixRtcTestCase(HomeserverTestCase):
     def test_matrixrtc_endpoint_requires_authentication(self) -> None:
         channel = self.make_request("GET", f"{PATH_PREFIX}/rtc/transports")
         self.assertEqual(401, channel.code, channel.json_body)
+
+    @override_config(
+        {
+            "experimental_features": {"msc4143_enabled": True},
+            "matrix_rtc": {"transports": [RTC_ENDPOINT]},
+        }
+    )
+    def test_matrixrtc_endpoint_allows_guest_access(self) -> None:
+        channel = self.make_request(
+            "POST", "/_matrix/client/v3/register?kind=guest", b"{}"
+        )
+        self.assertEqual(200, channel.code, channel.json_body)
+        guest_tok = channel.json_body["access_token"]
+
+        channel = self.make_request(
+            "GET", f"{PATH_PREFIX}/rtc/transports", access_token=guest_tok
+        )
+        self.assertEqual(200, channel.code, channel.json_body)
+        self.assert_dict({"rtc_transports": [RTC_ENDPOINT]}, channel.json_body)
 
     @override_config(
         {
@@ -266,6 +294,77 @@ class MatrixRtcVersionsTestCase(HomeserverTestCase):
         self.assertEqual(channel.code, 200, channel.result)
         self.assertTrue(
             channel.json_body["unstable_features"]["org.matrix.msc4143.stable"]
+        )
+
+    def test_msc4195_stable_true_by_default(self) -> None:
+        """The default implementation includes all the stable endpoints."""
+        channel = self.make_request("GET", "/_matrix/client/versions")
+        self.assertEqual(channel.code, 200, channel.result)
+        self.assertTrue(
+            channel.json_body["unstable_features"]["org.matrix.msc4195.stable"]
+        )
+
+    @unittest.override_config({"matrix_rtc": {"advertise_msc4195_stable": False}})
+    def test_msc4195_stable_option_ignored_without_appservice(self) -> None:
+        channel = self.make_request("GET", "/_matrix/client/versions")
+        self.assertEqual(channel.code, 200, channel.result)
+        self.assertTrue(
+            channel.json_body["unstable_features"]["org.matrix.msc4195.stable"]
+        )
+
+
+class MatrixRtcAppserviceVersionsTestCase(HomeserverTestCase):
+    """Tests that org.matrix.msc4195.stable is advertised as configured when an
+    application service proxies the LiveKit endpoints."""
+
+    servlets = [versions.register_servlets]
+
+    def default_config(self) -> JsonDict:
+        config = super().default_config()
+        with tempfile.NamedTemporaryFile(
+            mode="w", prefix="as_livekit_config", delete=False
+        ) as f:
+            self.addCleanup(os.remove, f.name)
+            yaml.dump(
+                {
+                    "id": "livekit",
+                    "url": None,
+                    "as_token": "as_token",
+                    "hs_token": "hs_token",
+                    "sender_localpart": "livekit",
+                    "namespaces": {},
+                    "io.element.msc4512.proxy_prefix": "rtc/livekit",
+                    "io.element.msc4512.proxy_url": "http://lk-jwt-service.example.com",
+                },
+                f,
+            )
+            config["app_service_config_files"] = [f.name]
+        config.setdefault("experimental_features", {}).setdefault(
+            "msc4512_enabled", True
+        )
+        return config
+
+    def test_msc4195_stable_false_by_default(self) -> None:
+        channel = self.make_request("GET", "/_matrix/client/versions")
+        self.assertEqual(channel.code, 200, channel.result)
+        self.assertFalse(
+            channel.json_body["unstable_features"]["org.matrix.msc4195.stable"]
+        )
+
+    @unittest.override_config({"matrix_rtc": {"advertise_msc4195_stable": True}})
+    def test_msc4195_stable_true_if_enabled(self) -> None:
+        channel = self.make_request("GET", "/_matrix/client/versions")
+        self.assertEqual(channel.code, 200, channel.result)
+        self.assertTrue(
+            channel.json_body["unstable_features"]["org.matrix.msc4195.stable"]
+        )
+
+    @unittest.override_config({"experimental_features": {"msc4512_enabled": False}})
+    def test_msc4195_stable_true_if_proxying_disabled(self) -> None:
+        channel = self.make_request("GET", "/_matrix/client/versions")
+        self.assertEqual(channel.code, 200, channel.result)
+        self.assertTrue(
+            channel.json_body["unstable_features"]["org.matrix.msc4195.stable"]
         )
 
 

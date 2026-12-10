@@ -1,0 +1,1 @@
+Relax version requirement for `ed25519-dalek` Rust crate to allow building in Fedora. Contributed by @OlegGirko.
