@@ -1500,9 +1500,10 @@ class RoomCreationHandler:
         ]
         | None = None,
     ) -> tuple[int, str, int]:
-        """Sends the initial events into a new room. Sends the room creation, membership,
-        and power level events into the room sequentially, then creates and batches up the
-        rest of the events to persist as a batch to the DB.
+        """Sends the initial events into a new room: the create event, the creator's
+        join, the power levels and the rest of the initial state. The events after
+        the create event are built against an in-memory state map, and all of them
+        are persisted as one batch.
 
         `power_level_content_override` doesn't apply when initial state has
         power level state event content.
@@ -1638,15 +1639,10 @@ class RoomCreationHandler:
             state_map[(creation_event.type, creation_event.state_key)] = (
                 creation_event.event_id
             )
+            created_events[creation_event.event_id] = creation_event
 
-        ev = await self.event_creation_handler.handle_new_client_event(
-            requester=creator,
-            events_and_context=[(creation_event, creation_context)],
-            ratelimit=False,
-            ignore_shadow_ban=True,
-        )
         if room_version.msc4242_state_dags:
-            prev_state_events = [ev.event_id]
+            prev_state_events = [creation_event.event_id]
 
         logger.debug("Sending %s in new room", EventTypes.Member)
         join_content = await self.room_member_handler.prepare_membership_content(
@@ -1656,27 +1652,7 @@ class RoomCreationHandler:
             EventTypes.Member, join_content, True, state_key=creator_id
         )
 
-        assert creation_context.state_group is not None
-        join_event_and_context = (
-            await UnpersistedEventContext.batch_persist_unpersisted_contexts(
-                [(join_event, join_context)],
-                room_id,
-                creation_context.state_group,
-                self.hs.get_datastores().state,
-            )
-        )
-        await self.event_creation_handler.handle_new_client_event(
-            creator,
-            join_event_and_context,
-            ignore_shadow_ban=True,
-            ratelimit=False,
-        )
-
-        # The state group of the join, which the rest of the room builds on.
-        current_state_group = join_event_and_context[0][1].state_group
-        assert current_state_group is not None
-
-        events_to_send = []
+        events_to_send = [(join_event, join_context)]
         # We treat the power levels override specially as this needs to be one
         # of the first events that get sent into a room.
         # If the `initial_state` has `EventTypes.PowerLevels` content, use it.
@@ -1835,10 +1811,14 @@ class RoomCreationHandler:
             )
             events_to_send.append((topic_event, topic_context))
 
+        # The create event's context has its state groups already. Store the state
+        # groups of the events after it, which follow on from the create event's.
         datastore = self.hs.get_datastores().state
-        events_and_context = (
+        assert creation_context.state_group is not None
+        events_and_context = [(creation_event, creation_context)]
+        events_and_context += (
             await UnpersistedEventContext.batch_persist_unpersisted_contexts(
-                events_to_send, room_id, current_state_group, datastore
+                events_to_send, room_id, creation_context.state_group, datastore
             )
         )
 
