@@ -1,0 +1,1 @@
+Fix a long-standing bug where a module's `check_event_allowed` callback was given incomplete room state for the initial events of a new room, and replacing one of those events left the room with extra forward extremities.
