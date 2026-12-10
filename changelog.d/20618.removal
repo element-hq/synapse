@@ -1,0 +1,1 @@
+Remove support for unstable [MSC4284](https://github.com/matrix-org/matrix-spec-proposals/pull/4284) policy servers: the `/_matrix/policy/unstable/org.matrix.msc4284/sign` endpoint and the `org.matrix.msc4284.policy` state event. Contributed by Joel Mathew Joseph.
