@@ -23,10 +23,10 @@ import logging
 import urllib.parse
 from typing import TYPE_CHECKING, Iterable, TypeVar
 
-import bleach
 import jinja2
 from markupsafe import Markup
 from prometheus_client import Counter
+import turbohtml
 
 from synapse.api.constants import EventContentFields, EventTypes, Membership, RoomTypes
 from synapse.api.errors import StoreError
@@ -964,8 +964,8 @@ def safe_markup(raw_html: str) -> Markup:
         A Markup object ready to safely use in a Jinja template.
     """
     return Markup(
-        bleach.linkify(
-            bleach.clean(
+        turbohtml.linkify(
+            turbohtml.sanitize(
                 raw_html,
                 tags=ALLOWED_TAGS,
                 attributes=ALLOWED_ATTRS,
@@ -986,7 +986,7 @@ def safe_text(raw_text: str) -> Markup:
         A Markup object ready to safely use in a Jinja template.
     """
     return Markup(
-        bleach.linkify(bleach.clean(raw_text, tags=[], attributes=[], strip=False))
+        turbohtml.linkify(turbohtml.sanitize(raw_text, tags=[], attributes=[], strip=False))
     )
 
 
