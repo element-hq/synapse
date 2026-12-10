@@ -791,6 +791,10 @@ class EventCreationHandler:
                 if prev_event_id
                 else None
             )
+            if prev_event is None and prev_event_id and batched_events:
+                # The sender's membership event may be from the same batch, and
+                # so not in the database yet.
+                prev_event = batched_events.get(prev_event_id)
             if not prev_event or prev_event.membership != Membership.JOIN:
                 logger.warning(
                     (

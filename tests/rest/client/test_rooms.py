@@ -802,7 +802,7 @@ class RoomsCreateTestCase(RoomBase):
         self.assertEqual(HTTPStatus.OK, channel.code, channel.result)
         self.assertTrue("room_id" in channel.json_body)
         assert channel.resource_usage is not None
-        self.assertEqual(18, channel.resource_usage.db_txn_count)
+        self.assertEqual(17, channel.resource_usage.db_txn_count)
 
     def test_post_room_initial_state(self) -> None:
         # POST with initial_state config key, expect new room id
@@ -815,7 +815,19 @@ class RoomsCreateTestCase(RoomBase):
         self.assertEqual(HTTPStatus.OK, channel.code, channel.result)
         self.assertTrue("room_id" in channel.json_body)
         assert channel.resource_usage is not None
-        self.assertEqual(19, channel.resource_usage.db_txn_count)
+        self.assertEqual(18, channel.resource_usage.db_txn_count)
+
+    def test_post_room_initial_state_aliases(self) -> None:
+        # POST with an `m.room.aliases` event in initial_state, expect new room id.
+        # Creating that event checks that its sender has joined the room.
+        channel = self.make_request(
+            "POST",
+            "/createRoom",
+            b'{"initial_state":[{"type": "m.room.aliases", "state_key": "test", "content": {}}]}',
+        )
+
+        self.assertEqual(HTTPStatus.OK, channel.code, channel.result)
+        self.assertTrue("room_id" in channel.json_body)
 
     def test_post_room_topic(self) -> None:
         # POST with topic key, expect new room id
