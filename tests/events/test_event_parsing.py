@@ -116,8 +116,8 @@ class MappingNonStrKeyTestCase(TestCase):
     def test_contains(self) -> None:
         """`1` and `None` are not in the event, as with a dict."""
         self.assertTrue("type" in self.event)
-        self.assertFalse(1 in self.event)  # type: ignore[operator]
-        self.assertFalse(None in self.event)  # type: ignore[operator]
+        self.assertFalse(1 in self.event)
+        self.assertFalse(None in self.event)
 
     def test_getitem(self) -> None:
         """Looking up `1`, `None` or `(1, 2)` raises `KeyError` with the key as its
@@ -129,5 +129,5 @@ class MappingNonStrKeyTestCase(TestCase):
 
     def test_get(self) -> None:
         """`get` returns the default for the key `1`, as a dict does."""
-        self.assertIsNone(self.event.get(1))  # type: ignore[arg-type]
-        self.assertEqual(self.event.get(1, "default"), "default")  # type: ignore[arg-type]
+        self.assertIsNone(self.event.get(1))
+        self.assertEqual(self.event.get(1, "default"), "default")
