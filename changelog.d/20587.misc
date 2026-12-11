@@ -1,0 +1,1 @@
+Cancelling a Deferred backed by a Rust future now also cancels the Python awaitables it has started.
