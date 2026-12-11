@@ -1017,7 +1017,7 @@ class URLPreviewTests(unittest.HomeserverTestCase):
         )
         self.pump()
 
-        self.assertEqual(channel.code, 500)
+        self.assertEqual(channel.code, 400)
 
     def test_inline_data_url(self) -> None:
         """
