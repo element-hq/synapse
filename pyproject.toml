@@ -73,8 +73,7 @@ dependencies = [
     # end up with a broken installation, with recent MarkupSafe but old Jinja, we
     # add a lower bound to the Jinja2 dependency.
     "Jinja2>=3.0",
-    # 3.2.0 updates collections.abc imports to avoid Python 3.10 incompatibility.
-    "bleach>=3.2.0",
+    "turbohtml>=1.16.5",
     # pydantic 2.12 depends on typing-extensions>=4.14.1
     "typing-extensions>=4.14.1",
     # We enforce that we have a `cryptography` version that bundles an `openssl`
@@ -282,7 +281,6 @@ dev = [
     # Typechecking
     "mypy",
     "mypy-zope",
-    "types-bleach>=4.1.0",
     "types-jsonschema>=3.2.0",
     "types-netaddr>=0.8.0.6",
     "types-opentracing>=2.4.2",
