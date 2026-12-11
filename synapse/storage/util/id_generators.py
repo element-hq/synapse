@@ -532,9 +532,27 @@ class MultiWriterIdGenerator(AbstractStreamIdGenerator):
             self._in_flight_fetches.add(current_max)
 
         try:
-            stream_ids = self._sequence_gen.get_next_mult_txn(txn, n)
-
             with self._lock:
+                while True:
+                    # Advance the sequence. Check that the result did not roll back
+                    # such as what happens with HA Postgres when switching back replicas
+                    # after a failover. If a rollback is detected, continue advancing
+                    # the sequence until it has caught up to the last current_max. This
+                    # is safer than trying to set the Postgres sequence directly, which
+                    # can have race conditions between checking and setting the value.
+                    # Keep this inside the lock, to avoid
+                    stream_ids = self._sequence_gen.get_next_mult_txn(txn, n)
+
+                    # Using absolute values is slightly faster than multiple condition
+                    # statements checking negatives, because abs() is C optimized.
+                    abs_stream_id = abs(stream_ids[0])
+
+                    # The happy path is the first condition of this statement. The
+                    # smallest sequence value retrieved must be higher than the largest
+                    # current max position.
+                    if abs_stream_id > abs(current_max) or abs_stream_id == 1:
+                        break
+
                 self._unfinished_ids.update(stream_ids)
                 self._max_seen_allocated_stream_id = max(
                     self._max_seen_allocated_stream_id, self._unfinished_ids[-1]
