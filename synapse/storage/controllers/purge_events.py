@@ -175,6 +175,10 @@ class PurgeEventsStorageController:
             if state_group in to_delete:
                 continue
 
+            # We've found a state group that is still used, so we remove all of
+            # its previous state groups from `to_delete`. (Note that we stop
+            # once we reach a state group that is not in `to_delete`, so we
+            # don't duplicate work).
             in_use_group = prev_groups.get(state_group)
             while in_use_group is not None and in_use_group in to_delete:
                 to_delete.discard(in_use_group)
