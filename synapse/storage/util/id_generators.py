@@ -320,7 +320,7 @@ class MultiWriterIdGenerator(AbstractStreamIdGenerator):
             get_first_callback=lambda _: self._persisted_upto_position,
             sequence_name=sequence_name,
             list_of_stream_table_tuples=tables,
-            stream_name=None,
+            stream_name=stream_name,
             positive=positive,
         )
 
