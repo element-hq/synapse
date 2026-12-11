@@ -204,6 +204,27 @@ class DeferredCancellationTestCase(HomeserverTestCase):
         self.failureResultOf(d, defer.CancelledError)
 
     @logcontext_clean
+    def test_cancel_cancels_a_paused_python_awaitable(self) -> None:
+        """A Python awaitable that has fired but is waiting on a chained
+        deferred is cancelled through to that deferred."""
+        cancelled: list[bool] = []
+        inner: "defer.Deferred[None]" = defer.Deferred(lambda _: cancelled.append(True))
+        paused: "defer.Deferred[None]" = defer.succeed(None)
+        paused.addCallback(lambda _: inner)
+        self._patch_run_interaction(lambda *args, **kwargs: paused)
+        versions = self.hs.get_rust_handlers().versions
+
+        with LoggingContext(name="caller", server_name="test"):
+            d = run_in_background(versions.get_versions, "@user:test")
+            with PreserveLoggingContext():
+                self._wait_until(self.reactor._poll_readers)
+                self.reactor.advance(0)
+                d.cancel()
+
+        self.assertEqual(cancelled, [True])
+        self.failureResultOf(d, defer.CancelledError)
+
+    @logcontext_clean
     def test_cancel_survives_a_raising_canceller(self) -> None:
         """A Python awaitable whose canceller raises is logged, and the caller
         still fails once the awaitable has fired."""

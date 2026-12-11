@@ -79,6 +79,15 @@ fn called(deferred: &Bound<'_, PyAny>) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether `deferred` has fired and isn't paused waiting on a chained deferred.
+fn finished(deferred: &Bound<'_, PyAny>) -> bool {
+    called(deferred)
+        && !deferred
+            .getattr(intern!(deferred.py(), "paused"))
+            .and_then(|paused| paused.is_truthy())
+            .unwrap_or(false)
+}
+
 tokio::task_local! {
     /// The Python awaitables started by the current [`create_deferred`] task.
     static PYTHON_AWAITABLES: PythonAwaitables;
@@ -95,6 +104,8 @@ impl PythonAwaitables {
         Self(Arc::new(Mutex::new(Some(Vec::new()))))
     }
 
+    // A poisoned lock still guards a valid list: every entry is a deferred this
+    // task started, and cancelling one that has already fired does nothing.
     fn lock(&self) -> MutexGuard<'_, Option<Vec<Py<PyAny>>>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -104,12 +115,12 @@ impl PythonAwaitables {
     }
 
     /// Adds `deferred` to the deferreds `cancel` will cancel, unless it has
-    /// already fired. Removes any that have fired since they were added.
+    /// already finished. Removes any that have finished since they were added.
     fn track(&self, deferred: &Bound<'_, PyAny>) {
         let py = deferred.py();
         if let Some(started) = self.lock().as_mut() {
-            started.retain(|d| !called(d.bind(py)));
-            if !called(deferred) {
+            started.retain(|d| !finished(d.bind(py)));
+            if !finished(deferred) {
                 started.push(deferred.clone().unbind());
             }
         }
