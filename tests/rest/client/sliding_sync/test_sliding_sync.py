@@ -34,7 +34,6 @@ from synapse.api.errors import Codes
 from synapse.api.room_versions import RoomVersions
 from synapse.events import EventBase, StrippedStateEvent
 from synapse.events.snapshot import EventContext
-from synapse.handlers.sliding_sync import StateValues
 from synapse.rest.client import account_data, devices, login, receipts, room, sync
 from synapse.server import HomeServer
 from synapse.types import (
@@ -44,6 +43,7 @@ from synapse.types import (
     StreamKeyType,
     StreamToken,
 )
+from synapse.types.rest.client import StateValues
 from synapse.util.clock import Clock
 from synapse.util.duration import Duration
 from synapse.util.stringutils import random_string

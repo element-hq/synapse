@@ -35,7 +35,6 @@ from synapse.handlers.sliding_sync import (
     MAX_NUMBER_PREVIOUS_STATE_KEYS_TO_REMEMBER,
     RoomsForUserType,
     RoomSyncConfig,
-    StateValues,
     _required_state_changes,
     _RequiredStateChangesReturn,
 )
@@ -48,6 +47,7 @@ from synapse.types.handlers.sliding_sync import (
     PerConnectionState,
     SlidingSyncConfig,
 )
+from synapse.types.rest.client import StateValues
 from synapse.types.state import StateFilter
 from synapse.util.clock import Clock
 

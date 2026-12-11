@@ -20,10 +20,10 @@ from twisted.internet.testing import MemoryReactor
 
 import synapse.rest.admin
 from synapse.api.constants import EventContentFields, EventTypes, JoinRules, Membership
-from synapse.handlers.sliding_sync import StateValues
 from synapse.rest.client import knock, login, room, sync
 from synapse.server import HomeServer
 from synapse.storage.databases.main.events import DeltaState, SlidingSyncTableChanges
+from synapse.types.rest.client import StateValues
 from synapse.util.clock import Clock
 from synapse.util.duration import Duration
 

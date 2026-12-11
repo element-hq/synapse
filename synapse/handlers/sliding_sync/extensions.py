@@ -56,8 +56,8 @@ from synapse.types.handlers.sliding_sync import (
     PerConnectionState,
     SlidingSyncConfig,
     SlidingSyncResult,
-    StateValues,
 )
+from synapse.types.rest.client import StateValues
 from synapse.util.async_helpers import (
     concurrently_execute,
     gather_optional_coroutines,
