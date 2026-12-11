@@ -21,12 +21,14 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 pub mod tcp;
 
+/// A connection's byte stream.
 pub trait Io: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
 
 impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> Io for T {}
 
 pub type BoxedIo = Box<dyn Io>;
 
+/// Opens connections to socket addresses.
 #[async_trait]
 pub trait Transport: Send + Sync + 'static {
     async fn connect(&self, addr: SocketAddr) -> io::Result<BoxedIo>;

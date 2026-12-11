@@ -31,6 +31,9 @@ static POOL: Mutex<Option<Arc<Pool>>> = Mutex::new(None);
 
 type Job = Box<dyn FnOnce() + Send>;
 
+/// Threads that run queued jobs in the order they were queued. Kept apart from
+/// any homeserver's runtime so lookups can't starve its other blocking work or
+/// outlive its shutdown.
 struct Pool {
     jobs: mpsc::Sender<Job>,
     size: usize,

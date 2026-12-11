@@ -19,7 +19,6 @@
 pub mod connector;
 pub mod dns;
 pub mod ip_policy;
-pub mod notices;
 pub mod python;
 pub mod server_name;
 pub mod signing;

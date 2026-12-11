@@ -27,7 +27,9 @@ use crate::{
     federation_client::transport::{BoxedIo, Transport},
 };
 
+/// How long after starting one attempt `connect` starts the next.
 const ATTEMPT_DELAY: Duration = Duration::from_millis(300);
+/// How long each attempt has to connect.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Connects to the first of `addrs` to answer: one attempt every 0.3 s in the

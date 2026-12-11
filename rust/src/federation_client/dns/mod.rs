@@ -14,27 +14,33 @@
 
 //! Name resolution for new connections.
 
-use std::{fmt, io, net::SocketAddr, sync::Arc};
+use std::{
+    fmt, io,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 
-use crate::federation_client::{
-    ip_policy::IpPolicy,
-    notices::{AttemptState, Notice},
-};
+use crate::federation_client::ip_policy::IpPolicy;
 
 pub mod addr;
 
+/// Looks up the addresses of a host name.
 #[async_trait]
 pub trait AddrLookup: Send + Sync + 'static {
     async fn lookup(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>>;
 }
 
+/// Why a host name gave no addresses to connect to.
 #[derive(Debug)]
 pub enum LookupFailure {
+    /// The lookup itself failed.
     Failed(io::Error),
+    /// The lookup succeeded with an empty answer.
     NoAddresses,
-    Blocked,
+    /// The answer's addresses that the policy blocks.
+    Blocked(Vec<IpAddr>),
 }
 
 impl fmt::Display for LookupFailure {
@@ -42,13 +48,14 @@ impl fmt::Display for LookupFailure {
         match self {
             LookupFailure::Failed(error) => write!(f, "lookup failed: {error}"),
             LookupFailure::NoAddresses => f.write_str("no addresses"),
-            LookupFailure::Blocked => f.write_str("an address is blocked"),
+            LookupFailure::Blocked(_) => f.write_str("an address is blocked"),
         }
     }
 }
 
 impl std::error::Error for LookupFailure {}
 
+/// Looks up addresses and refuses an answer the policy blocks.
 pub struct Resolver {
     addr: Arc<dyn AddrLookup>,
     policy: IpPolicy,
@@ -61,31 +68,19 @@ impl Resolver {
 
     /// Addresses for one target, in lookup order. One blocked address refuses
     /// them all.
-    pub async fn addresses(
-        &self,
-        host: &str,
-        port: u16,
-        state: &AttemptState,
-    ) -> Result<Vec<SocketAddr>, LookupFailure> {
+    pub async fn addresses(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, LookupFailure> {
         let addrs = self
             .addr
             .lookup(host, port)
             .await
             .map_err(LookupFailure::Failed)?;
-        let mut blocked = false;
-        for ip in addrs
+        let blocked: Vec<IpAddr> = addrs
             .iter()
             .map(SocketAddr::ip)
             .filter(|&ip| self.policy.blocks(ip))
-        {
-            state.record(Notice::AddressBlocked {
-                ip,
-                host: host.to_owned(),
-            });
-            blocked = true;
-        }
-        if blocked {
-            Err(LookupFailure::Blocked)
+            .collect();
+        if !blocked.is_empty() {
+            Err(LookupFailure::Blocked(blocked))
         } else if addrs.is_empty() {
             Err(LookupFailure::NoAddresses)
         } else {
@@ -111,60 +106,50 @@ mod tests {
         }
     }
 
-    fn resolve(answer: Option<&[&str]>) -> (Result<Vec<String>, LookupFailure>, Vec<Notice>) {
+    fn resolve(answer: Option<&[&str]>) -> Result<Vec<String>, LookupFailure> {
         let answer = answer.map(|addrs| addrs.iter().map(|addr| addr.parse().unwrap()).collect());
         let policy = IpPolicy {
             blocklist: IpSet::from_cidrs(["10.0.0.0/8", "fc00::/7"]).unwrap(),
             allowlist: IpSet::from_cidrs(["10.1.0.0/16"]).unwrap(),
         };
         let resolver = Resolver::new(Arc::new(FakeLookup(answer)), policy);
-        let state = AttemptState::default();
-        let result = block_on(resolver.addresses("example.com", 8448, &state));
-        let result = result.map(|addrs| addrs.iter().map(SocketAddr::to_string).collect());
-        (result, state.take_notices())
-    }
-
-    fn blocked(ip: &str) -> Notice {
-        Notice::AddressBlocked {
-            ip: ip.parse().unwrap(),
-            host: "example.com".to_owned(),
-        }
+        let result = block_on(resolver.addresses("example.com", 8448));
+        result.map(|addrs| addrs.iter().map(SocketAddr::to_string).collect())
     }
 
     /// `10.1.2.3` is in both sets.
     #[test]
     fn allowed_answers_keep_their_order() {
         let answer = ["[2001:db8::1]:8448", "10.1.2.3:8448", "1.2.3.4:8448"];
-        let (result, notices) = resolve(Some(&answer));
-        assert_eq!(result.unwrap(), answer);
-        assert_eq!(notices, []);
+        assert_eq!(resolve(Some(&answer)).unwrap(), answer);
     }
 
     #[test]
     fn one_blocked_address_refuses_the_answer() {
         let answer = ["10.2.3.4:8448", "1.2.3.4:8448", "[fd00::1]:8448"];
-        let (result, notices) = resolve(Some(&answer));
-        assert!(matches!(result, Err(LookupFailure::Blocked)), "{result:?}");
-        assert_eq!(notices, [blocked("10.2.3.4"), blocked("fd00::1")]);
+        let result = resolve(Some(&answer));
+        let blocked: [IpAddr; 2] = ["10.2.3.4".parse().unwrap(), "fd00::1".parse().unwrap()];
+        assert!(
+            matches!(&result, Err(LookupFailure::Blocked(ips)) if *ips == blocked),
+            "{result:?}"
+        );
     }
 
     #[test]
     fn no_addresses() {
-        let (result, notices) = resolve(Some(&[]));
+        let result = resolve(Some(&[]));
         assert!(
             matches!(result, Err(LookupFailure::NoAddresses)),
             "{result:?}"
         );
-        assert_eq!(notices, []);
     }
 
     #[test]
     fn a_failed_lookup_keeps_its_error() {
-        let (result, notices) = resolve(None);
+        let result = resolve(None);
         assert!(
             matches!(&result, Err(LookupFailure::Failed(error)) if error.kind() == io::ErrorKind::NotFound),
             "{result:?}"
         );
-        assert_eq!(notices, []);
     }
 }

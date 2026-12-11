@@ -48,6 +48,7 @@ pub struct IpPolicy {
 }
 
 impl IpPolicy {
+    /// Whether `ip` is refused.
     pub fn blocks(&self, ip: IpAddr) -> bool {
         self.blocklist.contains(ip) && !self.allowlist.contains(ip)
     }
