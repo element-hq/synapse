@@ -4,6 +4,7 @@
 # ruff - lints and finds mistakes
 # mypy - typechecks python code
 # cargo clippy - lints rust code
+# ast-grep - checks rust code against the rules in .config/ast-grep
 
 set -e
 
@@ -133,6 +134,11 @@ fi
 
 # Ensure the formatting of Rust code.
 cargo-fmt
+
+# Catch Python-facing Rust methods that accept keys of only one type, with the
+# ast-grep rules in `.config/ast-grep/`: test the rules, then scan the code.
+ast-grep test --config .config/ast-grep/sgconfig.yml --skip-snapshot-tests
+ast-grep scan --config .config/ast-grep/sgconfig.yml rust/
 
 # Ensure type hints are correct.
 mypy
