@@ -10,11 +10,13 @@ A sequence of events where the state is the same are grouped together into a `st
 
 `state_groups` records, for each state group, the id of the room that we're looking at, and also the id of the first event in that group. (I'm not sure if that event id is used much in practice.) 
 
-Now, if we stored all the room state for each `state_group`, that would be a huge amount of data. Instead, for each state group, we normally store the difference between the state in that group and some other state group, and only occasionally (every 100 state changes or so) record the full state.
+Now, if we stored all the room state for each `state_group`, that would be a huge amount of data. Instead, for each state group, we normally store the difference between the state in that group and some other state group, and only occasionally record the full state.
 
 So, most state groups have an entry in `state_group_edges` (don't ask me why it's not a column in `state_groups`) which records the previous state group in the room, and `state_groups_state` records the differences in state since that previous state group.
 
 A full state group just records the event id for each piece of state in the room at that point.
+
+To stop the chain of differences getting too long, Synapse adds a "skip group" after every 31 state groups in a chain. It also adds one the first time it stores a state group on top of state groups that are not on a chain yet. Those are the state groups written by an older version of Synapse, or in a batch when a room is created. A skip group has no events of its own, so nothing in `event_to_state_groups` points at it. Its `same_state_as` column names the state group whose state it has. It stores that state as one difference against a much earlier state group, and the state groups that follow are stored on top of it. Do not delete skip groups by hand. The state groups stored on top of them cannot be read without them.
 
 ## Known bugs with state groups
 
