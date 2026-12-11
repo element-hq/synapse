@@ -24,10 +24,12 @@ from typing import (
     TYPE_CHECKING,
     Iterable,
     Mapping,
+    Sequence,
     cast,
 )
 
 import attr
+from prometheus_client import Counter
 
 from synapse.api.constants import EventTypes
 from synapse.events import EventBase
@@ -36,6 +38,7 @@ from synapse.events.snapshot import (
     UnpersistedEventContextBase,
 )
 from synapse.logging.opentracing import tag_args, trace
+from synapse.metrics import SERVER_NAME_LABEL
 from synapse.storage._base import SQLBaseStore
 from synapse.storage.database import (
     DatabasePool,
@@ -60,6 +63,25 @@ logger = logging.getLogger(__name__)
 
 
 MAX_STATE_DELTA_HOPS = 100
+
+
+state_group_full_copies_counter = Counter(
+    "synapse_state_group_full_copies",
+    "Number of state groups written as a full copy of the room state, by reason: "
+    "hop_limit, no_prev_group or purge",
+    labelnames=["reason", SERVER_NAME_LABEL],
+)
+
+
+@attr.s(slots=True, frozen=True, auto_attribs=True)
+class _NewStateGroup:
+    """A state group to insert: its rows apply on top of `prev_group`, or are the
+    full state if `prev_group` is None."""
+
+    state_group: int
+    event_id: str
+    prev_group: int | None
+    rows: StateMap[str]
 
 
 @attr.s(slots=True, frozen=True, auto_attribs=True)
@@ -88,6 +110,12 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
         super().__init__(database, db_conn, hs)
         self._state_deletion_store = state_deletion_store
         self.server_name = hs.hostname
+
+        # Export the series from the start, so that rates work from zero.
+        for reason in ("hop_limit", "no_prev_group", "purge"):
+            state_group_full_copies_counter.labels(
+                reason=reason, **{SERVER_NAME_LABEL: self.server_name}
+            )
 
         # Originally the state store used a single DictionaryCache to cache the
         # event IDs for the state types in a given state group to avoid hammering
@@ -452,6 +480,38 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
                 fetched_keys=non_member_types,
             )
 
+    def _insert_state_groups_txn(
+        self, txn: LoggingTransaction, room_id: str, groups: Sequence[_NewStateGroup]
+    ) -> None:
+        """Insert new state groups into `state_groups`, `state_group_edges` and
+        `state_groups_state`."""
+        self.db_pool.simple_insert_many_txn(
+            txn,
+            table="state_groups",
+            keys=("id", "room_id", "event_id"),
+            values=[(g.state_group, room_id, g.event_id) for g in groups],
+        )
+        self.db_pool.simple_insert_many_txn(
+            txn,
+            table="state_group_edges",
+            keys=("state_group", "prev_state_group"),
+            values=[
+                (g.state_group, g.prev_group)
+                for g in groups
+                if g.prev_group is not None
+            ],
+        )
+        self.db_pool.simple_insert_many_txn(
+            txn,
+            table="state_groups_state",
+            keys=("state_group", "room_id", "type", "state_key", "event_id"),
+            values=[
+                (g.state_group, room_id, key[0], key[1], state_id)
+                for g in groups
+                for key, state_id in g.rows.items()
+            ],
+        )
+
     @trace
     @tag_args
     async def store_state_deltas_for_batched(
@@ -505,6 +565,7 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
                 txn, num_state_groups
             )
 
+            new_groups = []
             sg_before = prev_group
             state_group_iter = iter(state_groups)
             for event, context in events_and_context:
@@ -519,50 +580,17 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
                 context.state_delta_due_to_event = {
                     (event.type, event.state_key): event.event_id
                 }
+                new_groups.append(
+                    _NewStateGroup(
+                        sg_after,
+                        event.event_id,
+                        sg_before,
+                        context.state_delta_due_to_event,
+                    )
+                )
                 sg_before = sg_after
 
-            self.db_pool.simple_insert_many_txn(
-                txn,
-                table="state_groups",
-                keys=("id", "room_id", "event_id"),
-                values=[
-                    (context.state_group_after_event, room_id, event.event_id)
-                    for event, context in events_and_context
-                    if event.is_state()
-                ],
-            )
-
-            self.db_pool.simple_insert_many_txn(
-                txn,
-                table="state_group_edges",
-                keys=("state_group", "prev_state_group"),
-                values=[
-                    (
-                        context.state_group_after_event,
-                        context.state_group_before_event,
-                    )
-                    for event, context in events_and_context
-                    if event.is_state()
-                ],
-            )
-
-            self.db_pool.simple_insert_many_txn(
-                txn,
-                table="state_groups_state",
-                keys=("state_group", "room_id", "type", "state_key", "event_id"),
-                values=[
-                    (
-                        context.state_group_after_event,
-                        room_id,
-                        key[0],
-                        key[1],
-                        state_id,
-                    )
-                    for event, context in events_and_context
-                    if context.state_delta_due_to_event is not None
-                    for key, state_id in context.state_delta_due_to_event.items()
-                ],
-            )
+            self._insert_state_groups_txn(txn, room_id, new_groups)
 
             return events_and_context
 
@@ -640,27 +668,10 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
                 return None
 
             state_group = self._state_group_seq_gen.get_next_id_txn(txn)
-
-            self.db_pool.simple_insert_txn(
+            self._insert_state_groups_txn(
                 txn,
-                table="state_groups",
-                values={"id": state_group, "room_id": room_id, "event_id": event_id},
-            )
-
-            self.db_pool.simple_insert_txn(
-                txn,
-                table="state_group_edges",
-                values={"state_group": state_group, "prev_state_group": prev_group},
-            )
-
-            self.db_pool.simple_insert_many_txn(
-                txn,
-                table="state_groups_state",
-                keys=("state_group", "room_id", "type", "state_key", "event_id"),
-                values=[
-                    (state_group, room_id, key[0], key[1], state_id)
-                    for key, state_id in delta_ids.items()
-                ],
+                room_id,
+                [_NewStateGroup(state_group, event_id, prev_group, delta_ids)],
             )
 
             return state_group
@@ -670,21 +681,10 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
         ) -> int:
             """Persist the full state, returning the new state group."""
             state_group = self._state_group_seq_gen.get_next_id_txn(txn)
-
-            self.db_pool.simple_insert_txn(
+            self._insert_state_groups_txn(
                 txn,
-                table="state_groups",
-                values={"id": state_group, "room_id": room_id, "event_id": event_id},
-            )
-
-            self.db_pool.simple_insert_many_txn(
-                txn,
-                table="state_groups_state",
-                keys=("state_group", "room_id", "type", "state_key", "event_id"),
-                values=[
-                    (state_group, room_id, key[0], key[1], state_id)
-                    for key, state_id in current_state_ids.items()
-                ],
+                room_id,
+                [_NewStateGroup(state_group, event_id, None, current_state_ids)],
             )
 
             # Prefill the state group caches with this group.
@@ -738,11 +738,19 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
             current_state_ids = dict(groups[prev_group])
             current_state_ids.update(delta_ids)
 
-        return await self.db_pool.runInteraction(
+        state_group = await self.db_pool.runInteraction(
             "store_state_group.insert_full_state",
             insert_full_state_txn,
             current_state_ids,
         )
+        # Counted after `runInteraction` returns. `txn.call_after` callbacks also
+        # run for attempts that were retried, so they would count a retried write
+        # twice. A delta is only refused at the hop limit.
+        state_group_full_copies_counter.labels(
+            reason="hop_limit" if prev_group is not None else "no_prev_group",
+            **{SERVER_NAME_LABEL: self.server_name},
+        ).inc()
+        return state_group
 
     async def purge_unreferenced_state_groups(
         self,
@@ -761,25 +769,31 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
             Whether any state groups were actually deleted.
         """
 
-        return await self.db_pool.runInteraction(
+        deleted, rewritten = await self.db_pool.runInteraction(
             "purge_unreferenced_state_groups",
             self._purge_unreferenced_state_groups,
             room_id,
             state_groups_to_sequence_numbers,
         )
+        state_group_full_copies_counter.labels(
+            reason="purge", **{SERVER_NAME_LABEL: self.server_name}
+        ).inc(rewritten)
+        return deleted
 
     def _purge_unreferenced_state_groups(
         self,
         txn: LoggingTransaction,
         room_id: str,
         state_groups_to_sequence_numbers: Mapping[int, int],
-    ) -> bool:
+    ) -> tuple[bool, int]:
+        """Returns whether any state groups were deleted, and how many remaining
+        state groups were rewritten as full copies."""
         state_groups_to_delete = self._state_deletion_store.get_state_groups_ready_for_potential_deletion_txn(
             txn, state_groups_to_sequence_numbers
         )
 
         if not state_groups_to_delete:
-            return False
+            return False, 0
 
         logger.info(
             "[purge] found %i state groups to delete", len(state_groups_to_delete)
@@ -851,7 +865,7 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
             [(sg,) for sg in state_groups_to_delete],
         )
 
-        return True
+        return True, len(remaining_state_groups)
 
     @trace
     @tag_args
