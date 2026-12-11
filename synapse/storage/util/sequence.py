@@ -150,7 +150,7 @@ class PostgresSequenceGenerator(SequenceGenerator):
         last_value = self.get_max_allocated(txn)
 
         # If we have an associated stream check the stream_positions table.
-        max_in_stream_positions = None
+        max_in_stream_positions: int | None = None
         if stream_name:
             txn.execute(
                 "SELECT MAX(stream_id) FROM stream_positions WHERE stream_name = ?",
