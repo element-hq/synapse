@@ -64,14 +64,14 @@ use std::{
 };
 
 use futures::{future::BoxFuture, FutureExt, StreamExt};
-use pyo3::{exceptions::PyRuntimeError, prelude::*, types::PyTuple};
+use pyo3::{prelude::*, types::PyTuple};
 use tokio::runtime::Handle;
 use tokio_postgres::{error::Severity, Client, Row};
 
 use crate::database::postgres::{
     cursor_state::{CursorQueryState, PgRowStream},
+    errors::{pg_err_to_py, InterfaceError},
     helpers::BlockingPostgres,
-    pg_err_to_py,
     value::{pg_row_to_py, PgValue},
 };
 
@@ -128,7 +128,7 @@ impl ConnInner {
     fn client(&self) -> PyResult<&Client> {
         self.client
             .as_ref()
-            .ok_or_else(|| PyRuntimeError::new_err("connection already closed"))
+            .ok_or_else(|| InterfaceError::new_err("connection already closed"))
     }
 
     /// Drop the client, closing the socket, and the result set with it.
@@ -194,9 +194,9 @@ impl Connection {
             Err(TryLockError::Poisoned(poisoned)) => {
                 poisoned.into_inner().close();
                 self.inner.clear_poison();
-                Err(PyRuntimeError::new_err("connection mutex poisoned"))
+                Err(InterfaceError::new_err("connection mutex poisoned"))
             }
-            Err(TryLockError::WouldBlock) => Err(PyRuntimeError::new_err(
+            Err(TryLockError::WouldBlock) => Err(InterfaceError::new_err(
                 "connection is being used in another thread and cannot be used concurrently",
             )),
         }
@@ -223,7 +223,7 @@ impl ConnInner {
         // If the transaction is aborted, no further statements will
         // successfully execute until the transaction is rolled back.
         if TransactionState::Aborted == self.txn_state {
-            return Err(PyRuntimeError::new_err("the transaction was aborted"));
+            return Err(InterfaceError::new_err("the transaction was aborted"));
         }
 
         // Start a transaction if necessary.
@@ -313,7 +313,7 @@ impl ConnInner {
             // actual error reason should have been previously reported to the
             // caller.
             stmt = "ROLLBACK";
-            our_err = Some(PyRuntimeError::new_err("the transaction was aborted"));
+            our_err = Some(InterfaceError::new_err("the transaction was aborted"));
         } else {
             // There are no errors and the transaction is active, so we can
             // commit it.
@@ -389,7 +389,7 @@ impl Connection {
     fn set_autocommit(&self, autocommit: bool) -> PyResult<()> {
         let mut inner = self.lock()?;
         if inner.txn_state != TransactionState::Idle {
-            return Err(PyRuntimeError::new_err(
+            return Err(InterfaceError::new_err(
                 "cannot change autocommit mode while a transaction is in progress",
             ));
         }
@@ -440,7 +440,7 @@ impl Cursor {
         if inner.owner != Some(self.id) {
             // A closed connection has no owner, so report that first.
             inner.client()?;
-            return Err(PyRuntimeError::new_err(
+            return Err(InterfaceError::new_err(
                 "this cursor has no result set: it hasn't executed, its last execute \
                  failed, or another cursor's execute has replaced it",
             ));

@@ -6,25 +6,27 @@
 //! holds the Python-facing `Connection` and `Cursor`.
 
 use log::warn;
-use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
 
-use crate::database::postgres::helpers::BlockingPostgresResult;
+use crate::database::postgres::{errors::InterfaceError, helpers::BlockingPostgresResult};
 use crate::runtime::RustRuntime;
 
 mod connection;
 mod cursor_state;
+mod errors;
 mod helpers;
 mod value;
 
-/// Register the `postgres` submodule under the parent `database` module.
+/// Register the `postgres` submodule, with its DBAPI2 exception classes, under
+/// the parent `database` module.
 pub fn register_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let child = PyModule::new(py, "postgres")?;
 
     child.add_class::<connection::Connection>()?;
     child.add_class::<connection::Cursor>()?;
     child.add_function(wrap_pyfunction!(connect, &child)?)?;
+    errors::register_exceptions(py, &child)?;
 
     m.add_submodule(&child)?;
 
@@ -37,11 +39,6 @@ pub fn register_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> 
     Ok(())
 }
 
-/// Map a [`tokio_postgres`] error into a Python `RuntimeError`.
-fn pg_err_to_py(e: tokio_postgres::Error) -> PyErr {
-    PyRuntimeError::new_err(format!("postgres error: {e}"))
-}
-
 /// Open a new Postgres connection from a libpq-style DSN, blocking until it is
 /// established. The connection task, and every later call on the connection,
 /// runs on `runtime`.
@@ -51,12 +48,12 @@ fn connect(py: Python<'_>, runtime: &RustRuntime, dsn: &str) -> PyResult<connect
 
     let config = dsn
         .parse::<tokio_postgres::Config>()
-        .map_err(|e| PyRuntimeError::new_err(format!("Failed to parse DSN: {e}")))?;
+        .map_err(|e| InterfaceError::new_err(format!("Failed to parse DSN: {e}")))?;
 
     // Unlike libpq, tokio-postgres has no default host, and its own error for
     // a missing one only says "invalid configuration".
     if config.get_hosts().is_empty() && config.get_hostaddrs().is_empty() {
-        return Err(PyRuntimeError::new_err(
+        return Err(InterfaceError::new_err(
             "No database host is configured. Set `host` in the `database.args` \
              section of the config, for example `/var/run/postgresql` for a local \
              Unix socket, or `localhost`.",

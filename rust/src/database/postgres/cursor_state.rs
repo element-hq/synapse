@@ -38,10 +38,10 @@ use futures::{
     stream::{FusedStream, Peekable},
     FutureExt, StreamExt, TryStreamExt,
 };
-use pyo3::{exceptions::PyRuntimeError, marker::Ungil, PyErr, PyResult};
+use pyo3::{marker::Ungil, PyErr, PyResult};
 use tokio_postgres::RowStream;
 
-use crate::database::postgres::pg_err_to_py;
+use crate::database::postgres::errors::{pg_err_to_py, InterfaceError};
 
 /// What the cursor state machine needs from the row stream beyond
 /// [`futures::Stream`] itself.
@@ -137,7 +137,7 @@ impl<S: CursorRowStream> CursorQueryState<S> {
     /// the driver's column type, so the tests need no driver.
     pub fn on_query_start(&mut self, stream: S, description: Vec<String>) -> PyResult<()> {
         if let Self::Active { .. } = self {
-            return Err(PyRuntimeError::new_err(
+            return Err(InterfaceError::new_err(
                 "on_query_start called with an active stream: call finish first",
             ));
         }
@@ -287,10 +287,10 @@ impl<S: CursorRowStream> CursorQueryState<S> {
     ) -> PyResult<T> {
         self.with_reset_on_err(async |slf| match slf {
             Self::Active { stream, .. } => f(stream).await,
-            Self::Closed { .. } => Err(PyRuntimeError::new_err(
+            Self::Closed { .. } => Err(InterfaceError::new_err(
                 "the result stream is already exhausted",
             )),
-            Self::Idle => Err(PyRuntimeError::new_err("no active query")),
+            Self::Idle => Err(InterfaceError::new_err("no active query")),
         })
         .await
     }
@@ -353,7 +353,7 @@ mod tests {
     };
 
     use futures::executor::block_on;
-    use pyo3::Python;
+    use pyo3::{exceptions::PyRuntimeError, Python};
 
     use super::*;
 
