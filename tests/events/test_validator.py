@@ -93,3 +93,30 @@ class EventValidatorTestCase(HomeserverTestCase):
                     self.assertEqual(cm.exception.msg, "JSON integer out of range")
                 else:
                     EventValidator().validate_new(event, self.hs.config)
+
+    def test_validate_new_rejects_null_byte_in_state_key(self) -> None:
+        """
+        Test that `EventValidator.validate_new` rejects state events whose `state_key`
+        contains a null byte.
+        """
+        event = make_event_from_dict(
+            {
+                "room_id": "!room:test",
+                "type": "m.room.member",
+                "sender": "@alice:example.com",
+                "state_key": "a\u0000b",
+                "content": {"membership": "join"},
+                "auth_events": [],
+                "prev_events": [],
+                "hashes": {"sha256": "aGVsbG8="},
+                "signatures": {},
+                "depth": 1,
+                "origin_server_ts": 1000,
+            },
+            room_version=RoomVersions.V9,
+        )
+
+        with self.assertRaises(SynapseError) as cm:
+            EventValidator().validate_new(event, self.hs.config)
+
+        self.assertEqual(cm.exception.code, 400)
