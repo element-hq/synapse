@@ -39,7 +39,7 @@ jobs:
           # Build a docker image with faketime
           mkdir /tmp/postgres-faketime
           cat > /tmp/postgres-faketime/Dockerfile <<'EOF'
-            FROM postgres:14-alpine
+            FROM postgres:15-alpine
             RUN apk add --no-cache libfaketime
 
             # It seems like it could be harmful to fake the monotonic timer
