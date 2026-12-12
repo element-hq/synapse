@@ -1331,7 +1331,7 @@ class EventsBackgroundUpdatesStore(
             )
 
             results = list(txn)
-            # (event_id, parent_id, rel_type) for each relation
+            # (room_id, event_id, parent_id, rel_type) for each relation
             relations_to_insert: list[tuple[str, str, str, str]] = []
             for event_id, event_json_raw in results:
                 try:
@@ -1395,7 +1395,24 @@ class EventsBackgroundUpdatesStore(
                 self._invalidate_cache_and_stream_bulk(
                     txn,
                     self.get_thread_summary,  # type: ignore[attr-defined]
-                    {(r[1],) for r in relations_to_insert},
+                    {
+                        (
+                            r[2],  # parent_id
+                        )
+                        for r in relations_to_insert
+                        if r[3] == RelationTypes.THREAD
+                    },
+                )
+                self._invalidate_cache_and_stream_bulk(
+                    txn,
+                    self.get_thread_participated,  # type: ignore[attr-defined]
+                    {
+                        (
+                            r[2],  # parent_id
+                        )
+                        for r in relations_to_insert
+                        if r[3] == RelationTypes.THREAD
+                    },
                 )
 
             if results:
