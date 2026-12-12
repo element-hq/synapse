@@ -26,6 +26,7 @@ from unittest import mock
 from parameterized import parameterized
 from signedjson import key as key, sign as sign
 
+from twisted.internet import defer
 from twisted.internet.testing import MemoryReactor
 
 from synapse.api.constants import RoomEncryptionAlgorithms
@@ -1415,6 +1416,128 @@ class E2eKeysHandlerTestCase(unittest.HomeserverTestCase):
                 }
             },
         )
+
+    def test_query_devices_remote_concurrent_resync(self) -> None:
+        """Tests that two key queries for the same uncached remote user, racing each
+        other, both get the full answer.
+
+        The second query waits for the first one's resync in the linearizer and then
+        finds the device cache valid, which is a different code path to the first
+        query's.
+        """
+
+        remote_user_id = "@test:other"
+        local_user_id = "@test:test"
+
+        # Pretend we're sharing a room with the user we're querying. If not,
+        # `_query_devices_for_destination` will return early.
+        self.store.get_rooms_for_user = mock.AsyncMock(return_value={"some_room_id"})
+
+        remote_master_key = "85T7JXPFBAySB/jwby4S3lBPTqY3+Zg53nYuGmu1ggY"
+        remote_self_signing_key = "QeIiFEjluPBtI7WQdG365QKZcFs9kqmHir6RBD0//nQ"
+        device_keys = {
+            "user_id": remote_user_id,
+            "device_id": "DEVICE",
+            "algorithms": [
+                "m.olm.curve25519-aes-sha2",
+                RoomEncryptionAlgorithms.MEGOLM_V1_AES_SHA2,
+            ],
+            "keys": {
+                "curve25519:DEVICE": "curve25519+key",
+                "ed25519:DEVICE": "ed25519+key",
+            },
+            "signatures": {
+                remote_user_id: {"ed25519:DEVICE": "something+quite+signed"}
+            },
+        }
+        master_key = {
+            "user_id": remote_user_id,
+            "usage": ["master"],
+            "keys": {"ed25519:" + remote_master_key: remote_master_key},
+        }
+        self_signing_key = {
+            "user_id": remote_user_id,
+            "usage": ["self_signing"],
+            "keys": {"ed25519:" + remote_self_signing_key: remote_self_signing_key},
+        }
+
+        # Hold the federation response back until both queries are in flight, so that
+        # the second one is guaranteed to wait for the first one's resync.
+        response: "defer.Deferred[JsonDict]" = defer.Deferred()
+
+        async def query_user_devices(
+            destination: str, user_id: str, timeout: int = 30000
+        ) -> JsonDict:
+            return await response
+
+        self.hs.get_federation_client().query_user_devices = query_user_devices  # type: ignore[method-assign]
+
+        # What a query falls back to when the resync doesn't answer for a user.
+        # Stubbed out so that a regression fails on the assertions below rather than
+        # on an attempted real HTTP request.
+        query_client_keys = mock.AsyncMock(
+            return_value={
+                "device_keys": {remote_user_id: {"DEVICE": device_keys}},
+                "master_keys": {remote_user_id: master_key},
+                "self_signing_keys": {remote_user_id: self_signing_key},
+            }
+        )
+        self.hs.get_federation_client().query_client_keys = query_client_keys  # type: ignore[method-assign]
+
+        e2e_handler = self.hs.get_e2e_keys_handler()
+
+        def start_query() -> "defer.Deferred[JsonDict]":
+            return defer.ensureDeferred(
+                e2e_handler.query_devices(
+                    {"device_keys": {remote_user_id: []}},
+                    timeout=10,
+                    from_user_id=local_user_id,
+                    from_device_id="some_device_id",
+                )
+            )
+
+        first = start_query()
+        self.pump()
+        second = start_query()
+        self.pump()
+
+        response.callback(
+            {
+                "user_id": remote_user_id,
+                "stream_id": 1,
+                "devices": [
+                    {"device_id": "DEVICE", "keys": device_keys},
+                    # A device that has never uploaded any device keys. The
+                    # federation response leaves out "keys" entirely for those, and
+                    # that is what gets cached, so both the fresh and the cached
+                    # code path have to cope with it.
+                    {"device_id": "KEYLESS"},
+                ],
+                "master_key": master_key,
+                "self_signing_key": self_signing_key,
+            }
+        )
+        self.pump()
+
+        first_result = self.successResultOf(first)
+        second_result = self.successResultOf(second)
+
+        for name, result in (("first", first_result), ("second", second_result)):
+            self.assertEqual(result["failures"], {}, f"{name} query reported a failure")
+            # The keyless device is skipped rather than failing the destination.
+            self.assertEqual(
+                result["device_keys"], {remote_user_id: {"DEVICE": device_keys}}, name
+            )
+            self.assertEqual(result["master_keys"], {remote_user_id: master_key}, name)
+            self.assertEqual(
+                result["self_signing_keys"],
+                {remote_user_id: self_signing_key},
+                name,
+            )
+
+        # The single resync answered both queries, so neither had to fall back to
+        # another federation request.
+        query_client_keys.assert_not_called()
 
     def test_query_devices_remote_down(self) -> None:
         """Tests that querying keys for a remote user on an unreachable server returns
