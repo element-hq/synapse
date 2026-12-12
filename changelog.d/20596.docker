@@ -1,0 +1,1 @@
+Publish a `staging` Docker image tag that tracks the most recent release, including release candidates (RC).
