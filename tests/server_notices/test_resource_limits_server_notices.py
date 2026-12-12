@@ -81,7 +81,7 @@ class TestResourceLimitsServerNotices(unittest.HomeserverTestCase):
 
         self.user_id = "@user_id:test"
 
-        self._rlsn._server_notices_manager.get_or_create_notice_room_for_user = (
+        self._rlsn._server_notices_manager.get_or_create_notice_room_for_user = (  # type: ignore[method-assign]
             AsyncMock(return_value="!something:localhost")
         )
         self._rlsn._server_notices_manager.maybe_get_notice_room_for_user = AsyncMock(
