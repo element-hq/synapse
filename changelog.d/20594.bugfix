@@ -1,0 +1,1 @@
+Fix a bug where events were hidden from clients at a different age than the one used by the retention purge jobs, because `allowed_lifetime_min` and `allowed_lifetime_max` were not applied when filtering events.

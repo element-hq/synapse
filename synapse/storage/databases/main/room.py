@@ -1090,6 +1090,9 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
         If support for retention policies is disabled, a policy with a 'min_lifetime' and
         'max_lifetime' of None is returned.
 
+        The returned 'max_lifetime' is kept within the server's 'allowed_lifetime_min'
+        and 'allowed_lifetime_max' limits, if any, like the purge jobs do.
+
         Args:
             room_id: The ID of the room to get the retention policy of.
 
@@ -1126,7 +1129,9 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
         if not ret:
             return RetentionPolicy(
                 min_lifetime=self.config.retention.retention_default_min_lifetime,
-                max_lifetime=self.config.retention.retention_default_max_lifetime,
+                max_lifetime=self._cap_retention_max_lifetime(
+                    self.config.retention.retention_default_max_lifetime
+                ),
             )
 
         min_lifetime, max_lifetime = ret
@@ -1143,8 +1148,22 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
 
         return RetentionPolicy(
             min_lifetime=min_lifetime,
-            max_lifetime=max_lifetime,
+            max_lifetime=self._cap_retention_max_lifetime(max_lifetime),
         )
+
+    def _cap_retention_max_lifetime(self, max_lifetime: int | None) -> int | None:
+        if max_lifetime is None:
+            return None
+
+        allowed_min = self.config.retention.retention_allowed_lifetime_min
+        if allowed_min is not None:
+            max_lifetime = max(allowed_min, max_lifetime)
+
+        allowed_max = self.config.retention.retention_allowed_lifetime_max
+        if allowed_max is not None:
+            max_lifetime = min(max_lifetime, allowed_max)
+
+        return max_lifetime
 
     async def get_media_mxcs_in_room(self, room_id: str) -> tuple[list[str], list[str]]:
         """Retrieves all the local and remote media MXC URIs in a given room
