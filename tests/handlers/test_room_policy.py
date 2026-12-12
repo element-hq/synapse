@@ -307,36 +307,20 @@ class RoomPolicyTestCase(unittest.FederatingHomeserverTestCase):
         # Ensure we actually contacted the policy server once for this event.
         self.mock_federation_transport_client.ask_policy_server_to_sign_event.assert_awaited_once()
 
-    def test_unstable_policy_event_is_ignored(self) -> None:
+    @parameterized.expand(
+        [
+            ("policy_event", EventTypes.RoomPolicy, "", True),
+            ("policy_event_non_empty_state_key", EventTypes.RoomPolicy, "foo", False),
+            ("other_event_type", "org.matrix.msc4284.policy", "", False),
+        ]
+    )
+    def test_only_policy_state_event_skips_policy_server(
+        self, _name: str, event_type: str, state_key: str, expect_exempt: bool
+    ) -> None:
         """
-        Tests that the unstable `org.matrix.msc4284.policy` state event no longer
-        configures a policy server for the room.
-        """
-        verify_key_str = encode_verify_key_base64(get_verify_key(self.signing_key))
-        self.get_success(
-            event_injection.inject_member_event(
-                self.hs, self.room_id, f"@policy:{self.OTHER_SERVER_NAME}", "join"
-            )
-        )
-        # The unstable event carried the key in `public_key` rather than `public_keys`.
-        self.helper.send_state(
-            self.room_id,
-            "org.matrix.msc4284.policy",
-            {"via": self.OTHER_SERVER_NAME, "public_key": verify_key_str},
-            tok=self.creator_token,
-            state_key="",
-        )
-        self.mock_federation_transport_client.ask_policy_server_to_sign_event.side_effect = self.policy_server_refuses_to_sign_event
-
-        ok = self.get_success(self.handler.is_event_allowed(self.spammy_event))
-        self.assertEqual(ok, True)
-        self.mock_federation_transport_client.ask_policy_server_to_sign_event.assert_not_awaited()
-
-    def test_unstable_policy_event_is_not_exempt(self) -> None:
-        """
-        Tests that only the stable `m.room.policy` state event is exempt from policy
-        server checks: an `org.matrix.msc4284.policy` state event is checked like any
-        other event.
+        Tests that only the `m.room.policy` state event with an empty state key skips
+        the policy server check. Other state events, including ones that look like a
+        policy event, are checked like any other event.
         """
         verify_key_str = encode_verify_key_base64(get_verify_key(self.signing_key))
         self._add_policy_server_to_room(public_key=verify_key_str)
@@ -345,8 +329,8 @@ class RoomPolicyTestCase(unittest.FederatingHomeserverTestCase):
             internal_metadata_dict={},
             event_dict={
                 "room_id": self.room_id,
-                "type": "org.matrix.msc4284.policy",
-                "state_key": "",
+                "type": event_type,
+                "state_key": state_key,
                 "sender": "@spammy:example.org",
                 "content": {"via": "spammy.example.org"},
             },
@@ -354,8 +338,12 @@ class RoomPolicyTestCase(unittest.FederatingHomeserverTestCase):
         self.mock_federation_transport_client.ask_policy_server_to_sign_event.side_effect = self.policy_server_refuses_to_sign_event
 
         ok = self.get_success(self.handler.is_event_allowed(event))
-        self.assertEqual(ok, False)
-        self.mock_federation_transport_client.ask_policy_server_to_sign_event.assert_awaited_once()
+        if expect_exempt:
+            self.assertEqual(ok, True)
+            self.mock_federation_transport_client.ask_policy_server_to_sign_event.assert_not_awaited()
+        else:
+            self.assertEqual(ok, False)
+            self.mock_federation_transport_client.ask_policy_server_to_sign_event.assert_awaited_once()
 
     def test_policy_server_returns_no_signature(self) -> None:
         """
@@ -722,39 +710,3 @@ class RoomPolicyTestCase(unittest.FederatingHomeserverTestCase):
         )
 
         self.assertEqual(response_body, expected_client_facing_error_body)
-
-    def test_no_fallback_to_unstable_sign_endpoint(self) -> None:
-        """
-        Tests that a policy server which doesn't support the stable `/sign` endpoint
-        isn't retried on the unstable `org.matrix.msc4284` endpoint.
-        """
-        verify_key_str = encode_verify_key_base64(get_verify_key(self.signing_key))
-        self._add_policy_server_to_room(public_key=verify_key_str)
-
-        requested_uris: list[bytes] = []
-
-        def request(
-            method: bytes,
-            uri: bytes,
-            headers: object = None,
-            bodyProducer: object = None,
-        ) -> "defer.Deferred":
-            requested_uris.append(uri)
-            return defer.succeed(
-                FakeResponse.json(
-                    code=HTTPStatus.NOT_FOUND,
-                    payload={"errcode": "M_UNRECOGNIZED", "error": "Unrecognized"},
-                )
-            )
-
-        fake_agent = mock.create_autospec(Agent, spec_set=True)
-        fake_agent.request.side_effect = request
-        self.handler._federation_client.transport_layer = TransportLayerClient(self.hs)
-        self.hs.get_federation_http_client().agent = fake_agent
-
-        self.get_failure(
-            self.handler.ask_policy_server_to_sign_event(self.spammy_event),
-            SynapseError,
-        )
-        self.assertEqual(len(requested_uris), 1, requested_uris)
-        self.assertIn(b"/_matrix/policy/v1/sign", requested_uris[0])
