@@ -266,15 +266,15 @@ class SlidingSyncBody(RequestBodyModel):
                     list of favourite rooms again.
             """
 
-            is_dm: StrictBool | None = None
-            spaces: list[StrictStr] | None = None
-            is_encrypted: StrictBool | None = None
-            is_invite: StrictBool | None = None
-            room_types: list[StrictStr | None] | None = None
-            not_room_types: list[StrictStr | None] | None = None
-            room_name_like: StrictStr | None = None
-            tags: list[StrictStr] | None = None
-            not_tags: list[StrictStr] | None = None
+            is_dm: StrictBool | AbsentType = Absent
+            spaces: list[StrictStr] | AbsentType = Absent
+            is_encrypted: StrictBool | AbsentType = Absent
+            is_invite: StrictBool | AbsentType = Absent
+            room_types: list[StrictStr | None] | AbsentType = Absent
+            not_room_types: list[StrictStr | None] | AbsentType = Absent
+            room_name_like: StrictStr | AbsentType = Absent
+            tags: list[StrictStr] | AbsentType = Absent
+            not_tags: list[StrictStr] | AbsentType = Absent
 
         ranges: (
             list[
@@ -286,10 +286,10 @@ class SlidingSyncBody(RequestBodyModel):
                     Field(strict=False),
                 ]
             ]
-            | None
-        ) = None
-        slow_get_all_rooms: StrictBool | None = False
-        filters: Filters | None = None
+            | AbsentType
+        ) = Absent
+        slow_get_all_rooms: StrictBool = False
+        filters: Filters | AbsentType = Absent
 
     class RoomSubscription(CommonRoomParameters):
         pass
@@ -312,19 +312,17 @@ class SlidingSyncBody(RequestBodyModel):
                 since: The `next_batch` from the previous sync response
             """
 
-            enabled: StrictBool | None = False
+            enabled: StrictBool = False
             limit: StrictInt = 100
-            since: StrictStr | None = None
+            since: StrictStr | AbsentType = Absent
 
             @field_validator("since")
             @classmethod
-            def since_token_check(cls, value: StrictStr | None) -> StrictStr | None:
+            def since_token_check(cls, value: StrictStr) -> StrictStr:
                 # `since` comes in as an opaque string token but we know that it's just
                 # an integer representing the position in the device inbox stream. We
                 # want to pre-validate it to make sure it works fine in downstream code.
-                if value is None:
-                    return value
-
+                # (The validator isn't run when `since` is absent.)
                 try:
                     int(value)
                 except ValueError:
@@ -439,13 +437,13 @@ class SlidingSyncBody(RequestBodyModel):
             # Optionally filter on specific fields
             fields: list[StrictStr] | AbsentType = Absent
 
-        to_device: ToDeviceExtension | None = None
-        e2ee: E2eeExtension | None = None
-        account_data: AccountDataExtension | None = None
-        receipts: ReceiptsExtension | None = None
-        typing: TypingExtension | None = None
-        thread_subscriptions: ThreadSubscriptionsExtension | None = Field(
-            None, alias="io.element.msc4308.thread_subscriptions"
+        to_device: ToDeviceExtension | AbsentType = Absent
+        e2ee: E2eeExtension | AbsentType = Absent
+        account_data: AccountDataExtension | AbsentType = Absent
+        receipts: ReceiptsExtension | AbsentType = Absent
+        typing: TypingExtension | AbsentType = Absent
+        thread_subscriptions: ThreadSubscriptionsExtension | AbsentType = Field(
+            Absent, alias="io.element.msc4308.thread_subscriptions"
         )
         sticky_events: StickyEventsExtension | AbsentType = Field(
             Absent, alias="org.matrix.msc4354.sticky_events"
@@ -454,22 +452,22 @@ class SlidingSyncBody(RequestBodyModel):
             Absent, alias="org.matrix.msc4262.profiles"
         )
 
-    conn_id: StrictStr | None = None
+    conn_id: StrictStr | AbsentType = Absent
     lists: (
         dict[
             Annotated[str, StringConstraints(max_length=64, strict=True)],
             SlidingSyncList,
         ]
-        | None
-    ) = None
-    room_subscriptions: dict[StrictStr, RoomSubscription] | None = None
-    extensions: Extensions | None = None
+        | AbsentType
+    ) = Absent
+    room_subscriptions: dict[StrictStr, RoomSubscription] | AbsentType = Absent
+    extensions: Extensions | AbsentType = Absent
 
     @field_validator("lists")
     @classmethod
     def lists_length_check(
-        cls, value: dict[str, SlidingSyncList] | None
-    ) -> dict[str, SlidingSyncList] | None:
-        if value is not None:
+        cls, value: dict[str, SlidingSyncList] | AbsentType
+    ) -> dict[str, SlidingSyncList] | AbsentType:
+        if value is not Absent:
             assert len(value) <= 100, f"Max lists: 100 but saw {len(value)}"
         return value

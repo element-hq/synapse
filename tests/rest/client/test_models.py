@@ -19,11 +19,16 @@
 #
 #
 import unittest as stdlib_unittest
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ValidationError
 
-from synapse.types.rest.client import ClientSecretStr, EmailRequestTokenBody
+from synapse.types import Absent
+from synapse.types.rest.client import (
+    ClientSecretStr,
+    EmailRequestTokenBody,
+    SlidingSyncBody,
+)
 
 
 class ThreepidMediumEnumTestCase(stdlib_unittest.TestCase):
@@ -118,4 +123,71 @@ class EmailRequestTokenBodyTestCase(stdlib_unittest.TestCase):
                     "id_server": "identity.wonderland.com",
                     "id_access_token": 1337,
                 }
+            )
+
+
+class SlidingSyncBodyNullTestCase(stdlib_unittest.TestCase):
+    """
+    MSC4186 Sliding Sync doesn't let optional fields in the request be `null`:
+    they are either given a value or left out entirely.
+    """
+
+    _list = {"required_state": [], "timeline_limit": 1}
+
+    def _assert_null_rejected(self, field: str, body: dict[str, Any]) -> None:
+        with self.subTest(field=field):
+            with self.assertRaises(ValidationError):
+                SlidingSyncBody.model_validate(body)
+
+    def test_empty_body_is_accepted(self) -> None:
+        body = SlidingSyncBody.model_validate({})
+        self.assertIs(body.conn_id, Absent)
+        self.assertIs(body.lists, Absent)
+        self.assertIs(body.room_subscriptions, Absent)
+        self.assertIs(body.extensions, Absent)
+
+    def test_top_level_null_rejected(self) -> None:
+        for field in ("conn_id", "lists", "room_subscriptions", "extensions"):
+            self._assert_null_rejected(field, {field: None})
+
+    def test_list_null_rejected(self) -> None:
+        for field in ("ranges", "slow_get_all_rooms", "filters"):
+            self._assert_null_rejected(
+                field, {"lists": {"foo": {**self._list, field: None}}}
+            )
+
+    def test_list_filters_null_rejected(self) -> None:
+        for field in (
+            "is_dm",
+            "spaces",
+            "is_encrypted",
+            "is_invite",
+            "room_types",
+            "not_room_types",
+            "room_name_like",
+            "tags",
+            "not_tags",
+        ):
+            self._assert_null_rejected(
+                field,
+                {"lists": {"foo": {**self._list, "filters": {field: None}}}},
+            )
+
+    def test_extensions_null_rejected(self) -> None:
+        for field in (
+            "to_device",
+            "e2ee",
+            "account_data",
+            "receipts",
+            "typing",
+            "io.element.msc4308.thread_subscriptions",
+            "org.matrix.msc4354.sticky_events",
+            "org.matrix.msc4262.profiles",
+        ):
+            self._assert_null_rejected(field, {"extensions": {field: None}})
+
+    def test_to_device_extension_null_rejected(self) -> None:
+        for field in ("enabled", "since"):
+            self._assert_null_rejected(
+                field, {"extensions": {"to_device": {field: None}}}
             )
