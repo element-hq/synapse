@@ -22,7 +22,7 @@ from signedjson.key import decode_verify_key_bytes
 from unpaddedbase64 import decode_base64
 
 from synapse.api.constants import EventTypes
-from synapse.api.errors import Codes, HttpResponseException, SynapseError
+from synapse.api.errors import HttpResponseException, SynapseError
 from synapse.crypto.keyring import VerifyJsonRequest
 from synapse.events import EventBase
 from synapse.util.stringutils import parse_and_validate_server_name
@@ -53,13 +53,7 @@ class RoomPolicyHandler:
         self._federation_client = hs.get_federation_client()
 
     def _is_policy_server_state_event(self, event: EventBase) -> bool:
-        state_key = event.get_state_key()
-        if state_key is not None and state_key == "":
-            # TODO: Remove unstable MSC4284 support
-            # https://github.com/element-hq/synapse/issues/19502
-            # Note: we can probably drop this whole function when we remove unstable support
-            return event.type in [EventTypes.RoomPolicy, "org.matrix.msc4284.policy"]
-        return False
+        return event.type == EventTypes.RoomPolicy and event.get_state_key() == ""
 
     async def _get_policy_server(self, room_id: str) -> PolicyServerInfo | None:
         """Get the policy server's name and Ed25519 public key for the room, if set.
@@ -73,9 +67,6 @@ class RoomPolicyHandler:
         - The via server is not in the room.
         - The via server is Synapse itself.
 
-        TODO: Remove unstable MSC4284 support - https://github.com/element-hq/synapse/issues/19502
-        This function also checks for the unstable `org.matrix.msc4284.policy` state event.
-
         Args:
             room_id: The room ID to get the policy server for.
 
@@ -87,29 +78,17 @@ class RoomPolicyHandler:
         policy_event = await self._storage_controllers.state.get_current_state_event(
             room_id, EventTypes.RoomPolicy, ""
         )
-        public_key = None
         if not policy_event:
-            # TODO: Remove unstable MSC4284 support
-            # https://github.com/element-hq/synapse/issues/19502
-            policy_event = (
-                await self._storage_controllers.state.get_current_state_event(
-                    room_id, "org.matrix.msc4284.policy", ""
-                )
-            )
-            if not policy_event:
-                return None  # neither stable or unstable configured
+            return None  # no policy server configured
 
-            # Unstable configured, grab its public key
-            public_key = policy_event.content.get("public_key", None)
-        else:
-            # Stable configured, grab its public key
-            public_keys = policy_event.content.get("public_keys")
-            if isinstance(public_keys, dict):
-                ed25519_key = public_keys.get("ed25519")
-                if isinstance(ed25519_key, str):
-                    public_key = ed25519_key
+        public_key = None
+        public_keys = policy_event.content.get("public_keys")
+        if isinstance(public_keys, dict):
+            ed25519_key = public_keys.get("ed25519")
+            if isinstance(ed25519_key, str):
+                public_key = ed25519_key
 
-        if public_key is None or not isinstance(public_key, str):
+        if public_key is None:
             return None  # no public key means no policy server
 
         policy_server = policy_event.content.get("via", "")
@@ -236,18 +215,6 @@ class RoomPolicyHandler:
                 # on vibes and light real world testing.
                 timeout=30000,
             )
-            # TODO: We can *probably* remove this when we remove unstable MSC4284 support.
-            # The server *should* be returning either a signature or an error, but there could
-            # also be implementation bugs. Whoever reads this when removing unstable MSC4284
-            # stuff, make a decision on whether to remove this bit.
-            # https://github.com/element-hq/synapse/issues/19502
-            if not signature or len(signature) == 0:
-                raise SynapseError(
-                    403,
-                    "This event has been rejected as probable spam by the policy server",
-                    Codes.FORBIDDEN,
-                )
-
             # Note: if the policy server and event sender are the same server, the sender
             # might not have added policy server signatures to the event for whatever reason.
             # When this happens, we don't want to obliterate the event's existing signatures

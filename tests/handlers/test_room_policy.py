@@ -24,7 +24,7 @@ from twisted.internet.testing import MemoryReactor
 from twisted.web.client import Agent
 
 from synapse.api.constants import EventTypes
-from synapse.api.errors import HttpResponseException, SynapseError
+from synapse.api.errors import Codes, HttpResponseException, SynapseError
 from synapse.crypto.event_signing import compute_event_signature
 from synapse.events import EventBase
 from synapse.federation.transport.client import TransportLayerClient
@@ -143,6 +143,16 @@ class RoomPolicyTestCase(unittest.FederatingHomeserverTestCase):
         async def policy_server_refuses_to_sign_event(
             destination: str, pdu: EventBase, timeout: int | None = None
         ) -> JsonDict | None:
+            # Policy servers refuse to sign an event by returning an error.
+            raise HttpResponseException(
+                403,
+                "Forbidden",
+                b'{"errcode": "M_FORBIDDEN", "error": "This event is spam."}',
+            )
+
+        async def policy_server_returns_no_signature(
+            destination: str, pdu: EventBase, timeout: int | None = None
+        ) -> JsonDict | None:
             return {}
 
         async def policy_server_event_sign_error(
@@ -154,6 +164,7 @@ class RoomPolicyTestCase(unittest.FederatingHomeserverTestCase):
 
         self.policy_server_signs_event = policy_server_signs_event
         self.policy_server_refuses_to_sign_event = policy_server_refuses_to_sign_event
+        self.policy_server_returns_no_signature = policy_server_returns_no_signature
         self.policy_server_event_sign_error = policy_server_event_sign_error
         self.policy_server_signs_event_with_wrong_key = (
             policy_server_signs_event_with_wrong_key
@@ -288,13 +299,74 @@ class RoomPolicyTestCase(unittest.FederatingHomeserverTestCase):
         self._add_policy_server_to_room(public_key=verify_key_str)
 
         # Explicitly configure the policy server mock to refuse to sign the event.
-        self.mock_federation_transport_client.ask_policy_server_to_sign_event.return_value = False
+        self.mock_federation_transport_client.ask_policy_server_to_sign_event.side_effect = self.policy_server_refuses_to_sign_event
 
         ok = self.get_success(self.handler.is_event_allowed(self.spammy_event))
         self.assertEqual(ok, False)
 
         # Ensure we actually contacted the policy server once for this event.
         self.mock_federation_transport_client.ask_policy_server_to_sign_event.assert_awaited_once()
+
+    @parameterized.expand(
+        [
+            ("policy_event", EventTypes.RoomPolicy, "", True),
+            ("policy_event_non_empty_state_key", EventTypes.RoomPolicy, "foo", False),
+            ("other_event_type", "org.matrix.msc4284.policy", "", False),
+        ]
+    )
+    def test_only_policy_state_event_skips_policy_server(
+        self, _name: str, event_type: str, state_key: str, expect_exempt: bool
+    ) -> None:
+        """
+        Tests that only the `m.room.policy` state event with an empty state key skips
+        the policy server check. Other state events, including ones that look like a
+        policy event, are checked like any other event.
+        """
+        verify_key_str = encode_verify_key_base64(get_verify_key(self.signing_key))
+        self._add_policy_server_to_room(public_key=verify_key_str)
+        event = make_test_event(
+            room_version=self.room_version,
+            internal_metadata_dict={},
+            event_dict={
+                "room_id": self.room_id,
+                "type": event_type,
+                "state_key": state_key,
+                "sender": "@spammy:example.org",
+                "content": {"via": "spammy.example.org"},
+            },
+        )
+        self.mock_federation_transport_client.ask_policy_server_to_sign_event.side_effect = self.policy_server_refuses_to_sign_event
+
+        ok = self.get_success(self.handler.is_event_allowed(event))
+        if expect_exempt:
+            self.assertEqual(ok, True)
+            self.mock_federation_transport_client.ask_policy_server_to_sign_event.assert_not_awaited()
+        else:
+            self.assertEqual(ok, False)
+            self.mock_federation_transport_client.ask_policy_server_to_sign_event.assert_awaited_once()
+
+    def test_policy_server_returns_no_signature(self) -> None:
+        """
+        Tests that an event is still rejected when the policy server responds to
+        `/sign` without a signature. Policy servers refuse with an error, but a
+        response without a signature must not let the event through.
+        """
+        verify_key_str = encode_verify_key_base64(get_verify_key(self.signing_key))
+        self._add_policy_server_to_room(public_key=verify_key_str)
+        self.mock_federation_transport_client.ask_policy_server_to_sign_event.side_effect = self.policy_server_returns_no_signature
+
+        # Events received over federation are rejected...
+        ok = self.get_success(self.handler.is_event_allowed(self.spammy_event))
+        self.assertEqual(ok, False)
+
+        # ...and so are events sent by local users.
+        self.helper.send_event(
+            self.room_id,
+            "m.room.message",
+            {"body": "honk", "msgtype": "m.text"},
+            tok=self.creator_token,
+            expect_code=HTTPStatus.FORBIDDEN,
+        )
 
     def test_signed_event_is_not_spam(self) -> None:
         verify_key_str = encode_verify_key_base64(get_verify_key(self.signing_key))
@@ -429,10 +501,8 @@ class RoomPolicyTestCase(unittest.FederatingHomeserverTestCase):
         )
         self.assertIsInstance(fail.value, SynapseError)
         self.assertEqual(fail.value.code, 403)
-        self.assertEqual(
-            fail.value.msg,
-            "This event has been rejected as probable spam by the policy server",
-        )
+        self.assertEqual(fail.value.errcode, Codes.FORBIDDEN)
+        self.assertEqual(fail.value.msg, "This event is spam.")
         self.assertEqual(len(event.signatures), 0)
 
     def test_ask_policy_server_to_sign_event_cannot_reach(self) -> None:
