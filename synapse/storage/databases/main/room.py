@@ -152,6 +152,21 @@ class PartialStateResyncInfo:
     servers_in_room: set[str] = attr.ib(factory=set)
 
 
+@attr.s(slots=True, frozen=True, auto_attribs=True)
+class SafetyReportComplaintMetadata:
+    """Data Synapse records alongside a complaint filed via the generic reporting
+    API (MSC4457). Stored as JSON in the `metadata` column of
+    `safety_report_complaints`.
+    """
+
+    resolved_room_id: str | None = None
+
+    def to_json(self) -> str:
+        return json_encoder.encode(
+            attr.asdict(self, filter=lambda _attribute, value: value is not None)
+        )
+
+
 class RoomWorkerStore(CacheInvalidationWorkerStore):
     def __init__(
         self,
@@ -3193,7 +3208,7 @@ class RoomStore(RoomBackgroundUpdateStore, RoomWorkerStore):
         description: str | None,
         user_id: str,
         received_ts: int,
-        metadata: str | None = None,
+        metadata: SafetyReportComplaintMetadata | None = None,
     ) -> int:
         """Add a complaint submitted via the generic reporting API (MSC4457).
 
@@ -3206,7 +3221,8 @@ class RoomStore(RoomBackgroundUpdateStore, RoomWorkerStore):
             description: Text the user supplied to support the complaint.
             user_id: User who submitted the complaint.
             received_ts: Time when the user submitted the complaint (milliseconds).
-            metadata: Optional additional data to store with the complaint.
+            metadata: Optional additional data to store with the complaint,
+                serialised as JSON.
         Returns:
             ID of the complaint.
         """
@@ -3220,7 +3236,7 @@ class RoomStore(RoomBackgroundUpdateStore, RoomWorkerStore):
                 "description": description,
                 "received_ts": received_ts,
                 "user_id": user_id,
-                "metadata": metadata,
+                "metadata": metadata.to_json() if metadata is not None else None,
             },
             desc="add_safety_report_complaint",
         )

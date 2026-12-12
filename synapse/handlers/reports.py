@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 
 from synapse.api.errors import AuthError, Codes, NotFoundError, SynapseError
 from synapse.api.ratelimiting import Ratelimiter
+from synapse.storage.databases.main.room import SafetyReportComplaintMetadata
 from synapse.types import (
     EventID,
     Requester,
@@ -256,7 +257,6 @@ class ReportsHandler:
         regarding: str,
         harm: str,
         description: str | None,
-        metadata: str | None = None,
     ) -> int:
         """Files a complaint via the generic reporting API (MSC4457).
 
@@ -265,7 +265,6 @@ class ReportsHandler:
             regarding: The identifier the complaint is about.
             harm: The MSC4456 harm identifier being reported.
             description: Text the user supplied to support the complaint.
-            metadata: Optional additional data to store with the complaint.
 
         Returns:
             The ID of the stored complaint.
@@ -329,19 +328,18 @@ class ReportsHandler:
                 await self._failed_reports_ratelimiter.can_do_action(requester)
             raise
 
-        if validation_metadata is not None:
-            metadata = validation_metadata
-
         return await self._store.add_safety_report_complaint(
             regarding=regarding,
             harm=harm,
             description=description,
             user_id=requester.user.to_string(),
             received_ts=self._clock.time_msec(),
-            metadata=metadata,
+            metadata=validation_metadata,
         )
 
-    async def validate_report(self, requester: Requester, regarding: str) -> str | None:
+    async def validate_report(
+        self, requester: Requester, regarding: str
+    ) -> SafetyReportComplaintMetadata | None:
         """Checks that `requester` is able to file a report against `regarding`.
 
         Args:
@@ -350,8 +348,7 @@ class ReportsHandler:
 
         Returns:
             Metadata to store with the report: if `regarding` is a room alias,
-            "resolved room id: <room_id>" for the room it resolved to; otherwise
-            None.
+            the room ID it resolved to; otherwise None.
 
         Raises:
             NotFoundError if `regarding` is not found or is an event which is not visible
@@ -360,7 +357,7 @@ class ReportsHandler:
                 not exist, or 502 if a remote alias could not be looked up over
                 federation.
         """
-        metadata: str | None = None
+        metadata: SafetyReportComplaintMetadata | None = None
 
         if regarding.startswith("$"):
             try:
@@ -395,7 +392,7 @@ class ReportsHandler:
                 if room is None:
                     raise NotFoundError("Room does not exist")
 
-            metadata = f"resolved room id: {room_id}"
+            metadata = SafetyReportComplaintMetadata(resolved_room_id=room_id)
 
         elif regarding.startswith("mxc://"):
             server_name, media_id = regarding[len("mxc://") :].split("/", 1)

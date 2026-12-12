@@ -19,6 +19,8 @@
 #
 #
 
+import json
+
 from twisted.internet.testing import MemoryReactor
 
 import synapse.rest.admin
@@ -524,7 +526,9 @@ class SafetyReportTestCase(unittest.HomeserverTestCase):
                 desc="get_safety_report_complaint",
             )
         )
-        self.assertEqual(stored, (alias, f"resolved room id: {room_id}"))
+        regarding, metadata = stored
+        self.assertEqual(regarding, alias)
+        self.assertEqual(json.loads(metadata), {"resolved_room_id": room_id})
 
         self._assert_error(
             404, "M_NOT_FOUND", self._complaint(f"#nope:{self.hs.hostname}")
