@@ -4,6 +4,7 @@
 # Copyright 2022 The Matrix.org Foundation C.I.C.
 # Copyright 2014-2016 OpenMarket Ltd
 # Copyright (C) 2023 New Vector, Ltd
+# Copyright (C) 2026 Element Creations, Ltd
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU Affero General Public License as
@@ -20,10 +21,12 @@
 #
 #
 import logging
+from itertools import chain
 from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    ClassVar,
     Collection,
     Iterable,
     Mapping,
@@ -35,6 +38,7 @@ from immutabledict import immutabledict
 
 from synapse.api.constants import EventTypes
 from synapse.types import MutableStateMap, StateKey, StateMap
+from synapse.types.collections import FiniteCofiniteSet
 
 if TYPE_CHECKING:
     pass  # noqa: used within quoted type hint; flake8 sad
@@ -626,6 +630,296 @@ class StateFilter:
             return True
         return bool(self.types)
 
+
+@attr.s(auto_attribs=True, slots=True, frozen=True)
+class StateSet:
+    """
+    A set of StateKey pairs that is able to accurately and efficiently represent
+    concrete pairs, wildcards on either event type, state key or both as well as
+    the negation of these.
+
+    This is useful for set algebra on state, compared to StateFilter which
+    can't represent negations of concrete pairs.
+    """
+
+    ALL: ClassVar["StateSet"]
+    """
+    State set matching all state.
+    """
+
+    ALL_NON_MEMBER: ClassVar["StateSet"]
+    """
+    State set matching all state except member events.
+    """
+
+    NONE: ClassVar["StateSet"]
+    """
+    State set matching no state.
+    """
+
+    state_keys_by_type: immutabledict[str, FiniteCofiniteSet[str]]
+    """
+    Mapping from event type to a finite or cofinite set of matching state_keys.
+    """
+
+    state_keys_for_other_types: FiniteCofiniteSet[str]
+    """
+    For any event type not listed in `state_keys_by_type`,
+    a finite or cofinite set of matching state_keys.
+    """
+
+    def __attrs_post_init__(self) -> None:
+        # Canonicalise/simplify the StateSet by removing
+        # `state_keys_by_type` entries that are equal to `state_keys_for_other_types`
+
+        # this is needed to work around the fact that StateSet is frozen
+        object.__setattr__(
+            self,
+            "state_keys_by_type",
+            immutabledict(
+                {
+                    k: v
+                    for k, v in self.state_keys_by_type.items()
+                    if v != self.state_keys_for_other_types
+                }
+            ),
+        )
+
+    @staticmethod
+    def from_pairs(pairs: Iterable[tuple[str | None, str | None]]) -> "StateSet":
+        """
+        Construct a StateSet from pairs of (event_type, state_key).
+        `None` in either field is understood to be a wildcard.
+        """
+
+        event_types_to_specific_state_keys: dict[str, set[str]] = {}
+        event_types_with_wildcard_state_keys: list[str] = []
+        state_keys_with_wildcard_event_types: list[str] = []
+
+        for event_type, state_key in pairs:
+            if event_type is None:
+                if state_key is None:
+                    # If we request all state, then we can shortcut
+                    # (as none of the other pairs matter)
+                    return StateSet.ALL
+                else:
+                    state_keys_with_wildcard_event_types.append(state_key)
+            else:
+                if state_key is None:
+                    event_types_with_wildcard_state_keys.append(event_type)
+                else:
+                    event_types_to_specific_state_keys.setdefault(
+                        event_type, set()
+                    ).add(state_key)
+
+        # Build the result:
+        # Start with the specific state and merge in the wildcarded state keys for each one
+        by_event_type: dict[str, FiniteCofiniteSet[str]] = {
+            event_type: FiniteCofiniteSet.of(
+                chain(state_keys, state_keys_with_wildcard_event_types)
+            )
+            for event_type, state_keys in event_types_to_specific_state_keys.items()
+        }
+
+        # For wildcard event types, replace those with infinite sets matching all state keys
+        # This can overwrite entries (e.g. if (A, B) and (A, None) are both in the input pairs)
+        # so this needs to happen after the specific state has been considered.
+        by_event_type |= {
+            event_type: FiniteCofiniteSet.all_except(())
+            for event_type in event_types_with_wildcard_state_keys
+        }
+
+        return StateSet(
+            state_keys_by_type=immutabledict(by_event_type),
+            state_keys_for_other_types=FiniteCofiniteSet.of(
+                state_keys_with_wildcard_event_types
+            ),
+        )
+
+    def get_state_keys_for_event_type(self, event_type: str) -> FiniteCofiniteSet[str]:
+        """
+        Get the finite or cofinite set of state keys matched for a specific event type.
+        """
+        return self.state_keys_by_type.get(event_type, self.state_keys_for_other_types)
+
+    def to_approx_state_filter(self) -> StateFilter:
+        """
+        Constructs a StateFilter that approximately matches the state matched by this StateSet.
+
+        The returned approximation will be an over-approximation: the StateFilter may match
+        additional state that is not matched by the StateSet.
+
+        This is specifically because StateFilter can't represent:
+        - a match, for some event type, on all state_keys except some known state_keys
+        - a match, for some specified state_keys, for all event types
+        """
+
+        return StateFilter(
+            types=immutabledict(
+                {
+                    # If the set is cofinite, this comes out as `None` which StateFilter
+                    # treats as a wildcard
+                    # This is an overapproximation: all cofinite sets are treated as the infinite set
+                    event_type: state_key_set.finite_values()
+                    for event_type, state_key_set in self.state_keys_by_type.items()
+                }
+            ),
+            # We include other event types if our default case is non-empty
+            # This is an overapproximation: any non-empty set for unspecified event types
+            # causes ALL state for unspecified event types to be matched
+            include_others=bool(self.state_keys_for_other_types),
+        )
+
+    def __contains__(self, key: Any) -> bool:
+        if not isinstance(key, tuple) or len(key) != 2:
+            raise TypeError(
+                f"'in StateSet' requires (str, str) as left operand, not {type(key).__name__}"
+            )
+
+        event_type, state_key = key
+
+        if not isinstance(event_type, str) or not isinstance(state_key, str):
+            raise TypeError(
+                f"'in StateSet' requires (str, str) as left operand, not ({type(event_type).__name__}, {type(state_key).__name__})"
+            )
+
+        state_keys = self.state_keys_by_type.get(
+            event_type, self.state_keys_for_other_types
+        )
+        return state_key in state_keys
+
+    def __bool__(self) -> bool:
+        """
+        Returns whether this StateSet will match any state.
+        """
+        return bool(self.state_keys_for_other_types) or any(
+            bool(v) for v in self.state_keys_by_type.values()
+        )
+
+    def __and__(self, other: "StateSet") -> "StateSet":
+        """
+        Intersects this set with another.
+
+        The resultant StateSet will match all state that is matched
+        BOTH by `self` and by `other`.
+        """
+        state_keys_for_other_types = (
+            self.state_keys_for_other_types & other.state_keys_for_other_types
+        )
+        state_keys_by_type = {}
+
+        for event_type in (
+            self.state_keys_by_type.keys() | other.state_keys_by_type.keys()
+        ):
+            self_state_keys = self.state_keys_by_type.get(
+                event_type, self.state_keys_for_other_types
+            )
+            other_state_keys = other.state_keys_by_type.get(
+                event_type, other.state_keys_for_other_types
+            )
+
+            result_state_keys = self_state_keys & other_state_keys
+
+            if result_state_keys != state_keys_for_other_types:
+                # Only include if it's different from the default,
+                # just to simplify the result
+                state_keys_by_type[event_type] = result_state_keys
+
+        return StateSet(
+            state_keys_by_type=immutabledict(state_keys_by_type),
+            state_keys_for_other_types=state_keys_for_other_types,
+        )
+
+    def __or__(self, other: "StateSet") -> "StateSet":
+        """
+        Unions this set with another.
+
+        The resultant StateSet will match all state that is matched by
+        AT LEAST ONE OF `self` or `other`.
+        """
+
+        state_keys_for_other_types = (
+            self.state_keys_for_other_types | other.state_keys_for_other_types
+        )
+        state_keys_by_type: dict[str, FiniteCofiniteSet[str]] = {}
+
+        for event_type in (
+            self.state_keys_by_type.keys() | other.state_keys_by_type.keys()
+        ):
+            self_state_keys = self.state_keys_by_type.get(
+                event_type, self.state_keys_for_other_types
+            )
+            other_state_keys = other.state_keys_by_type.get(
+                event_type, other.state_keys_for_other_types
+            )
+
+            result_state_keys = self_state_keys | other_state_keys
+
+            if result_state_keys != state_keys_for_other_types:
+                # Only include if it's different from the default,
+                # just to simplify the result
+                state_keys_by_type[event_type] = result_state_keys
+
+        return StateSet(
+            state_keys_by_type=immutabledict(state_keys_by_type),
+            state_keys_for_other_types=state_keys_for_other_types,
+        )
+
+    def __invert__(self) -> "StateSet":
+        """
+        Invert the state set.
+
+        The resultant StateSet will match all state that is NOT matched by `self`.
+        """
+        return StateSet(
+            state_keys_by_type=immutabledict(
+                {
+                    event_type: ~state_key_set
+                    for event_type, state_key_set in self.state_keys_by_type.items()
+                }
+            ),
+            state_keys_for_other_types=~self.state_keys_for_other_types,
+        )
+
+    def __sub__(self, other: "StateSet") -> "StateSet":
+        """
+        Return the difference between two sets.
+
+        The resultant StateSet will match all state that is matched by `self`
+        but not matched by `other`.
+        """
+        return self & ~other
+
+    def finite_pairs(self) -> list[StateKey]:
+        """
+        Returns a list of (event_type, state_key) pairs for all the finite values
+        in this StateSet.
+
+        Beware that wildcard event types and cofinite state key sets are not included.
+        """
+
+        out: list[StateKey] = []
+
+        for event_type, state_keys in self.state_keys_by_type.items():
+            finite_state_keys = state_keys.finite_values()
+            if finite_state_keys is not None:
+                out.extend((event_type, state_key) for state_key in finite_state_keys)
+
+        return out
+
+
+StateSet.NONE = StateSet(
+    state_keys_by_type=immutabledict(),
+    state_keys_for_other_types=FiniteCofiniteSet.of(()),
+)
+StateSet.ALL = StateSet(
+    state_keys_by_type=immutabledict(),
+    state_keys_for_other_types=FiniteCofiniteSet.all_except(()),
+)
+StateSet.ALL_NON_MEMBER = StateSet(
+    state_keys_by_type=immutabledict({EventTypes.Member: FiniteCofiniteSet.of(())}),
+    state_keys_for_other_types=FiniteCofiniteSet.all_except(()),
+)
 
 _ALL_STATE_FILTER = StateFilter(types=immutabledict(), include_others=True)
 _ALL_NON_MEMBER_STATE_FILTER = StateFilter(
