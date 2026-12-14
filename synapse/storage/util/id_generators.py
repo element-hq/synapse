@@ -367,12 +367,13 @@ class MultiWriterIdGenerator(AbstractStreamIdGenerator):
             self._report_current_position()
 
         logger.debug(
-            "Initialising multi-writer stream generator for %s: "
-            "persisted_upto_position=%i, current_positions=%s, writers=%s",
+            "Initialised multi-writer stream generator for %s: "
+            "persisted_upto_position=%i, current_positions=%s, writers=%s, positive=%s",
             stream_name,
             self._persisted_upto_position,
             self._current_positions,
             self._writers,
+            self._positive,
         )
 
     def _report_current_position(self) -> None:
