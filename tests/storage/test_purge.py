@@ -34,6 +34,7 @@ from synapse.api.room_versions import (
 from synapse.events import EventBase
 from synapse.rest.client import room
 from synapse.server import HomeServer
+from synapse.storage.databases.state.store import state_group_full_copies_counter
 from synapse.types.state import StateFilter
 from synapse.types.storage import _BackgroundUpdates
 from synapse.util.clock import Clock
@@ -311,6 +312,10 @@ class PurgeTests(HomeserverTestCase):
             )
         )
 
+        full_copies_before = self.get_prometheus_metric_current_value(
+            state_group_full_copies_counter, reason="purge"
+        )
+
         # Mark only the parent for deletion, and wait for it to be deleted.
         self.get_success(
             self.state_deletion_store.mark_state_groups_as_pending_deletion(
@@ -319,6 +324,14 @@ class PurgeTests(HomeserverTestCase):
         )
         self.reactor.advance(
             1 + self.state_deletion_store.DELAY_BEFORE_DELETION_MS / 1000
+        )
+
+        # The child was rewritten as a full copy.
+        self.assertEqual(
+            self.get_prometheus_metric_current_value(
+                state_group_full_copies_counter, reason="purge"
+            ),
+            full_copies_before + 1,
         )
 
         # We expect the child to have the same state, with no previous state
