@@ -27,7 +27,7 @@ use futures::FutureExt;
 use pyo3::{marker::Ungil, PyResult, Python};
 use tokio::runtime::Handle;
 
-use crate::database::postgres::pg_err_to_py;
+use crate::database::postgres::errors::pg_err_to_py;
 
 /// Block on a future on a given runtime, releasing the GIL while we wait.
 ///
