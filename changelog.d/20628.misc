@@ -1,0 +1,1 @@
+Add debug logging to `MultiWriterIdGenerator.__init__` and `DatabasePool.get_cache_dict`. Contributed by Bharath Krishnamurthy.
