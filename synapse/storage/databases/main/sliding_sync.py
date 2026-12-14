@@ -177,9 +177,15 @@ class SlidingSyncStore(SQLBaseStore):
         conn_id: str,
         previous_connection_position: int | None,
         per_connection_state: "MutablePerConnectionState",
+        *,
+        is_legacy: bool,
     ) -> int:
         """Persist updates to the per-connection state for a sliding sync
         connection.
+
+        Args:
+            is_legacy: whether this is a legacy (old-draft MSC4186) connection,
+                in which case we persist `required_state` in the legacy format.
 
         Returns:
             The connection position of the newly persisted state.
@@ -200,6 +206,7 @@ class SlidingSyncStore(SQLBaseStore):
             per_connection_state=await PerConnectionStateDB.from_state(
                 per_connection_state, store
             ),
+            is_legacy=is_legacy,
         )
 
     def persist_per_connection_state_txn(
@@ -210,6 +217,8 @@ class SlidingSyncStore(SQLBaseStore):
         conn_id: str,
         previous_connection_position: int | None,
         per_connection_state: "PerConnectionStateDB",
+        *,
+        is_legacy: bool,
     ) -> int:
         # First we fetch (or create) the connection key associated with the
         # previous connection position.
@@ -296,30 +305,45 @@ class SlidingSyncStore(SQLBaseStore):
         # fetching all JSON associated with the connection and comparing that
         # with the updates to `required_state`
 
-        # Dict from required state json -> required state ID
-        required_state_to_id: dict[str, int] = {}
+        # Dict from (required state JSON, required state v4 JSON) -> required state ID
+        required_state_to_id: dict[tuple[str, str | None], int] = {}
         if previous_connection_position is not None:
             rows = self.db_pool.simple_select_list_txn(
                 txn,
                 table="sliding_sync_connection_required_state",
                 keyvalues={"connection_key": connection_key},
-                retcols=("required_state_id", "required_state"),
+                retcols=("required_state_id", "required_state", "required_state_v4"),
             )
-            for required_state_id, required_state in rows:
-                required_state_to_id[required_state] = required_state_id
+            for required_state_id, required_state, required_state_v4 in rows:
+                required_state_to_id[(required_state, required_state_v4)] = (
+                    required_state_id
+                )
 
         room_to_state_ids: dict[str, int] = {}
-        unique_required_state: dict[str, list[str]] = {}
+        unique_required_state: dict[tuple[str, str | None], list[str]] = {}
         for room_id, room_state in per_connection_state.room_configs.items():
-            serialized_state = json_encoder.encode(
-                # We store the required state as a sorted list of event type /
-                # state key tuples.
-                sorted(
-                    (event_type, state_key)
-                    for event_type, state_keys in room_state.required_state_map.items()
-                    for state_key in state_keys
+            serialized_state: tuple[str, str | None]
+            if is_legacy:
+                # For legacy requests, we ignore the v4 Sync storage column
+                # and serialise in legacy format (supporting the legacy format is more or less unavoidable
+                # in case Synapse is downgraded)
+                serialized_state = (
+                    required_state_config_to_legacy_json(room_state.required_state),
+                    None,
                 )
-            )
+            else:
+                # For v4 Sync requests, we insert an empty string placeholder into the
+                # legacy storage column. We only serialise the v4 storage column.
+                # (It will cause an error if someone downgrades Synapse and tries to reuse
+                # a v4 Sync connection on the legacy endpoint, but we don't support moving
+                # between these two endpoints, so this is intentional despite not having
+                # the chance to put a proper error on it)
+                serialized_state = (
+                    "",
+                    RequiredStateConfigDB.from_config(
+                        room_state.required_state
+                    ).model_dump_json(),
+                )
 
             existing_state_id = required_state_to_id.get(serialized_state)
             if existing_state_id is not None:
@@ -328,13 +352,17 @@ class SlidingSyncStore(SQLBaseStore):
                 unique_required_state.setdefault(serialized_state, []).append(room_id)
 
         # Insert any new `required_state` json we haven't previously seen.
-        for serialized_required_state, room_ids in unique_required_state.items():
+        for (
+            serialized_required_state,
+            serialized_required_state_v4,
+        ), room_ids in unique_required_state.items():
             (required_state_id,) = self.db_pool.simple_insert_returning_txn(
                 txn,
                 table="sliding_sync_connection_required_state",
                 values={
                     "connection_key": connection_key,
                     "required_state": serialized_required_state,
+                    "required_state_v4": serialized_required_state_v4,
                 },
                 returning=("required_state_id",),
             )
@@ -449,9 +477,26 @@ class SlidingSyncStore(SQLBaseStore):
 
     @cached(iterable=True, max_entries=100000)
     async def get_and_clear_connection_positions(
-        self, user_id: str, device_id: str, conn_id: str, connection_position: int
+        self,
+        user_id: str,
+        device_id: str,
+        conn_id: str,
+        connection_position: int,
+        is_legacy: bool,
     ) -> "PerConnectionState":
-        """Get the per-connection state for the given connection position."""
+        """Get the per-connection state for the given connection position.
+
+        Args:
+            is_legacy: whether this is a legacy (old-draft MSC4186) connection.
+                Legacy connections only accept `required_state` stored in the
+                legacy format and v4 Sync connections only accept it in the v4
+                format.
+
+        Raises:
+            SlidingSyncUnknownPosition if the connection position is unknown, or
+                if the stored `required_state` is in the wrong format for this
+                kind of connection.
+        """
 
         per_connection_state_db = await self.db_pool.runInteraction(
             "get_and_clear_connection_positions",
@@ -460,6 +505,7 @@ class SlidingSyncStore(SQLBaseStore):
             device_id=device_id,
             conn_id=conn_id,
             connection_position=connection_position,
+            is_legacy=is_legacy,
         )
 
         # This cast is safe because the downstream code only cares about
@@ -476,6 +522,7 @@ class SlidingSyncStore(SQLBaseStore):
         device_id: str,
         conn_id: str,
         connection_position: int,
+        is_legacy: bool,
     ) -> "PerConnectionStateDB":
         # The `previous_connection_position` is a user-supplied value, so we
         # need to make sure that the one they supplied is actually theirs.
@@ -547,15 +594,37 @@ class SlidingSyncStore(SQLBaseStore):
             retcols=(
                 "required_state_id",
                 "required_state",
+                "required_state_v4",
             ),
         )
 
-        # Map from required_state_id -> event type -> set of state keys.
-        stored_required_state_id_maps: dict[int, dict[str, set[str]]] = {}
-        for row in rows:
-            state = stored_required_state_id_maps[row[0]] = {}
-            for event_type, state_key in db_to_json(row[1]):
-                state.setdefault(event_type, set()).add(state_key)
+        # Map from required_state_id -> required state config.
+        stored_required_state_id_maps: dict[int, RequiredStateConfig] = {}
+        for required_state_id, required_state, required_state_v4 in rows:
+            if is_legacy:
+                if required_state_v4 is not None:
+                    # The client has tried to use a v4 Sync connection on
+                    # the legacy old-draft MSC4186 endpoint, which we don't allow.
+                    raise SlidingSyncUnknownPosition(
+                        "This connection is for /v4/sync and is not valid on the legacy MSC4186 endpoint"
+                    )
+                stored_required_state_id_maps[required_state_id] = (
+                    required_state_config_from_legacy_json(
+                        required_state, UserID.from_string(user_id)
+                    )
+                )
+            else:
+                if required_state_v4 is None:
+                    # The client has tried to use a legacy old-draft MSC4186 connection
+                    # on the v4 Sync endpoint, which we don't allow.
+                    raise SlidingSyncUnknownPosition(
+                        "This connection is for /org.matrix.simplified_msc3575/sync and is not valid on the stable v4 Sync endpoint"
+                    )
+                stored_required_state_id_maps[required_state_id] = (
+                    RequiredStateConfigDB.model_validate_json(
+                        required_state_v4
+                    ).to_config()
+                )
 
         # Get all the room configs, looking up the required state from the map
         # above.
@@ -578,7 +647,7 @@ class SlidingSyncStore(SQLBaseStore):
         ) in room_config_rows:
             room_configs[room_id] = RoomSyncConfig(
                 timeline_limit=timeline_limit,
-                required_state_map=stored_required_state_id_maps[required_state_id],
+                required_state=stored_required_state_id_maps[required_state_id],
                 # `RoomSyncConfig.sticky_events` is not persisted and instead is
                 # determined by the request (use the default here)
                 # sticky_events=False
