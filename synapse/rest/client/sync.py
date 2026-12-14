@@ -1518,6 +1518,7 @@ class LegacySlidingSyncRestServlet(RestServlet):
         sync_config = SlidingSyncConfig(
             user=user,
             requester=requester,
+            is_legacy=True,
             # FIXME: Currently, we're just manually copying the fields from the
             # `SlidingSyncBody` into the config. How can we guarantee into the future
             # that we don't forget any? I would like something more structured like

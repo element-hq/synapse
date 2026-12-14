@@ -80,6 +80,13 @@ class SlidingSyncConfig(SlidingSyncBody):
 
     user: UserID
     requester: Requester
+    is_legacy: bool = False
+    """
+    Whether this request came in via the legacy (old-draft MSC4186) Sliding Sync
+    endpoint rather than v4 Sync.
+
+    To be removed in: https://github.com/element-hq/synapse/issues/20605
+    """
     model_config = ConfigDict(
         extra="ignore",
         frozen=True,
