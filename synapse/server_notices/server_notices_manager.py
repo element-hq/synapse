@@ -116,11 +116,11 @@ class ServerNoticesManager:
         if self.server_notices_mxid is None:
             return None
 
-        # Use the cached inner lookup so that any membership change for this
+        # Forward the cache context so that any membership change for this
         # user (leave, kick, room deletion) also invalidates this cache.
-        rooms = await self._store._get_rooms_for_local_user_where_membership_is_inner(
+        rooms = await self._store.get_rooms_for_local_user_where_membership_is(
             user_id,
-            frozenset((Membership.INVITE, Membership.JOIN)),
+            [Membership.INVITE, Membership.JOIN],
             on_invalidate=cache_context.invalidate,
         )
         for room in rooms:
