@@ -674,8 +674,6 @@ class RequiredStateConfig:
         )
 
 
-# We can't freeze this class because we want to update it in place with the
-# de-duplicated data.
 @attr.s(slots=True, auto_attribs=True, frozen=True)
 class RoomSyncConfig:
     """
