@@ -126,7 +126,7 @@ class PostgresConnectionTestCase(HomeserverTestCase):
 
         # The server refuses a database that doesn't exist.
         no_such_db = make_dsn({**self.db_args, "dbname": "no_such_database"})
-        with self.assert_pg_error(postgres.DatabaseError, "3D000"):
+        with self.assert_pg_error(postgres.ProgrammingError, "3D000"):
             postgres.connect(self.runtime, no_such_db)
 
     def test_error_classes(self) -> None:

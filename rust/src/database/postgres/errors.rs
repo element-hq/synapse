@@ -91,16 +91,18 @@ create_exception!(
 /// Build the Python exception for a Postgres failure, with its `pgcode`.
 ///
 /// `code` is the SQLSTATE, or `None` for an error with no server response.
-/// The class comes from the SQLSTATE class (its first two characters):
+/// The class comes from the SQLSTATE class (its first two characters), as in
+/// psycopg2's `base_exception_from_sqlstate`. For example:
 ///
 /// * `23` (integrity constraint violation) is [`IntegrityError`].
-/// * `08`/`53`/`57`/`58` (connection, resource, operator intervention and
-///   system errors) are [`OperationalError`].
 /// * `40` (transaction rollback, such as `40001` serialization failure and
-///   `40P01` deadlock detected) is [`OperationalError`], as in psycopg2.
+///   `40P01` deadlock detected) is [`OperationalError`].
 /// * `42` (syntax error or access rule violation, such as `42P07` duplicate
-///   table) is [`ProgrammingError`], as in psycopg2.
-/// * Everything else is [`DatabaseError`].
+///   table) is [`ProgrammingError`].
+///
+/// psycopg2 has more exception classes than this module. Synapse doesn't catch
+/// them, so their codes, and any code psycopg2 doesn't map, are a plain
+/// [`DatabaseError`].
 ///
 /// An error without a code never reached the server, or never heard back. We
 /// can't inspect its kind, but `closed` (from
@@ -112,13 +114,34 @@ create_exception!(
 ///
 /// This doesn't need the GIL. See [`PgErrArgs`].
 fn new_err_for(code: Option<&str>, closed: bool, msg: String) -> PyErr {
-    match (code.and_then(|c| c.get(..2)), closed) {
-        (Some("23"), _) => PgErrArgs::<IntegrityError>::new_err(code, msg),
-        (Some("08" | "40" | "53" | "57" | "58"), _) | (None, true) => {
-            PgErrArgs::<OperationalError>::new_err(code, msg)
+    // Extract the SQLSTATE code, or return a generic error.
+    let Some(code) = code else {
+        if closed {
+            // Connection was closed, treat as an operational error so that
+            // Synapse will retry it.
+            return PgErrArgs::<OperationalError>::new_err(None, msg);
+        } else {
+            return PgErrArgs::<DatabaseError>::new_err(None, msg);
         }
-        (Some("42"), _) => PgErrArgs::<ProgrammingError>::new_err(code, msg),
-        _ => PgErrArgs::<DatabaseError>::new_err(code, msg),
+    };
+
+    if code.len() < 2 {
+        // Unknown or malformed SQLSTATE, treat as a generic database error.
+        return PgErrArgs::<DatabaseError>::new_err(Some(code), msg);
+    }
+
+    // Map the SQLSTATE class (its first two characters) to an exception class,
+    // as psycopg2 does for the three exception classes defined here. Codes that
+    // psycopg2 maps to any other exception class become a plain `DatabaseError`.
+    match &code[..2] {
+        "23" => PgErrArgs::<IntegrityError>::new_err(Some(code), msg),
+        "08" | "26" | "27" | "28" | "34" | "40" | "53" | "54" | "55" | "57" | "58" | "HV" => {
+            PgErrArgs::<OperationalError>::new_err(Some(code), msg)
+        }
+        "20" | "21" | "3D" | "3F" | "42" | "44" => {
+            PgErrArgs::<ProgrammingError>::new_err(Some(code), msg)
+        }
+        _ => PgErrArgs::<DatabaseError>::new_err(Some(code), msg),
     }
 }
 
