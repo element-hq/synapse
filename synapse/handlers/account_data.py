@@ -49,6 +49,7 @@ class AccountDataHandler:
         self._instance_name = hs.get_instance_name()
         self._notifier = hs.get_notifier()
         self._clock = hs.get_clock()
+        self._msc4587_enabled = hs.config.experimental.msc4587_enabled
 
         self._add_user_data_client = (
             ReplicationAddUserAccountDataRestServlet.make_client(hs)
@@ -284,7 +285,7 @@ class AccountDataHandler:
     ) -> None:
         # Some clients wipe secret storage before resetting their identity, so
         # remember when recovery was last changed while it was set up.
-        if account_data_type not in (
+        if not self._msc4587_enabled or account_data_type not in (
             AccountDataTypes.SECRET_STORAGE_DEFAULT_KEY,
             AccountDataTypes.CROSS_SIGNING_MASTER,
         ):

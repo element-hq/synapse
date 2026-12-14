@@ -316,7 +316,6 @@ class KeyQueryTestCase(unittest.HomeserverTestCase):
             alice_token,
         )
         self.assertEqual(channel.code, HTTPStatus.OK, channel.result)
-        self._set_up_recovery(alice_id)
 
         keys2 = self.make_device_keys(alice_id, device_id)
 
@@ -366,7 +365,6 @@ class KeyQueryTestCase(unittest.HomeserverTestCase):
             alice_token,
         )
         self.assertEqual(channel.code, HTTPStatus.OK, channel.result)
-        self._set_up_recovery(alice_id)
 
         keys = self.make_device_keys(alice_id, device_id)
         keys["auth"] = None
@@ -388,22 +386,6 @@ class KeyQueryTestCase(unittest.HomeserverTestCase):
         )
         self.assertEqual(channel.code, HTTPStatus.BAD_REQUEST, channel.result)
         self.assertEqual(channel.json_body["errcode"], Codes.BAD_JSON)
-
-    def _set_up_recovery(self, user_id: str) -> None:
-        """Gives the user a way to verify, so that replacing their keys needs UIA."""
-        account_data_handler = self.hs.get_account_data_handler()
-        self.get_success(
-            account_data_handler.add_account_data_for_user(
-                user_id, "m.secret_storage.default_key", {"key": "recovery_key_id"}
-            )
-        )
-        self.get_success(
-            account_data_handler.add_account_data_for_user(
-                user_id,
-                "m.cross_signing.master",
-                {"encrypted": {"recovery_key_id": {"ciphertext": "x"}}},
-            )
-        )
 
 
 MAS_CONFIG: JsonDict = {
@@ -431,6 +413,7 @@ class SigningKeyUploadServletTestCase(unittest.HomeserverTestCase):
 
     def default_config(self) -> JsonDict:
         config = super().default_config()
+        config.setdefault("experimental_features", {"msc4587_enabled": True})
         if self.WITH_MAS:
             config["enable_registration"] = False
             config["matrix_authentication_service"] = MAS_CONFIG
@@ -470,6 +453,16 @@ class SigningKeyUploadServletTestCase(unittest.HomeserverTestCase):
         channel = self._reset()
 
         self.assertEqual(channel.code, HTTPStatus.OK, channel.result)
+
+    @unittest.override_config({"experimental_features": {"msc4587_enabled": False}})
+    def test_reset_without_verification_methods_with_msc4587_disabled(self) -> None:
+        """Without MSC4587, replacing the keys always needs re-authentication."""
+        self._upload_cross_signing_keys()
+        self._add_device("ALICE2")
+
+        channel = self._reset()
+
+        self._assert_needs_reauthentication(channel)
 
     def test_reset_with_verified_device(self) -> None:
         """A device signed by the current identity means the reset needs re-authentication."""

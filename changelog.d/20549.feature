@@ -1,1 +1,1 @@
-Allow users to reset their cross-signing identity without re-authenticating if they have no way to verify their device: no verified device and no recovery.
+Add experimental support for [MSC4587](https://github.com/matrix-org/matrix-spec-proposals/pull/4587): allow users to reset their cross-signing identity without re-authenticating if they have no way to verify their device.

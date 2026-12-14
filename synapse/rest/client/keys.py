@@ -545,8 +545,8 @@ class SigningKeyUploadServlet(RestServlet):
         # setup, and that is allowed without UIA, per MSC3967.
         # If yes, then we need to authenticate the change.
         # MSC4190 can skip UIA for replacing cross-signing keys as well.
-        # So can users who have no way to verify their device: authenticating the change
-        # would not protect anything.
+        # MSC4587 allows the same for users who have no way to verify their device:
+        # authenticating the change would not protect anything.
         if (
             is_cross_signing_setup
             and not requester.app_service_id
@@ -605,6 +605,9 @@ class SigningKeyUploadServlet(RestServlet):
         It doesn't if they have no way to verify their device with their current
         identity anyway.
         """
+        if not self.hs.config.experimental.msc4587_enabled:
+            return True
+
         if await self.e2e_keys_handler.has_verification_methods(user_id):
             return True
 
