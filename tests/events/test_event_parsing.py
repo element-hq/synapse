@@ -100,3 +100,34 @@ class LargeIntTestCase(TestCase):
         redacted_event = redact_event(event)
 
         self.assertEqual(redacted_event.content["users"]["@user:id"], self.test_int)
+
+
+class MappingNonStrKeyTestCase(TestCase):
+    """Test that the mapping methods of an event treat a key that is not a
+    string as a dict does.
+
+    This is a regression test: `__contains__`, `__getitem__` and `get` took their
+    key as a Rust `&str`, so a key of another type raised `TypeError`.
+    """
+
+    def setUp(self) -> None:
+        self.event = make_event_from_dict(create_minimal_event_dict(), RoomVersions.V1)
+
+    def test_contains(self) -> None:
+        """`1` and `None` are not in the event, as with a dict."""
+        self.assertTrue("type" in self.event)
+        self.assertFalse(1 in self.event)
+        self.assertFalse(None in self.event)
+
+    def test_getitem(self) -> None:
+        """Looking up `1`, `None` or `(1, 2)` raises `KeyError` with the key as its
+        argument, as a dict does."""
+        for key in (1, None, (1, 2)):
+            with self.assertRaises(KeyError) as cm:
+                _ = self.event[key]  # type: ignore[index]
+            self.assertEqual(cm.exception.args, (key,))
+
+    def test_get(self) -> None:
+        """`get` returns the default for the key `1`, as a dict does."""
+        self.assertIsNone(self.event.get(1))
+        self.assertEqual(self.event.get(1, "default"), "default")
