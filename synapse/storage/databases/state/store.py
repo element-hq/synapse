@@ -24,6 +24,7 @@ import math
 from typing import (
     TYPE_CHECKING,
     Iterable,
+    Iterator,
     Mapping,
     Sequence,
     cast,
@@ -597,8 +598,8 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
         After the last position of the chain the new group starts a new chain as
         a full copy.
 
-        A `prev_group` with no position was written by an older Synapse or by
-        `store_state_deltas_for_batched`, as one of a line of deltas.
+        A `prev_group` with no position was written by an older Synapse, as one
+        of a line of deltas.
         `_choose_delta_base_on_line_txn` folds the line into a skip group.
 
         A skip group takes its ID before the caller takes the new group's. The
@@ -693,9 +694,9 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
         # or has no edge.
         walk = self._walk_prev_groups_txn(txn, prev_group, None)
         if walk is None:
-            # More than `MAX_STATE_DELTA_HOPS` deltas, which a long batch or the
-            # state compressor leaves. An older Synapse writes a full copy at the
-            # same limit.
+            # More than `MAX_STATE_DELTA_HOPS` deltas, which a long batch from an
+            # older Synapse or the state compressor leaves. An older Synapse
+            # writes a full copy at the same limit.
             return None
         walked_groups, base, base_chain_pos = walk
         if base == prev_group:
@@ -713,11 +714,9 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
             # takes position 32 and is stored against the full copy.
             chain_pos = level
         else:
-            # The line ends at a group on a chain. Every new room does this:
-            # room creation stores its first state groups one at a time, on a
-            # chain, and the rest as a batch on top of them. So does a line an
-            # older Synapse writes on a chain, during a rolling upgrade or after
-            # a rollback.
+            # The line ends at a group on a chain. This is a line an older
+            # Synapse writes on a chain, during a rolling upgrade or after a
+            # rollback.
             #
             # The skip group takes the next multiple of 32 above `base`'s
             # position, and is stored against that position's target. The
@@ -850,11 +849,11 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
         # amount of work, both here and when `_fold_rows_txn` reads the rows of
         # every group we walked past. Normally walks are short: at most 62
         # groups on an intact chain, and at most 100 on a line that an older
-        # Synapse wrote. Longer walks only happen after a big batch, or when
-        # something like the state compressor has rewritten the edges. Then we
-        # give up and the caller writes a full copy instead, which is what
-        # Synapse has always done after 100 deltas. The full copy starts a new
-        # chain, so later writes are cheap again.
+        # Synapse wrote. Longer walks only happen after a big batch from an
+        # older Synapse, or when something like the state compressor has
+        # rewritten the edges. Then we give up and the caller writes a full copy
+        # instead, which is what Synapse has always done after 100 deltas. The
+        # full copy starts a new chain, so later writes are cheap again.
         #
         # The query goes one step past the cap, so if it returns that extra row
         # the walk hadn't finished by the cap.
@@ -919,13 +918,14 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
             txn: LoggingTransaction,
             events_and_context: list[tuple[EventBase, UnpersistedEventContext]],
             prev_group: int,
-        ) -> list[tuple[EventBase, UnpersistedEventContext]]:
+        ) -> tuple[list[tuple[EventBase, UnpersistedEventContext]], int]:
             """Generate and store state groups for the provided events and contexts.
 
             Requires that we have the state as a delta from the last persisted state group.
 
             Returns:
-                A list of state groups
+                The events and contexts, and the number of state groups written as
+                a full copy.
             """
 
             # We need to check that the prev group isn't about to be deleted
@@ -945,48 +945,82 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
                 1 for event, _ in events_and_context if event.is_state()
             )
 
-            state_groups = self._state_group_seq_gen.get_next_mult_txn(
-                txn, num_state_groups
-            )
-
-            # These groups get no skip chain position. The next group stored on
-            # top of them folds them into a skip group, see
-            # `_choose_delta_base_txn`.
-            new_groups = []
+            # The groups go on the skip chain by the same rules as
+            # `store_state_group`. Most are a plain delta from the group before
+            # them at the next position, which needs nothing from the database,
+            # so they are inserted together. The first group, and a group at a
+            # multiple of 32, go through `_choose_delta_base_txn`. That reads the
+            # groups before it from the database, so the groups so far are
+            # inserted first. It can insert a skip group, and IDs must increase
+            # along the edges, so the IDs of the groups after it are taken
+            # afterwards.
+            new_groups: list[_NewStateGroup] = []
+            state_group_iter: Iterator[int] = iter(())
+            chain_pos: int | None = None
+            full_copies = 0
             sg_before = prev_group
-            state_group_iter = iter(state_groups)
             for event, context in events_and_context:
                 if not event.is_state():
                     context.state_group_after_event = sg_before
                     context.state_group_before_event = sg_before
                     continue
 
+                delta = {(event.type, event.state_key): event.event_id}
+                rows: StateMap[str] = delta
+                base: _DeltaBase | None
+                if chain_pos is not None and (chain_pos + 1) % SKIP_CHAIN_LEVELS[0]:
+                    base = _DeltaBase(sg_before, chain_pos + 1)
+                else:
+                    self._insert_state_groups_txn(txn, room_id, new_groups)
+                    num_state_groups -= len(new_groups)
+                    new_groups = []
+
+                    base = self._choose_delta_base_txn(
+                        txn, room_id, event.event_id, sg_before
+                    )
+                    if base is None:
+                        assert context.state_map_before_event is not None
+                        rows = {**context.state_map_before_event, **delta}
+                        full_copies += 1
+
+                    state_group_iter = iter(
+                        self._state_group_seq_gen.get_next_mult_txn(
+                            txn, num_state_groups
+                        )
+                    )
+
                 sg_after = next(state_group_iter)
-                context.state_group_after_event = sg_after
-                context.state_group_before_event = sg_before
-                context.state_delta_due_to_event = {
-                    (event.type, event.state_key): event.event_id
-                }
+                chain_pos = base.chain_pos if base is not None else 0
                 new_groups.append(
                     _NewStateGroup(
                         sg_after,
                         event.event_id,
-                        sg_before,
-                        context.state_delta_due_to_event,
+                        base.group if base is not None else None,
+                        rows,
+                        chain_pos,
                     )
                 )
+                context.state_group_after_event = sg_after
+                context.state_group_before_event = sg_before
+                context.state_delta_due_to_event = delta
                 sg_before = sg_after
 
             self._insert_state_groups_txn(txn, room_id, new_groups)
 
-            return events_and_context
+            return events_and_context, full_copies
 
-        return await self.db_pool.runInteraction(
+        amended_events_and_context, full_copies = await self.db_pool.runInteraction(
             "store_state_deltas_for_batched.insert_deltas_group",
             insert_deltas_group_txn,
             events_and_context,
             prev_group,
         )
+        # Counted after `runInteraction` returns, as in `store_state_group`.
+        if full_copies:
+            state_group_full_copies_counter.labels(
+                reason="hop_limit", **{SERVER_NAME_LABEL: self.server_name}
+            ).inc(full_copies)
+        return amended_events_and_context
 
     @trace
     @tag_args

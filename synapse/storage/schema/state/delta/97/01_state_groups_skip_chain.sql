@@ -13,9 +13,8 @@
 
 -- A state group's position on its room's skip chain, which decides which earlier
 -- group the next group is stored against. NULL for groups written by an older
--- Synapse or by `store_state_deltas_for_batched`. Reads only follow
--- `state_group_edges`, so a missing or wrong position is never a correctness
--- problem.
+-- Synapse. Reads only follow `state_group_edges`, so a missing or wrong position
+-- is never a correctness problem.
 ALTER TABLE state_groups ADD COLUMN chain_pos BIGINT;
 
 -- Set for a skip group, which has no event of its own. It has the same state as

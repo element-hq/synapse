@@ -591,58 +591,108 @@ class StateSkipChainTestCase(HomeserverTestCase):
         self.assertEqual(remaining, {used, edges[used], groups[0]})
         self.assertEqual(self._read_states([used])[used], {**states[3], **used_delta})
 
-    def test_batched(self) -> None:
-        """Room creation stores its state groups in a batch, as a line of deltas
-        with no positions. The next state change folds the line into a skip
-        group and starts a chain."""
+    def _create_room_groups(
+        self,
+    ) -> tuple[str, str, list[tuple[int, int | None, int | None]]]:
+        """Create a room, and return its ID, the creator's access token and its
+        state groups as (id, chain_pos, same_state_as), in ID order."""
         user_id = self.register_user("user", "pass")
         tok = self.login("user", "pass")
         room_id = self.helper.create_room_as(user_id, tok=tok)
+        return room_id, tok, self._room_groups(room_id)
 
-        def room_groups() -> list[tuple[int, int | None, int | None]]:
-            rows = cast(
-                list[tuple[int, int | None, int | None]],
-                self.get_success(
-                    self.state_store.db_pool.simple_select_list(
-                        table="state_groups",
-                        keyvalues={"room_id": room_id},
-                        retcols=("id", "chain_pos", "same_state_as"),
-                    )
-                ),
-            )
-            return sorted(rows)
-
-        # The first groups are stored one at a time and are on a chain. The
-        # rest are the batch, a line on top of them.
-        created = room_groups()
-        ids = [state_group for state_group, _, _ in created]
-        positions = [chain_pos for _, chain_pos, _ in created]
-        batch_size = positions.count(None)
-        self.assertGreater(batch_size, 1)
-        self.assertEqual(positions[-batch_size:], [None] * batch_size)
-        self.assertNotIn(None, positions[:-batch_size])
-        edges = self._edges()
-        self.assertEqual([edges[g] for g in ids[1:]], ids[:-1])
-
-        self.helper.send_state(room_id, "m.room.name", {"name": "name"}, tok=tok)
-
-        # A skip group with the state of the last group in the line, and the
-        # new group on top of it, as close to the root as its position allows.
-        (skip_id, _, same_state_as), (new_id, new_pos, _) = room_groups()[
-            len(created) :
-        ]
-        self.assertEqual(same_state_as, ids[-1])
-        edges = self._edges()
-        self.assertEqual(edges[new_id], skip_id)
-        assert new_pos is not None
-        self.assertEqual(self._hops(edges, new_id), _digit_sum(new_pos))
-
-        states = self._read_states([ids[-1], skip_id, new_id])
-        self.assertEqual(states[skip_id], states[ids[-1]])
-        self.assertEqual(
-            states[new_id].keys() - states[skip_id].keys(), {("m.room.name", "")}
+    def _room_groups(self, room_id: str) -> list[tuple[int, int | None, int | None]]:
+        rows = cast(
+            list[tuple[int, int | None, int | None]],
+            self.get_success(
+                self.state_store.db_pool.simple_select_list(
+                    table="state_groups",
+                    keyvalues={"room_id": room_id},
+                    retcols=("id", "chain_pos", "same_state_as"),
+                )
+            ),
         )
-        self.assertEqual(self._delta(new_id)[0], ids[-1])
+        return sorted(rows)
+
+    def test_batched(self) -> None:
+        """Room creation stores most of its state groups in a batch. With levels
+        of 4 the batch reaches position 4, where it inserts a skip group, as
+        `store_state_group` would."""
+        _, _, created = self._create_room_groups()
+        edges = self._edges()
+
+        # Every group is on the chain, as few edges from the root as its
+        # position allows, and IDs increase along the edges.
+        for state_group, chain_pos, _ in created:
+            assert chain_pos is not None
+            self.assertEqual(self._hops(edges, state_group), _digit_sum(chain_pos))
+            if state_group in edges:
+                self.assertLess(edges[state_group], state_group)
+
+        # Room creation stores three groups before a batch of more than one, so
+        # the batch has a skip group at 4, with the state of the group before.
+        skip_groups = [
+            (state_group, chain_pos, same_state_as)
+            for state_group, chain_pos, same_state_as in created
+            if same_state_as is not None
+        ]
+        self.assertEqual([chain_pos for _, chain_pos, _ in skip_groups], [4])
+        (skip_id, _, same_state_as) = skip_groups[0]
+        states = self._read_states([skip_id, same_state_as])
+        self.assertEqual(states[skip_id], states[same_state_as])
+
+    @patch("synapse.storage.databases.state.store.MAX_STATE_DELTA_HOPS", 1)
+    def test_batched_full_copy(self) -> None:
+        """A batch that cannot store a group as a delta, here because the walk
+        for the skip group at 4 passes `MAX_STATE_DELTA_HOPS` groups, stores a
+        full copy from the state map it was given."""
+        _, _, created = self._create_room_groups()
+        edges = self._edges()
+
+        # The empty state before the create event, and one from the batch.
+        full_copies = [
+            state_group for state_group, _, _ in created if state_group not in edges
+        ]
+        self.assertEqual(len(full_copies), 2)
+        self.assertEqual(
+            [
+                chain_pos
+                for state_group, chain_pos, _ in created
+                if state_group in full_copies
+            ],
+            [0, 0],
+        )
+
+        # Each event's group has the state of the one before it, plus the event.
+        event_groups = [state_group for state_group, _, same in created if same is None]
+        states = self._read_states(event_groups)
+        for before, after in zip(event_groups, event_groups[1:]):
+            self.assertEqual(len(states[after].items() - states[before].items()), 1)
+            self.assertLessEqual(states[before].keys(), states[after].keys())
+
+    def test_batched_on_chain(self) -> None:
+        """With the real levels, room creation's batch stays below 32, so every
+        group in it is on the chain, and the next state change is a plain delta
+        at the next position."""
+        with patch(
+            "synapse.storage.databases.state.store.SKIP_CHAIN_LEVELS",
+            SKIP_CHAIN_LEVELS,
+        ):
+            room_id, tok, created = self._create_room_groups()
+            positions = [chain_pos for _, chain_pos, _ in created]
+            self.assertEqual(positions, list(range(len(created))))
+            edges = self._edges()
+            ids = [state_group for state_group, _, _ in created]
+            self.assertEqual([edges[g] for g in ids[1:]], ids[:-1])
+
+            self.helper.send_state(room_id, "m.room.name", {"name": "name"}, tok=tok)
+
+            ((new_id, new_pos, same_state_as),) = self._room_groups(room_id)[
+                len(created) :
+            ]
+            self.assertIsNone(same_state_as)
+            self.assertEqual(new_pos, len(created))
+            self.assertEqual(self._edges()[new_id], ids[-1])
 
 
 class SkipTargetTestCase(TestCase):

@@ -151,12 +151,31 @@ class PurgeTests(HomeserverTestCase):
     def test_purge_history_deletes_state_groups(self) -> None:
         """Test that unreferenced state groups get cleaned up after purge"""
 
-        # Send five state changes to the room. With `MAX_STATE_DELTA_HOPS`
-        # patched to 1, the state group of the first is stored in full, at
-        # position 0 of a new skip chain. With `SKIP_CHAIN_LEVELS` patched to
-        # (4, 4, 4), the groups of the next three are at positions 1 to 3, and
-        # the group of the last one is past position 4. So nothing we keep needs
-        # the state groups of the middle three.
+        # With `MAX_STATE_DELTA_HOPS` patched to 1 and `SKIP_CHAIN_LEVELS` to
+        # (4, 4, 4), a state group at a multiple of 4 is a full copy at position
+        # 0, as the walk for its skip group passes the limit. Send state changes
+        # until the newest state group is at position 3, so the next one is a
+        # full copy.
+        def newest_chain_pos() -> int | None:
+            rows = self.get_success(
+                self.state_store.db_pool.simple_select_list(
+                    table="state_groups",
+                    keyvalues={"room_id": self.room_id},
+                    retcols=("id", "chain_pos"),
+                )
+            )
+            return max(rows)[1]
+
+        for i in range(8):
+            if newest_chain_pos() == 3:
+                break
+            self.helper.send_state(self.room_id, event_type="m.pad", body={"i": i})
+        self.assertEqual(newest_chain_pos(), 3)
+
+        # Send five state changes to the room. The state group of the first is a
+        # full copy, those of the next three are at positions 1 to 3, and that
+        # of the last is a full copy again. So nothing we keep needs the state
+        # groups of the middle three.
         self.helper.send_state(self.room_id, event_type="m.foo", body={"test": 0})
         first = self.helper.send_state(
             self.room_id, event_type="m.foo", body={"test": 1}
@@ -601,11 +620,11 @@ class PurgeTests(HomeserverTestCase):
             sum(1 for _, same_state_as in state_groups if same_state_as is None), 210
         )
 
-        # No event references a skip group either. The seven in this room are
-        # still in use, so they must not be deleted. One folds the groups that
-        # room creation wrote, and the rest are on the chain after it.
+        # No event references a skip group either. The six in this room, one at
+        # every multiple of 32 on the chain, are still in use, so they must not
+        # be deleted.
         self.assertEqual(
-            sum(1 for _, same_state_as in state_groups if same_state_as is not None), 7
+            sum(1 for _, same_state_as in state_groups if same_state_as is not None), 6
         )
 
 
