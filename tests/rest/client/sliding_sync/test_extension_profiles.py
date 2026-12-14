@@ -24,7 +24,10 @@ from synapse.server import HomeServer
 from synapse.types import UserID, create_requester
 from synapse.util.clock import Clock
 
-from tests.rest.client.sliding_sync.test_sliding_sync import SlidingSyncBase
+from tests.rest.client.sliding_sync.test_sliding_sync import (
+    SlidingSyncBase,
+    required_state_request,
+)
 from tests.unittest import override_config
 
 logger = logging.getLogger(__name__)
@@ -197,7 +200,7 @@ class SlidingSyncProfilesTestCase(SlidingSyncBase):
             "lists": {},
             "room_subscriptions": {
                 self.joined_room: {
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 10,
                 },
             },
@@ -390,7 +393,7 @@ class SlidingSyncProfilesTestCase(SlidingSyncBase):
             "lists": {},
             "room_subscriptions": {
                 new_room: {
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 10,
                 },
             },
@@ -461,7 +464,7 @@ class SlidingSyncProfilesTestCase(SlidingSyncBase):
             # We need to ensure a room is included to get things back in initial sync
             "room_subscriptions": {
                 self.joined_room: {
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 10,
                 },
             },
@@ -835,11 +838,11 @@ class SlidingSyncProfilesTestCase(SlidingSyncBase):
         if use_room_subsciptions:
             sync_body["room_subscriptions"] = {
                 self.joined_room: {
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 10,
                 },
                 new_room: {
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 10,
                 },
             }
@@ -847,7 +850,7 @@ class SlidingSyncProfilesTestCase(SlidingSyncBase):
             sync_body["lists"] = {
                 "foo-list": {
                     "range": [0, 0],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 10,
                 }
             }
@@ -855,23 +858,27 @@ class SlidingSyncProfilesTestCase(SlidingSyncBase):
             # our test to see if non-lazy members are also included will fail
             sync_body["room_subscriptions"] = {
                 new_room: {
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 10,
                 },
             }
         if is_initial:
             if use_room_subsciptions:
-                sync_body["room_subscriptions"][self.joined_room]["required_state"] = [
-                    ["m.room.member", "$LAZY"],
-                    # Don't request other state as we're checking timeline events
-                    # ["*", "*"],
-                ]
+                sync_body["room_subscriptions"][self.joined_room]["required_state"] = (
+                    required_state_request(
+                        # Don't request other state as we're checking timeline events
+                        # (None, None),
+                        lazy_members=True
+                    )
+                )
             else:
-                sync_body["lists"]["foo-list"]["required_state"] = [
-                    ["m.room.member", "$LAZY"],
-                    # Don't request other state as we're checking timeline events
-                    # ["*", "*"],
-                ]
+                sync_body["lists"]["foo-list"]["required_state"] = (
+                    required_state_request(
+                        # Don't request other state as we're checking timeline events
+                        # (None, None),
+                        lazy_members=True
+                    )
+                )
         response_body, from_token = self.do_sync(sync_body, tok=self.tok)
         if is_initial:
             self.assertIsNotNone(
@@ -916,17 +923,21 @@ class SlidingSyncProfilesTestCase(SlidingSyncBase):
                 room_id=self.joined_room, num_events=10, tok=third_tok
             )
             if use_room_subsciptions:
-                sync_body["room_subscriptions"][self.joined_room]["required_state"] = [
-                    ["m.room.member", "$LAZY"],
-                    # Don't request other state as we're checking timeline events
-                    # ["*", "*"],
-                ]
+                sync_body["room_subscriptions"][self.joined_room]["required_state"] = (
+                    required_state_request(
+                        # Don't request other state as we're checking timeline events
+                        # (None, None),
+                        lazy_members=True
+                    )
+                )
             else:
-                sync_body["lists"]["foo-list"]["required_state"] = [
-                    ["m.room.member", "$LAZY"],
-                    # Don't request other state as we're checking timeline events
-                    # ["*", "*"],
-                ]
+                sync_body["lists"]["foo-list"]["required_state"] = (
+                    required_state_request(
+                        # Don't request other state as we're checking timeline events
+                        # (None, None),
+                        lazy_members=True
+                    )
+                )
             # Make an incremental Sliding Sync request
             response_body, _ = self.do_sync(sync_body, since=from_token, tok=self.tok)
             self.assertIsNotNone(
@@ -1026,18 +1037,18 @@ class SlidingSyncProfilesTestCase(SlidingSyncBase):
         if use_room_subsciptions:
             sync_body["room_subscriptions"] = {
                 self.joined_room: {
-                    "required_state": [
-                        ["m.room.member", "$LAZY"],
+                    "required_state": required_state_request(
                         # Don't request any events for this room
-                        # ["*", "*"],
-                    ],
+                        # (None, None),
+                        lazy_members=True
+                    ),
                     # Force zero timeline events in the response, otherwise
                     # this test wont work, as the timeline_events in the room
                     # response will contain all the create/join etc events too.
                     "timeline_limit": 0,
                 },
                 new_room: {
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 10,
                 },
             }
@@ -1045,11 +1056,11 @@ class SlidingSyncProfilesTestCase(SlidingSyncBase):
             sync_body["lists"] = {
                 "foo-list": {
                     "range": [0, 0],
-                    "required_state": [
-                        ["m.room.member", "$LAZY"],
+                    "required_state": required_state_request(
                         # Don't request any events for this room
-                        # ["*", "*"],
-                    ],
+                        # (None, None),
+                        lazy_members=True
+                    ),
                     # Force zero timeline events in the response, otherwise
                     # this test wont work, as the timeline_events in the room
                     # response will contain all the create/join etc events too.
@@ -1060,7 +1071,7 @@ class SlidingSyncProfilesTestCase(SlidingSyncBase):
             # our test to see if non-lazy members are also included will fail
             sync_body["room_subscriptions"] = {
                 new_room: {
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 10,
                 },
             }
@@ -1123,10 +1134,7 @@ class SlidingSyncProfilesTestCase(SlidingSyncBase):
         if use_room_subsciptions:
             sync_body["room_subscriptions"] = {
                 self.joined_room: {
-                    "required_state": [
-                        ["m.room.member", "$LAZY"],
-                        ["*", "*"],
-                    ],
+                    "required_state": required_state_request((None, None)),
                     # Force zero timeline events in the response, otherwise
                     # this test wont work, as the timeline_events in the room
                     # response will contain all the create/join etc events too.
@@ -1137,10 +1145,7 @@ class SlidingSyncProfilesTestCase(SlidingSyncBase):
             sync_body["lists"] = {
                 "foo-list": {
                     "range": [0, 0],
-                    "required_state": [
-                        ["m.room.member", "$LAZY"],
-                        ["*", "*"],
-                    ],
+                    "required_state": required_state_request((None, None)),
                     # Force zero timeline events in the response, otherwise
                     # this test wont work, as the timeline_events in the room
                     # response will contain all the create/join etc events too.
@@ -1207,11 +1212,11 @@ class SlidingSyncProfilesTestCase(SlidingSyncBase):
         if use_room_subsciptions:
             sync_body["room_subscriptions"] = {
                 self.joined_room: {
-                    "required_state": [
-                        ["m.room.member", "$LAZY"],
+                    "required_state": required_state_request(
                         # Don't request any events for this room
-                        # ["*", "*"],
-                    ],
+                        # (None, None),
+                        lazy_members=True
+                    ),
                     # Force zero timeline events in the response, otherwise
                     # this test wont work, as the timeline_events in the room
                     # response will contain all the create/join etc events too.
@@ -1222,11 +1227,11 @@ class SlidingSyncProfilesTestCase(SlidingSyncBase):
             sync_body["lists"] = {
                 "foo-list": {
                     "range": [0, 0],
-                    "required_state": [
-                        ["m.room.member", "$LAZY"],
+                    "required_state": required_state_request(
                         # Don't request any events for this room
-                        # ["*", "*"],
-                    ],
+                        # (None, None),
+                        lazy_members=True
+                    ),
                     # Force zero timeline events in the response, otherwise
                     # this test wont work, as the timeline_events in the room
                     # response will contain all the create/join etc events too.

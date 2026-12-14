@@ -27,7 +27,10 @@ from synapse.types import JsonDict
 from synapse.util.clock import Clock
 from synapse.util.duration import Duration
 
-from tests.rest.client.sliding_sync.test_sliding_sync import SlidingSyncBase
+from tests.rest.client.sliding_sync.test_sliding_sync import (
+    SlidingSyncBase,
+    required_state_request,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -81,9 +84,7 @@ class SlidingSyncRoomSubscriptionsTestCase(SlidingSyncBase):
         sync_body = {
             "room_subscriptions": {
                 room_id1: {
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                    ],
+                    "required_state": required_state_request((EventTypes.Create, "")),
                     "timeline_limit": 1,
                 }
             },
@@ -145,7 +146,7 @@ class SlidingSyncRoomSubscriptionsTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 0],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             },
@@ -155,9 +156,7 @@ class SlidingSyncRoomSubscriptionsTestCase(SlidingSyncBase):
 
         sync_body["room_subscriptions"] = {
             room_id1: {
-                "required_state": [
-                    [EventTypes.Create, ""],
-                ],
+                "required_state": required_state_request((EventTypes.Create, "")),
                 "timeline_limit": 0,
             }
         }
@@ -201,9 +200,7 @@ class SlidingSyncRoomSubscriptionsTestCase(SlidingSyncBase):
         sync_body: JsonDict = {
             "room_subscriptions": {
                 room_id1: {
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                    ],
+                    "required_state": required_state_request((EventTypes.Create, "")),
                     "timeline_limit": 0,
                 }
             },
@@ -222,10 +219,12 @@ class SlidingSyncRoomSubscriptionsTestCase(SlidingSyncBase):
             exact=True,
         )
 
-        sync_body["room_subscriptions"][room_id1]["required_state"] = [
-            [EventTypes.Create, ""],
-            [EventTypes.Name, ""],
-        ]
+        sync_body["room_subscriptions"][room_id1]["required_state"] = (
+            required_state_request(
+                (EventTypes.Create, ""),
+                (EventTypes.Name, ""),
+            )
+        )
 
         channel = self.make_sync_request(
             sync_body,
@@ -288,9 +287,9 @@ class SlidingSyncRoomSubscriptionsTestCase(SlidingSyncBase):
         sync_body = {
             "room_subscriptions": {
                 room_id1: {
-                    "required_state": [
-                        ["org.matrix.foo_state", ""],
-                    ],
+                    "required_state": required_state_request(
+                        ("org.matrix.foo_state", "")
+                    ),
                     "timeline_limit": 2,
                 }
             },
@@ -354,9 +353,7 @@ class SlidingSyncRoomSubscriptionsTestCase(SlidingSyncBase):
         sync_body = {
             "room_subscriptions": {
                 room_id1: {
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                    ],
+                    "required_state": required_state_request((EventTypes.Create, "")),
                     "timeline_limit": 1,
                 }
             },
@@ -410,9 +407,7 @@ class SlidingSyncRoomSubscriptionsTestCase(SlidingSyncBase):
         sync_body = {
             "room_subscriptions": {
                 room_id1: {
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                    ],
+                    "required_state": required_state_request((EventTypes.Create, "")),
                     "timeline_limit": 1,
                 }
             },
@@ -434,7 +429,7 @@ class SlidingSyncRoomSubscriptionsTestCase(SlidingSyncBase):
             return {
                 "room_subscriptions": {
                     f"!room{i}:test": {
-                        "required_state": [],
+                        "required_state": {},
                         "timeline_limit": 1,
                     }
                     for i in range(num_subscriptions)

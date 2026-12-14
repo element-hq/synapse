@@ -110,28 +110,28 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
                 # Absence of filters does not imply "False" values
                 "all": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                     "filters": {},
                 },
                 # Test single truthy filter
                 "dms": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                     "filters": {"is_dm": True},
                 },
                 # Test single falsy filter
                 "non-dms": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                     "filters": {"is_dm": False},
                 },
                 # Test how multiple filters should stack (AND'd together)
                 "room-invites": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                     "filters": {"is_dm": False, "is_invited": True},
                 },
@@ -212,13 +212,13 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "all-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {},
                 },
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                     "filters": {
                         "is_encrypted": True,
@@ -256,13 +256,13 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "all-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {},
                 },
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                     "filters": {
                         "is_encrypted": True,
@@ -317,7 +317,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "is_dm": True,
@@ -337,7 +337,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "is_dm": False,
@@ -376,7 +376,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "is_encrypted": True,
@@ -397,7 +397,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "is_encrypted": False,
@@ -447,7 +447,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "is_encrypted": True,
@@ -471,7 +471,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "is_encrypted": False,
@@ -534,7 +534,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "is_encrypted": True,
@@ -558,7 +558,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "is_encrypted": False,
@@ -620,7 +620,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "is_encrypted": True,
@@ -654,7 +654,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "is_encrypted": False,
@@ -711,7 +711,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "is_encrypted": True,
@@ -733,7 +733,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "is_encrypted": False,
@@ -800,7 +800,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "is_encrypted": True,
@@ -822,7 +822,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "is_encrypted": False,
@@ -882,7 +882,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "is_encrypted": True,
@@ -904,7 +904,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "is_encrypted": False,
@@ -935,7 +935,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "is_encrypted": True,
@@ -990,7 +990,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "is_invited": True,
@@ -1010,7 +1010,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "is_invited": False,
@@ -1060,7 +1060,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "room_types": [None],
@@ -1080,7 +1080,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "room_types": [RoomTypes.SPACE],
@@ -1100,7 +1100,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "room_types": [None, RoomTypes.SPACE],
@@ -1120,7 +1120,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "room_types": ["org.matrix.foobarbaz"],
@@ -1141,7 +1141,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "room_types": [],
@@ -1191,7 +1191,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "not_room_types": [None],
@@ -1211,7 +1211,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "not_room_types": [RoomTypes.SPACE],
@@ -1231,7 +1231,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "not_room_types": [None, RoomTypes.SPACE],
@@ -1252,7 +1252,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "room_types": [None],
@@ -1275,7 +1275,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "room_types": [None, RoomTypes.SPACE],
@@ -1297,7 +1297,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "not_room_types": [],
@@ -1346,7 +1346,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "room_types": [None],
@@ -1370,7 +1370,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "room_types": [RoomTypes.SPACE],
@@ -1432,7 +1432,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "room_types": [None],
@@ -1456,7 +1456,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "room_types": [RoomTypes.SPACE],
@@ -1505,7 +1505,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "room_types": [None],
@@ -1527,7 +1527,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "room_types": [RoomTypes.SPACE],
@@ -1588,7 +1588,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "room_types": [None],
@@ -1610,7 +1610,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "room_types": [RoomTypes.SPACE],
@@ -1670,7 +1670,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "room_types": [None],
@@ -1692,7 +1692,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "room_types": [RoomTypes.SPACE],
@@ -1769,7 +1769,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "tags": ["foo"],
@@ -1789,7 +1789,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "tags": ["foo", "bar"],
@@ -1809,7 +1809,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "tags": ["flomp"],
@@ -1831,7 +1831,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "tags": [],
@@ -1895,7 +1895,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "not_tags": ["foo"],
@@ -1915,7 +1915,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "not_tags": ["foo", "bar"],
@@ -1936,7 +1936,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "tags": ["foo"],
@@ -1959,7 +1959,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {
                         "not_tags": [],

@@ -23,11 +23,12 @@ from synapse.storage.databases.main.sliding_sync import (
     required_state_config_from_legacy_json,
     required_state_config_to_legacy_json,
 )
+from synapse.types import UserID
 from synapse.types.collections import FiniteCofiniteSet
 from synapse.types.handlers.sliding_sync import RequiredStateConfig
 from synapse.types.state import StateSet
 
-USER_ID = UserID.from_string("@alice:example.com")
+USER_ID = "@alice:example.com"
 
 
 class RequiredStateConfigDBTestCase(stdlib_unittest.TestCase):
@@ -78,7 +79,10 @@ class LegacyRequiredStateTestCase(stdlib_unittest.TestCase):
         """
         legacy_json = required_state_config_to_legacy_json(config)
         self.assertEqual(
-            required_state_config_from_legacy_json(legacy_json, USER_ID), config
+            required_state_config_from_legacy_json(
+                legacy_json, UserID.from_string(USER_ID)
+            ),
+            config,
         )
 
     @parameterized.expand(
@@ -138,7 +142,9 @@ class LegacyRequiredStateTestCase(stdlib_unittest.TestCase):
         """
         legacy_json = '[["m.room.member","$ME"],["m.room.member","$LAZY"]]'
         self.assertEqual(
-            required_state_config_from_legacy_json(legacy_json, USER_ID),
+            required_state_config_from_legacy_json(
+                legacy_json, UserID.from_string(USER_ID)
+            ),
             RequiredStateConfig(
                 static_set=StateSet.from_pairs([(EventTypes.Member, USER_ID)]),
                 add_lazy_members=True,

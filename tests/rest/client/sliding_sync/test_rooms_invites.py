@@ -147,7 +147,7 @@ class SlidingSyncRoomsInvitesTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 3,
                 }
             }
@@ -251,7 +251,7 @@ class SlidingSyncRoomsInvitesTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 3,
                 }
             }
@@ -381,7 +381,7 @@ class SlidingSyncRoomsInvitesTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     # Large enough to see the latest events and before the invite
                     "timeline_limit": 4,
                 }
@@ -503,7 +503,7 @@ class SlidingSyncRoomsInvitesTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     # Large enough to see the latest events and before the invite
                     "timeline_limit": 4,
                 }

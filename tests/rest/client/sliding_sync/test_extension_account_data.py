@@ -320,7 +320,7 @@ class SlidingSyncAccountDataExtensionTestCase(SlidingSyncBase):
             "lists": {},
             "room_subscriptions": {
                 room_id1: {
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             },
@@ -420,7 +420,7 @@ class SlidingSyncAccountDataExtensionTestCase(SlidingSyncBase):
             "lists": {},
             "room_subscriptions": {
                 room_id1: {
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             },
@@ -592,7 +592,7 @@ class SlidingSyncAccountDataExtensionTestCase(SlidingSyncBase):
             "lists": {
                 "main": {
                     "range": [0, 0],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             },
@@ -779,11 +779,11 @@ class SlidingSyncAccountDataExtensionTestCase(SlidingSyncBase):
             "lists": {},
             "room_subscriptions": {
                 room_id1: {
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 },
                 room_id2: {
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 },
             },
@@ -864,7 +864,7 @@ class SlidingSyncAccountDataExtensionTestCase(SlidingSyncBase):
                 **sync_body,
                 "room_subscriptions": {
                     room_id1: {
-                        "required_state": [],
+                        "required_state": {},
                         "timeline_limit": 0,
                     },
                 },
@@ -886,7 +886,7 @@ class SlidingSyncAccountDataExtensionTestCase(SlidingSyncBase):
                 **sync_body,
                 "room_subscriptions": {
                     room_id2: {
-                        "required_state": [],
+                        "required_state": {},
                         "timeline_limit": 0,
                     },
                 },

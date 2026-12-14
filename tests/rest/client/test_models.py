@@ -233,6 +233,6 @@ class LegacyRequiredStateConversionTestCase(stdlib_unittest.TestCase):
         )
 
         self.assertEqual(
-            room_subscription._convert_required_state(UserID.from_string("@me:test")),
+            room_subscription.convert(UserID.from_string("@me:test")).required_state,
             expected,
         )

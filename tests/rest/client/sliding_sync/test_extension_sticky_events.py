@@ -24,11 +24,13 @@ from synapse.api.errors import Codes
 from synapse.rest.client import account_data, login, register, room, sync
 from synapse.server import HomeServer
 from synapse.types import JsonDict, StreamKeyType, UserID, create_requester
-from synapse.types.rest.client import StateValues
 from synapse.util.clock import Clock
 from synapse.util.duration import Duration
 
-from tests.rest.client.sliding_sync.test_sliding_sync import SlidingSyncBase
+from tests.rest.client.sliding_sync.test_sliding_sync import (
+    SlidingSyncBase,
+    required_state_request,
+)
 from tests.server import TimedOutException
 from tests.unittest import override_config
 
@@ -40,7 +42,7 @@ DUMMY_LISTS = {
         # Include (up to) the first 11 rooms in the window, but don't return any
         # timeline events for them.
         "range": [0, 10],
-        "required_state": [],
+        "required_state": {},
         "timeline_limit": 0,
     }
 }
@@ -56,7 +58,7 @@ the sticky events extension.
 
 STICKY_EVENTS_EXT = "org.matrix.msc4354.sticky_events"
 
-ROOM_SUBSCRIPTION = {"required_state": [], "timeline_limit": 0}
+ROOM_SUBSCRIPTION = {"required_state": {}, "timeline_limit": 0}
 """A room subscription that doesn't return any timeline events."""
 
 
@@ -472,7 +474,7 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
             "lists": {
                 "main": {
                     "range": [0, 10],
-                    "required_state": [],
+                    "required_state": {},
                     # In this test we ask for 10 events of timeline.
                     "timeline_limit": 10,
                 }
@@ -556,7 +558,7 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
             "lists": {
                 "main": {
                     "range": [0, 10],
-                    "required_state": [],
+                    "required_state": {},
                     # In this test, we ask for 10 events of timeline.
                     "timeline_limit": 10,
                 }
@@ -851,7 +853,7 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
             "lists": {
                 "main": {
                     "range": [0, 10],
-                    "required_state": [],
+                    "required_state": {},
                     # In this test, we want a timeline window of the 2 latest messages
                     "timeline_limit": 2,
                 }
@@ -1151,7 +1153,7 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
             "lists": {
                 "main": {
                     "range": [0, 0],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             },
@@ -1474,7 +1476,7 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
             "lists": {
                 "main": {
                     "range": [0, 10],
-                    "required_state": [[EventTypes.Member, StateValues.LAZY]],
+                    "required_state": required_state_request(lazy_members=True),
                     # No timeline, so that sticky events only come down the
                     # `sticky_events` extension.
                     "timeline_limit": 0,
@@ -1571,7 +1573,7 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
             "lists": {
                 "main": {
                     "range": [0, 10],
-                    "required_state": [[EventTypes.Member, StateValues.LAZY]],
+                    "required_state": required_state_request(lazy_members=True),
                     # No timeline, so that neither the sticky event nor the leave
                     # come down the timeline.
                     "timeline_limit": 0,
@@ -1625,7 +1627,7 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
             "lists": {
                 "main": {
                     "range": [0, 10],
-                    "required_state": [[EventTypes.Member, StateValues.LAZY]],
+                    "required_state": required_state_request(lazy_members=True),
                     # Only the latest event comes down the timeline
                     "timeline_limit": 1,
                 }
@@ -1686,7 +1688,7 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
             "lists": {
                 "main": {
                     "range": [0, 10],
-                    "required_state": [[EventTypes.Member, StateValues.LAZY]],
+                    "required_state": required_state_request(lazy_members=True),
                     # Only the latest event comes down the timeline
                     "timeline_limit": 1,
                 }
@@ -1741,7 +1743,7 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
         lists = {
             "main": {
                 "range": [0, 10],
-                "required_state": [[EventTypes.Member, StateValues.LAZY]],
+                "required_state": required_state_request(lazy_members=True),
                 # No timeline, so that sticky events only come down the
                 # `sticky_events` extension.
                 "timeline_limit": 0,
@@ -1835,7 +1837,7 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
             "lists": {
                 "main": {
                     "range": [0, 10],
-                    "required_state": [[EventTypes.Member, StateValues.LAZY]],
+                    "required_state": required_state_request(lazy_members=True),
                     # No timeline, so that sticky events only come down the
                     # `sticky_events` extension and user2 isn't a timeline sender.
                     "timeline_limit": 0,
@@ -2051,13 +2053,13 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
                 # Just room 1, in scope
                 "in-scope": {
                     "range": [0, 0],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 },
                 # Rooms 1 and 2, out of scope
                 "out-of-scope": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 },
             },

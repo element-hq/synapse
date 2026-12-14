@@ -27,7 +27,10 @@ from synapse.rest.client import login, room, sync
 from synapse.server import HomeServer
 from synapse.util.clock import Clock
 
-from tests.rest.client.sliding_sync.test_sliding_sync import SlidingSyncBase
+from tests.rest.client.sliding_sync.test_sliding_sync import (
+    SlidingSyncBase,
+    required_state_request,
+)
 from tests.server import TimedOutException
 from tests.test_utils.event_injection import (
     create_event,
@@ -209,7 +212,7 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             }
@@ -260,7 +263,7 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                 }
             }
@@ -305,12 +308,12 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             "lists": {
                 "all-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                 },
                 "invite-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                     "filters": {"is_invited": True},
                 },
@@ -339,14 +342,14 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             "lists": {
                 "invite-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                     "filters": {"is_invited": True},
                 },
             },
             "room_subscriptions": {
                 room_id1: {
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                 }
             },
@@ -388,7 +391,7 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     # This needs to be set to one so the `RoomResult` isn't empty and
                     # the room comes down incremental sync when we send a new message.
                     "timeline_limit": 1,
@@ -470,12 +473,14 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
                 "foo-list": {
                     "range": [0, 1],
                     "required_state": (
-                        [[EventTypes.Name, ""], [EventTypes.RoomAvatar, ""]]
+                        required_state_request(
+                            (EventTypes.Name, ""), (EventTypes.RoomAvatar, "")
+                        )
                         # Conditionally include the changed state in the
                         # `required_state` to make sure whether we request it or not,
                         # the new room name still flows down to the client.
                         if include_changed_state_in_required_state
-                        else []
+                        else {}
                     ),
                     "timeline_limit": 0,
                 }
@@ -552,7 +557,7 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             }
@@ -633,7 +638,7 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             }
@@ -716,7 +721,7 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             }
@@ -791,7 +796,7 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             }
@@ -881,7 +886,7 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             }
@@ -944,7 +949,7 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                 }
             }
@@ -1025,7 +1030,7 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             }
@@ -1091,7 +1096,7 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     # This needs to be set to one so the `RoomResult` isn't empty and
                     # the room comes down incremental sync when we send a new message.
                     "timeline_limit": 1,
@@ -1170,7 +1175,7 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             }
@@ -1264,7 +1269,7 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 100,
                 }
             }
@@ -1439,7 +1444,7 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 5,
                 }
             }
@@ -1464,7 +1469,7 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 100,
                 }
             }
@@ -1503,7 +1508,7 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 2,
                 }
             }
@@ -1568,7 +1573,7 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 5,
                 }
             }
@@ -1616,7 +1621,7 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             }
@@ -1682,7 +1687,7 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 5,
                 }
             }
@@ -1730,7 +1735,7 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             "lists": {
                 "wombat": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             }
@@ -1789,7 +1794,7 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             "lists": {
                 "wombat": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             }
@@ -1844,7 +1849,7 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             "lists": {
                 "wombat": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             }
@@ -1908,7 +1913,7 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             "lists": {
                 "wombat": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             }

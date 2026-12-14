@@ -175,7 +175,7 @@ class SlidingSyncTypingExtensionTestCase(SlidingSyncBase):
             "lists": {},
             "room_subscriptions": {
                 room_id1: {
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             },
@@ -280,15 +280,15 @@ class SlidingSyncTypingExtensionTestCase(SlidingSyncBase):
             "lists": {},
             "room_subscriptions": {
                 room_id1: {
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 },
                 room_id3: {
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 },
                 room_id4: {
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 },
             },
@@ -395,7 +395,7 @@ class SlidingSyncTypingExtensionTestCase(SlidingSyncBase):
             "lists": {},
             "room_subscriptions": {
                 room_id: {
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 },
             },
