@@ -57,7 +57,6 @@ from synapse.types.handlers.sliding_sync import (
     SlidingSyncConfig,
     SlidingSyncResult,
 )
-from synapse.types.rest.client import StateValues
 from synapse.util.async_helpers import (
     concurrently_execute,
     gather_optional_coroutines,
@@ -1164,7 +1163,7 @@ class SlidingSyncExtensionHandler:
             {
                 room_id
                 for room_id, room_config in sync_config.room_subscriptions.items()
-                if (EventTypes.Member, StateValues.LAZY) in room_config.required_state
+                if room_config.required_state.lazy_members
             }
             if sync_config.room_subscriptions
             else set()
@@ -1172,7 +1171,7 @@ class SlidingSyncExtensionHandler:
         # Iterate lists to find lazy rooms
         if sync_config.lists:
             for list_name, list_data in sync_config.lists.items():
-                if (EventTypes.Member, StateValues.LAZY) in list_data.required_state:
+                if list_data.required_state.lazy_members:
                     for op in actual_lists[list_name].ops:
                         lazy_rooms.update(op.room_ids)
 
