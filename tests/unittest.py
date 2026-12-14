@@ -20,6 +20,7 @@
 #
 #
 import copy
+import difflib
 import functools
 import gc
 import hashlib
@@ -31,6 +32,7 @@ import re
 import secrets
 import sys
 import time
+from collections import Counter
 from collections.abc import Set
 from typing import (
     TYPE_CHECKING,
@@ -44,6 +46,7 @@ from typing import (
     NoReturn,
     Optional,
     Protocol,
+    Sequence,
     TypeVar,
 )
 from unittest.mock import Mock, patch
@@ -126,6 +129,15 @@ def _use_colour() -> bool:
     if os.environ.get("FORCE_COLOR"):
         return True
     return sys.stdout.isatty()
+
+
+def _is_hashable(item: object) -> bool:
+    """Whether `item` can be hashed."""
+    try:
+        hash(item)
+    except TypeError:
+        return False
+    return True
 
 
 class _TypedFailure(Generic[_ExcType], Protocol):
@@ -221,6 +233,11 @@ class TestCase(unittest.TestCase):
 
         level = getattr(method, "loglevel", getattr(self, "loglevel", None))
 
+        # Everything the test adds to the instance from setUp onwards (the
+        # homeserver, its reactor, stores, helpers, ...) is dropped again in
+        # tearDown, see below.
+        attributes_before_setup: set[str] = set()
+
         @around(self)
         def setUp(orig: Callable[[], R]) -> R:
             # if we're not starting in the sentinel logcontext, then to be honest
@@ -230,6 +247,8 @@ class TestCase(unittest.TestCase):
                     "Test starting with non-sentinel logging context %s"
                     % (current_context(),)
                 )
+
+            attributes_before_setup.update(self.__dict__)
 
             # Disable GC for duration of test. See below for why.
             gc.disable()
@@ -257,13 +276,30 @@ class TestCase(unittest.TestCase):
         # The easiest way to do this would be to do a full GC after each test
         # run, but that is very expensive. Instead, we disable GC (above) for
         # the duration of the test and only run a gen-0 GC, which is a lot
-        # quicker. This doesn't clean up everything, since the TestCase
-        # instance still holds references to objects created during the test,
-        # such as HomeServers, so we do a full GC every so often.
+        # quicker.
+        #
+        # Since GC was disabled, everything the test allocated is still in
+        # generation 0, so that gen-0 GC frees the whole homeserver (a large
+        # reference cycle) provided nothing older still points at it. The
+        # TestCase instance itself is older, and trial keeps it around (for
+        # instance in its list of skipped tests), so we drop every attribute the
+        # test added to it first. Without this the homeserver survives into the
+        # older generations. Dead homeservers then pile up until the next full
+        # GC, which we only run every so often, and one held by a TestCase that
+        # trial keeps is never freed at all.
+        #
+        # This matters when running the whole suite in parallel (`trial -jN`).
+        # Each worker's memory grows over its run, and there are N of them. With
+        # this, a worker running `tests.rest.client.test_rooms` peaks at 198 MB
+        # RSS, against 328 MB without. For `tests.handlers` it's 237 MB, against
+        # 481 MB.
 
         @around(self)
         def tearDown(orig: Callable[[], R]) -> R:
             ret = orig()
+            for name in list(self.__dict__):
+                if name not in attributes_before_setup:
+                    del self.__dict__[name]
             gc.collect(0)
             # Run a full GC every 50 gen-0 GCs.
             gen0_stats = gc.get_stats()[0]
@@ -271,6 +307,7 @@ class TestCase(unittest.TestCase):
             if gen0_collections % 50 == 0:
                 gc.collect()
             gc.enable()
+            # Last, since collecting a leaked deferred can restore its logcontext.
             set_current_context(SENTINEL_CONTEXT)
 
             return ret
@@ -399,7 +436,119 @@ class TestCase(unittest.TestCase):
 
         extra_message = ""
         if message is not None:
-            extra_message = "f\n{message}"
+            extra_message = f"\n{message}"
+
+        self.fail(f"{diff_message}{extra_message}")
+
+    def _fail_with_sequence_inequality(
+        self,
+        actual_items: Sequence[TV],
+        expected_items: Sequence[TV],
+        message: str | None,
+    ) -> Never:
+        """
+        Fail the current test, printing a rich message showing the sequence
+        inequality.
+
+        As sequences are ordered, we align them with a sequence matcher, so that a single inserted
+        or deleted item doesn't make every subsequent item look wrong.
+        An item which appears in both lists but at a different position is marked as 'moved'.
+
+        `actual_items` and `expected_items` must contain only hashable items.
+        """
+        if _use_colour():
+            BOLD = "\033[1m"
+            DIM_GREY = "\033[2;37m"
+            RED = "\033[31m"
+            BRIGHT_YELLOW = "\033[93m"
+            RESET = "\033[0m"
+        else:
+            BOLD = DIM_GREY = RED = BRIGHT_YELLOW = RESET = ""
+
+        # If it's correct, use dim grey: we don't want to draw your attention to it
+        CORRECT_MARKER = f"{DIM_GREY}      ok"
+
+        # If it's wrong, use red: that's the most important information here
+        MISSING_MARKER = f" {RED}missing{RESET}{BRIGHT_YELLOW}"
+        UNEXPECTED_MARKER = f"{RED}unwanted{RESET}{BRIGHT_YELLOW}"
+
+        # A 'moved' item is present in both lists, but at a different position
+        MOVED_MARKER = f"{BRIGHT_YELLOW}   moved{RESET}{BRIGHT_YELLOW}"
+
+        # Match up items that appear in the same order in both lists. This means
+        # a lone insertion/deletion doesn't shift everything after it.
+        matcher = difflib.SequenceMatcher(
+            a=expected_items, b=actual_items, autojunk=False
+        )
+        expected_markers = [MISSING_MARKER] * len(expected_items)
+        actual_markers = [UNEXPECTED_MARKER] * len(actual_items)
+        for block in matcher.get_matching_blocks():
+            for offset in range(block.size):
+                expected_markers[block.a + offset] = CORRECT_MARKER
+                actual_markers[block.b + offset] = CORRECT_MARKER
+
+        # Anything left over which is present on both sides (by value) is
+        # 'moved' rather than missing/unexpected. We only move as many items as
+        # appear in both lists, so duplicates aren't over-counted.
+        unmatched_expected = Counter(
+            expected_items[i]
+            for i, marker in enumerate(expected_markers)
+            if marker != CORRECT_MARKER
+        )
+        unmatched_actual = Counter(
+            actual_items[i]
+            for i, marker in enumerate(actual_markers)
+            if marker != CORRECT_MARKER
+        )
+        movable = unmatched_expected & unmatched_actual
+        expected_budget = movable.copy()
+        actual_budget = movable.copy()
+        for i, item in enumerate(expected_items):
+            if expected_markers[i] != CORRECT_MARKER and expected_budget[item] > 0:
+                expected_markers[i] = MOVED_MARKER
+                expected_budget[item] -= 1
+        for i, item in enumerate(actual_items):
+            if actual_markers[i] != CORRECT_MARKER and actual_budget[item] > 0:
+                actual_markers[i] = MOVED_MARKER
+                actual_budget[item] -= 1
+
+        used_markers = set()
+        expected_lines: list[str] = []
+        for index, (item, marker) in enumerate(zip(expected_items, expected_markers)):
+            used_markers.add(marker)
+            expected_lines.append(f"{marker}   [{index}] {item!r}{RESET}")
+
+        actual_lines: list[str] = []
+        for index, (item, marker) in enumerate(zip(actual_items, actual_markers)):
+            used_markers.add(marker)
+            actual_lines.append(f"{marker}   [{index}] {item!r}{RESET}")
+
+        newline = "\n"
+        expected_string = f"{BOLD}Expected items:{RESET}\n         [\n{newline.join(expected_lines)}\n         ]"
+        actual_string = f"{BOLD}Actually received items:{RESET}\n         [\n{newline.join(actual_lines)}\n         ]"
+        first_message = "Sequences are not equal"
+
+        legend = f"{BOLD}Legend:{RESET}\n"
+        if CORRECT_MARKER in used_markers:
+            legend += f"  {CORRECT_MARKER}{RESET}: item is correct as it was both expected and received\n"
+        if MISSING_MARKER in used_markers:
+            legend += (
+                f"  {MISSING_MARKER}{RESET}: item is expected but was not received\n"
+            )
+        if UNEXPECTED_MARKER in used_markers:
+            legend += (
+                f"  {UNEXPECTED_MARKER}{RESET}: item was received but is not expected\n"
+            )
+        if MOVED_MARKER in used_markers:
+            legend += f"  {MOVED_MARKER}{RESET}: item is present in both sequences but at different positions\n"
+
+        diff_message = (
+            f"{first_message}\n{legend}\n{expected_string}\n\n{actual_string}"
+        )
+
+        extra_message = ""
+        if message is not None:
+            extra_message = f"\n{message}"
 
         self.fail(f"{diff_message}{extra_message}")
 
@@ -414,6 +563,7 @@ class TestCase(unittest.TestCase):
 
         Specifically:
             - better errors for set inequality
+            - better errors for list inequality
         """
         if first == second:
             return
@@ -425,6 +575,23 @@ class TestCase(unittest.TestCase):
                 # Any `str()`-able object is valid as a message. We frequently pass in raw JSON responses, for instance.
                 str(msg) if msg is not None else msg,
                 exact=True,
+            )
+
+        # Strings and bytes are sequences too, but rendering them item-by-item
+        # would be unhelpful; the default diff is better for those.
+        if (
+            isinstance(first, Sequence)
+            and isinstance(second, Sequence)
+            and not isinstance(first, (str, bytes))
+            and not isinstance(second, (str, bytes))
+            and all(_is_hashable(item) for item in first)
+            and all(_is_hashable(item) for item in second)
+        ):
+            self._fail_with_sequence_inequality(
+                first,
+                second,
+                # Any `str()`-able object is valid as a message. We frequently pass in raw JSON responses, for instance.
+                str(msg) if msg is not None else msg,
             )
 
         # Fall back to the base implementation for other types

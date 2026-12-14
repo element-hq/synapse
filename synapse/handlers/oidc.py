@@ -1482,7 +1482,7 @@ class OidcProvider:
                 claims_cls=LogoutToken,
                 claims_options=claims_options,
             )
-        except JoseError:
+        except (JoseError, ValueError):
             logger.exception("Invalid logout_token")
             raise SynapseError(400, "Invalid logout_token")
 

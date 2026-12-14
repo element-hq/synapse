@@ -16,23 +16,14 @@
 //! Extension traits for driving [`tokio_postgres`] futures to completion from
 //! synchronous, GIL-holding Python code.
 //!
-//! Both [`BlockingPostgres`] and [`BlockingPostgresStream`] release the GIL
-//! (`py.detach`) while blocking on the shared tokio runtime, so other Python
-//! threads can make progress (and so the runtime's own connection task can run)
-//! while we wait. The [`Ungil`] bounds are what let us hand the future across
-//! the `detach` boundary.
-//!
-//! The stream helper is generic over the underlying stream type rather than
-//! hard-wired to [`tokio_postgres::RowStream`], so code built on it can be
-//! unit-tested against an in-memory stream with no live database — see
-//! [`BlockingPostgresStream`]'s tests.
+//! [`BlockingPostgres`] releases the GIL (`py.detach`) while blocking on the
+//! shared tokio runtime, so other Python threads can make progress (and so the
+//! runtime's own connection task can run) while we wait. The [`Ungil`] bounds
+//! are what let us hand the future across the `detach` boundary.
 
-use std::{
-    future::Future,
-    pin::{pin, Pin},
-};
+use std::{future::Future, pin::pin};
 
-use futures::{stream::FusedStream, FutureExt, StreamExt};
+use futures::FutureExt;
 use pyo3::{marker::Ungil, PyResult, Python};
 use tokio::runtime::Handle;
 
@@ -112,55 +103,11 @@ where
 {
 }
 
-/// Pull items from a [`FusedStream`] from synchronous Python code, blocking on
-/// a given runtime only when the next item isn't already buffered.
-///
-/// Implemented for any pinned, fused stream (e.g. `Pin<&mut Fuse<S>>`) whose
-/// items can cross the GIL-release boundary, so it can be tested against an
-/// in-memory stream as well as a [`tokio_postgres::RowStream`].
-///
-/// The [`FusedStream`] bound provides [`FusedStream::is_terminated`], so
-/// [`Self::block_on_next`] can return `None` after exhaustion without polling
-/// the stream again. A bare `Stream` is allowed to panic if polled past
-/// completion.
-pub trait BlockingPostgresStream
-where
-    Self: FusedStream + Sized + Send + Ungil + Unpin,
-    Self::Item: Ungil + Send,
-{
-    /// Get the next item from the stream, blocking on the given runtime if
-    /// necessary.
-    ///
-    /// If the stream is not ready to yield an item, this will release the GIL
-    /// and block until the next item is available.
-    ///
-    /// This method will return `None` if the stream is exhausted.
-    fn block_on_next(&mut self, py: Python<'_>, handle: &Handle) -> Option<Self::Item> {
-        if self.is_terminated() {
-            return None;
-        }
-
-        self.next().block_on(py, handle)
-    }
-}
-
-// Blanket impl over any pinned, fused stream, not just `RowStream`, so the
-// tests can use an in-memory stream.
-impl<S> BlockingPostgresStream for Pin<&mut S>
-where
-    Self: FusedStream + Send + Ungil + Unpin,
-    <Self as futures::stream::Stream>::Item: Ungil + Send,
-{
-}
-
 #[cfg(test)]
 mod tests {
-    //! These tests don't touch Postgres: the future/stream helpers are generic,
-    //! so we exercise them with plain async blocks and an in-memory stream.
+    //! These tests don't touch Postgres: the future helpers are generic, so we
+    //! exercise them with plain async blocks.
 
-    use std::pin::pin;
-
-    use futures::stream::{self};
     use tokio::runtime::Runtime;
 
     use super::*;
@@ -220,22 +167,6 @@ mod tests {
             // The error path (mapping a `tokio_postgres::Error` to a `PyErr`)
             // isn't covered here, because that error type can't be constructed
             // by hand. Exercising it needs a live server.
-        });
-    }
-
-    #[test]
-    fn block_on_next() {
-        Python::initialize();
-        let rt = test_runtime();
-        Python::attach(|py| {
-            // `block_on_next` handles streams that may not be ready on the
-            // first poll.
-            let stream = stream::once(async {
-                tokio::task::yield_now().await;
-                Ok::<i32, ()>(8)
-            });
-            let mut stream = pin!(stream);
-            assert_eq!(stream.as_mut().block_on_next(py, rt.handle()), Some(Ok(8)));
         });
     }
 }

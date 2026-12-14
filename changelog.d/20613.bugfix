@@ -1,0 +1,1 @@
+Fix a bug where `key in event`, `event[key]` and `event.get(key)` raised `TypeError` for a key that is not a string, such as `1`, instead of answering as a dict does. Introduced in v1.155.0. Contributed by @l5yth.
