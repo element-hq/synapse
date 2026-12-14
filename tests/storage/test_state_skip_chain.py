@@ -232,6 +232,132 @@ class StateSkipChainTestCase(HomeserverTestCase):
         self.assertGreater(len(same_state_as), 0)
         self.assertGreater(new_chains, 0)
 
+    def _clear_positions(self, groups: Collection[int]) -> None:
+        """Clear the positions of `groups`, which leaves them as an older
+        Synapse would have written them."""
+        self.get_success(
+            self.state_store.db_pool.simple_update_many(
+                table="state_groups",
+                key_names=("id",),
+                key_values=[(group,) for group in groups],
+                value_names=("chain_pos",),
+                value_values=[(None,) for _ in groups],
+                desc="_clear_positions",
+            )
+        )
+
+    def test_legacy_parent(self) -> None:
+        """A group on top of a line of groups with no positions gets a skip
+        group at position 4 that folds the line down to its full copy, which
+        acts as position 0. It is a full copy if the line is too long."""
+        # Write a line with no skip groups, as an older Synapse does.
+        with patch("synapse.storage.databases.state.store.SKIP_CHAIN_LEVELS", (1000,)):
+            legacy, legacy_states = self._store_chain(10)
+        self._clear_positions(legacy)
+        name = {("m.room.name", ""): "$name"}
+
+        # On top of the full copy itself there is nothing to fold.
+        on_root = self._store(legacy[0], name)
+        # Six edges up the line.
+        group = self._store(legacy[6], name)
+
+        edges = self._edges()
+        positions, same_state_as = self._state_groups()
+        self.assertEqual((edges[on_root], positions[on_root]), (legacy[0], 1))
+
+        skip_group = edges[group]
+        self.assertEqual(same_state_as, {skip_group: legacy[6]})
+        self.assertEqual(edges[skip_group], legacy[0])
+        self.assertEqual((positions[skip_group], positions[group]), (4, 5))
+        self.assertEqual(
+            self._read_states([skip_group, group]),
+            {skip_group: legacy_states[6], group: {**legacy_states[6], **name}},
+        )
+        self.assertEqual(self._delta(group), (legacy[6], name))
+
+        # The line is left as it was.
+        for i in range(1, 11):
+            self.assertEqual(edges[legacy[i]], legacy[i - 1])
+        self.assertEqual(self._read_states(legacy), dict(zip(legacy, legacy_states)))
+
+        # With the walk limit at eight groups, a line of eight edges still folds
+        # and a line of nine is a full copy.
+        with patch("synapse.storage.databases.state.store.MAX_STATE_DELTA_HOPS", 8):
+            folded = self._store(legacy[8], name)
+            copy = self._store(legacy[9], name)
+
+        edges = self._edges()
+        positions, same_state_as = self._state_groups()
+        self.assertEqual(same_state_as[edges[folded]], legacy[8])
+        self.assertEqual(edges[edges[folded]], legacy[0])
+        self.assertNotIn(copy, edges)
+        self.assertEqual(positions[copy], 0)
+        self.assertEqual(
+            self._read_states([folded, copy]),
+            {
+                folded: {**legacy_states[8], **name},
+                copy: {**legacy_states[9], **name},
+            },
+        )
+
+    def test_random_chain_with_legacy_groups(self) -> None:
+        """Random appends and forks, where some groups lose their position as if
+        an older worker wrote them, read back the state they were given, and
+        every group with a position is as close to the root as in a chain with
+        no such groups."""
+        rng = random.Random(2)
+
+        root = self._store(None, None, {("m.room.create", ""): "$create"})
+        model: dict[int, StateMap[str]] = {root: {("m.room.create", ""): "$create"}}
+        parent_of: dict[int, int] = {}
+        delta_of: dict[int, StateMap[str]] = {}
+        legacy: set[int] = set()
+        newest = root
+
+        for i in range(300):
+            parent = newest if rng.random() < 0.9 else rng.choice(list(model))
+            delta = {
+                ("m.room.member", f"@user{rng.randrange(50)}:test"): f"$e{i}.{j}"
+                for j in range(rng.randrange(1, 3))
+            }
+            group = self._store(parent, delta)
+            model[group] = {**model[parent], **delta}
+            parent_of[group] = parent
+            delta_of[group] = delta
+            if parent == newest:
+                newest = group
+
+            # An older Synapse only writes a delta straight on top of its parent.
+            if rng.random() < 0.3 and self._edges().get(group) == parent:
+                self._clear_positions([group])
+                legacy.add(group)
+
+        edges = self._edges()
+        positions, same_state_as = self._state_groups()
+        self.assertGreater(len(legacy), 20)
+
+        states = self._read_states(model.keys() | same_state_as.keys())
+        for group in model:
+            self.assertEqual(states[group], model[group], group)
+        for skip_group, group in same_state_as.items():
+            self.assertEqual(states[skip_group], model[group], skip_group)
+
+        for group, prev_group in edges.items():
+            self.assertLess(prev_group, group)
+
+        for group, parent in parent_of.items():
+            if group in edges:
+                self.assertEqual(self._delta(group), (parent, delta_of[group]))
+
+            # A group with a position is as close to the root as its position
+            # allows, whatever it was written on top of. One without is a delta
+            # on its parent.
+            chain_pos = positions[group]
+            if chain_pos is not None:
+                self.assertEqual(self._hops(edges, group), _digit_sum(chain_pos))
+            else:
+                self.assertEqual(edges[group], parent)
+
     def test_reshaped_chain(self) -> None:
         """If something rewrites the chain's edges, a fold stops at the first
         group at or below its target and the state stays correct."""
@@ -464,6 +590,59 @@ class StateSkipChainTestCase(HomeserverTestCase):
 
         self.assertEqual(remaining, {used, edges[used], groups[0]})
         self.assertEqual(self._read_states([used])[used], {**states[3], **used_delta})
+
+    def test_batched(self) -> None:
+        """Room creation stores its state groups in a batch, as a line of deltas
+        with no positions. The next state change folds the line into a skip
+        group and starts a chain."""
+        user_id = self.register_user("user", "pass")
+        tok = self.login("user", "pass")
+        room_id = self.helper.create_room_as(user_id, tok=tok)
+
+        def room_groups() -> list[tuple[int, int | None, int | None]]:
+            rows = cast(
+                list[tuple[int, int | None, int | None]],
+                self.get_success(
+                    self.state_store.db_pool.simple_select_list(
+                        table="state_groups",
+                        keyvalues={"room_id": room_id},
+                        retcols=("id", "chain_pos", "same_state_as"),
+                    )
+                ),
+            )
+            return sorted(rows)
+
+        # The first groups are stored one at a time and are on a chain. The
+        # rest are the batch, a line on top of them.
+        created = room_groups()
+        ids = [state_group for state_group, _, _ in created]
+        positions = [chain_pos for _, chain_pos, _ in created]
+        batch_size = positions.count(None)
+        self.assertGreater(batch_size, 1)
+        self.assertEqual(positions[-batch_size:], [None] * batch_size)
+        self.assertNotIn(None, positions[:-batch_size])
+        edges = self._edges()
+        self.assertEqual([edges[g] for g in ids[1:]], ids[:-1])
+
+        self.helper.send_state(room_id, "m.room.name", {"name": "name"}, tok=tok)
+
+        # A skip group with the state of the last group in the line, and the
+        # new group on top of it, as close to the root as its position allows.
+        (skip_id, _, same_state_as), (new_id, new_pos, _) = room_groups()[
+            len(created) :
+        ]
+        self.assertEqual(same_state_as, ids[-1])
+        edges = self._edges()
+        self.assertEqual(edges[new_id], skip_id)
+        assert new_pos is not None
+        self.assertEqual(self._hops(edges, new_id), _digit_sum(new_pos))
+
+        states = self._read_states([ids[-1], skip_id, new_id])
+        self.assertEqual(states[skip_id], states[ids[-1]])
+        self.assertEqual(
+            states[new_id].keys() - states[skip_id].keys(), {("m.room.name", "")}
+        )
+        self.assertEqual(self._delta(new_id)[0], ids[-1])
 
 
 class SkipTargetTestCase(TestCase):
