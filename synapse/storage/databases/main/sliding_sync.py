@@ -14,10 +14,14 @@
 
 
 import logging
+from itertools import chain
 from typing import TYPE_CHECKING, AbstractSet, Mapping, cast
 
 import attr
+from immutabledict import immutabledict
+from pydantic import StrictStr
 
+from synapse.api.constants import EventTypes
 from synapse.api.errors import SlidingSyncUnknownPosition
 from synapse.logging.opentracing import log_kv
 from synapse.metrics.background_process_metrics import wrap_as_background_process
@@ -29,19 +33,27 @@ from synapse.storage.database import (
     make_in_list_sql_clause,
 )
 from synapse.storage.engines import PostgresEngine
-from synapse.types import MultiWriterStreamToken, RoomStreamToken
+from synapse.types import MultiWriterStreamToken, RoomStreamToken, UserID
+from synapse.types.collections import FiniteCofiniteSet
 from synapse.types.handlers.sliding_sync import (
     HaveSentRoom,
     HaveSentRoomFlag,
     MutablePerConnectionState,
     PerConnectionState,
+    RequiredStateConfig,
     RoomLazyMembershipChanges,
     RoomStatusMap,
     RoomSyncConfig,
 )
+from synapse.types.rest.client import (
+    SlidingSyncBody,
+    StateValues,
+)
+from synapse.types.state import StateSet
 from synapse.util.caches.descriptors import cached
 from synapse.util.duration import Duration
 from synapse.util.json import json_encoder
+from synapse.util.pydantic_models import ParseModel
 
 if TYPE_CHECKING:
     from synapse.server import HomeServer
@@ -966,3 +978,141 @@ class PerConnectionStateDB:
             sticky_events=RoomStatusMap(sticky_events),
             room_configs=self.room_configs,
         )
+
+
+class FiniteCofiniteSetDB(ParseModel):
+    """
+    Serialisable (Pydantic) form of a `FiniteCofiniteSet[str]`,
+    for storage in the database.
+    """
+
+    values: list[StrictStr]
+    """
+    Sorted, so that the serialised form is deterministic.
+    """
+
+    negated: bool
+
+    @staticmethod
+    def from_set(fc_set: FiniteCofiniteSet[str]) -> "FiniteCofiniteSetDB":
+        return FiniteCofiniteSetDB(values=sorted(fc_set.values), negated=fc_set.negated)
+
+    def to_set(self) -> FiniteCofiniteSet[str]:
+        return FiniteCofiniteSet(values=frozenset(self.values), negated=self.negated)
+
+
+class RequiredStateConfigDB(ParseModel):
+    """
+    Serialisable (Pydantic) form of `RequiredStateConfig`, as stored in the
+    `sliding_sync_connection_required_state.required_state_v4` column.
+
+    The serialised JSON is used to deduplicate rows, so it must be deterministic
+    for equal `RequiredStateConfig`s.
+    """
+
+    state_keys_by_type: dict[StrictStr, FiniteCofiniteSetDB]
+    """
+    Sorted by event type, so that the serialised form is deterministic.
+    """
+
+    state_keys_for_other_types: FiniteCofiniteSetDB
+
+    add_lazy_members: bool
+
+    @staticmethod
+    def from_config(config: RequiredStateConfig) -> "RequiredStateConfigDB":
+        return RequiredStateConfigDB(
+            # This dict comprehension works to sort the dict keys
+            # because Python's dict preserves the insertion order.
+            # If we were to port this in the future, we need to be careful.
+            state_keys_by_type={
+                event_type: FiniteCofiniteSetDB.from_set(state_keys)
+                for event_type, state_keys in sorted(
+                    config.static_set.state_keys_by_type.items()
+                )
+            },
+            state_keys_for_other_types=FiniteCofiniteSetDB.from_set(
+                config.static_set.state_keys_for_other_types
+            ),
+            add_lazy_members=config.add_lazy_members,
+        )
+
+    def to_config(self) -> RequiredStateConfig:
+        return RequiredStateConfig(
+            static_set=StateSet(
+                state_keys_by_type=immutabledict(
+                    {
+                        event_type: state_keys.to_set()
+                        for event_type, state_keys in self.state_keys_by_type.items()
+                    }
+                ),
+                state_keys_for_other_types=self.state_keys_for_other_types.to_set(),
+            ),
+            add_lazy_members=self.add_lazy_members,
+        )
+
+
+def required_state_config_to_legacy_json(config: RequiredStateConfig) -> str:
+    """
+    Serialise a `RequiredStateConfig` into the legacy (old-draft MSC4186) format
+    stored in the `sliding_sync_connection_required_state.required_state` column.
+
+    The legacy format is a sorted JSON list of `[event_type, state_key]` pairs.
+    The `$LAZY`, `$ME` and `*` special values are supported by the legacy format,
+    but out of those, we only emit `*` and `$LAZY`.
+
+    The reason we need to serialise back into the old format is that we don't
+    want to break someone who rolls back their Synapse version.
+
+    Raises:
+        ValueError if the config can't be represented in the legacy format
+        (i.e. it contains cofinite sets other than 'all state keys').
+        Legacy requests never produce such configs.
+    """
+    static_set = config.static_set
+    pairs: set[tuple[str, str]] = set()
+
+    for event_type, state_keys in chain(
+        static_set.state_keys_by_type.items(),
+        ((StateValues.WILDCARD, static_set.state_keys_for_other_types),),
+    ):
+        if state_keys == FiniteCofiniteSet.ALL:
+            pairs.add((event_type, StateValues.WILDCARD))
+        elif not state_keys.negated:
+            pairs.update((event_type, state_key) for state_key in state_keys.values)
+        else:
+            # We don't expect to hit this, as legacy requests can't express this in the first place
+            raise ValueError(
+                f"Can't represent cofinite set of state keys for {event_type!r} in legacy format"
+            )
+
+    if config.add_lazy_members:
+        pairs.add((EventTypes.Member, StateValues.LAZY))
+
+    return json_encoder.encode(
+        # Sort for canonicality
+        sorted(pairs)
+    )
+
+
+def required_state_config_from_legacy_json(
+    legacy_json: str, user_id: UserID
+) -> RequiredStateConfig:
+    """
+    Deserialise the legacy (old-draft MSC4186) format stored in the
+    `sliding_sync_connection_required_state.required_state` column.
+
+    Args:
+        legacy_json: the contents of the `required_state` column
+        user_id: the user that owns the connection, used to substitute `$ME`
+            (which older versions of Synapse stored literally)
+    """
+    pairs = [
+        (event_type, state_key) for event_type, state_key in db_to_json(legacy_json)
+    ]
+
+    return RequiredStateConfig.from_v4_sync_request(
+        SlidingSyncBody.CommonRoomParameters.RequiredStateRequest.from_legacy_pairs(
+            pairs, user_id
+        )
+    )
