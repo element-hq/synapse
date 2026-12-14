@@ -22,6 +22,7 @@
 import json
 import logging
 from typing import cast
+from unittest.mock import patch
 
 from immutabledict import immutabledict
 
@@ -32,6 +33,7 @@ from synapse.api.room_versions import RoomVersions
 from synapse.events import EventBase
 from synapse.logging.context import LoggingContext
 from synapse.server import HomeServer
+from synapse.storage.databases.state.store import state_group_full_copies_counter
 from synapse.types import JsonDict, RoomID, StateMap, UserID
 from synapse.types.state import StateFilter
 from synapse.util.clock import Clock
@@ -644,6 +646,46 @@ class StateStoreTestCase(HomeserverTestCase):
                     ),
                 )
                 self.assertEqual(context.state_group_before_event, groups[0][0])
+
+    # Postgres and SQLite count hops differently, so refuse every delta.
+    @patch("synapse.storage.databases.state.store.MAX_STATE_DELTA_HOPS", 0)
+    def test_state_group_full_copies_metric(self) -> None:
+        """Writing a state group as a full copy counts it under its reason."""
+        room_id = self.room.to_string()
+
+        def full_copies(reason: str) -> int:
+            return self.get_prometheus_metric_current_value(
+                state_group_full_copies_counter, reason=reason
+            )
+
+        no_prev_group_before = full_copies("no_prev_group")
+        hop_limit_before = full_copies("hop_limit")
+
+        # No previous state group, so this is a full copy.
+        first_group = self.get_success(
+            self.state_datastore.store_state_group(
+                event_id="$first",
+                room_id=room_id,
+                prev_group=None,
+                delta_ids=None,
+                current_state_ids={("org.matrix.test", "a"): "$a"},
+            )
+        )
+        self.assertEqual(full_copies("no_prev_group"), no_prev_group_before + 1)
+        self.assertEqual(full_copies("hop_limit"), hop_limit_before)
+
+        # The delta is refused at the hop limit, so this is a full copy too.
+        self.get_success(
+            self.state_datastore.store_state_group(
+                event_id="$second",
+                room_id=room_id,
+                prev_group=first_group,
+                delta_ids={("org.matrix.test", "b"): "$b"},
+                current_state_ids=None,
+            )
+        )
+        self.assertEqual(full_copies("no_prev_group"), no_prev_group_before + 1)
+        self.assertEqual(full_copies("hop_limit"), hop_limit_before + 1)
 
     def test_get_partial_filtered_current_state_ids_concrete(self) -> None:
         """A filter with no wildcards is served from the per-key cache, and the
