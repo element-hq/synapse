@@ -1608,9 +1608,7 @@ class E2eKeysHandler:
         """Checks if the user has a way to verify a device with their current identity.
 
         That is either a device signed by their self-signing key, or their master
-        cross-signing key in secret storage (recovery). As clients wipe secret storage
-        before resetting their identity, having had the master key in secret storage
-        counts too.
+        signing key in secret storage (recovery).
 
         Args:
             user_id: The user to check
@@ -1623,10 +1621,11 @@ class E2eKeysHandler:
                 if await self.store.has_device_signed_by_key(user_id, key_id):
                     return True
 
-        if await self._account_data_handler.has_master_key_in_secret_storage(user_id):
-            return True
-
-        return await self.store.was_master_cross_signing_key_in_recovery(user_id)
+        return (
+            await self._account_data_handler.has_master_signing_key_in_secret_storage(
+                user_id
+            )
+        )
 
     async def has_different_keys(self, user_id: str, body: JsonDict) -> bool:
         """

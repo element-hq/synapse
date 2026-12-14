@@ -1684,55 +1684,36 @@ class EndToEndKeyWorkerStore(EndToEndKeyBackgroundStore, CacheInvalidationWorker
             impl,
         )
 
-    async def mark_master_cross_signing_key_as_in_recovery(self, user_id: str) -> None:
-        """Records that the user's latest master key has been in secret storage."""
+    async def record_secret_storage_change(self, user_id: str, changed_ts: int) -> None:
+        """Records when secret storage was changed while it held the master signing key.
 
-        def impl(txn: LoggingTransaction) -> None:
-            txn.execute(
-                """
-                UPDATE e2e_cross_signing_keys
-                SET was_in_recovery = TRUE
-                WHERE stream_id = (
-                    SELECT stream_id
-                    FROM e2e_cross_signing_keys
-                    WHERE user_id = ? AND keytype = 'master'
-                    ORDER BY stream_id DESC
-                    LIMIT 1
-                )
-                """,
-                (user_id,),
-            )
-
-        await self.db_pool.runInteraction(
-            "mark_master_cross_signing_key_as_in_recovery", impl
+        Args:
+            user_id: the user whose secret storage changed
+            changed_ts: when it changed, in milliseconds since the epoch
+        """
+        await self.db_pool.simple_upsert(
+            table="e2e_secret_storage_changes",
+            keyvalues={"user_id": user_id},
+            values={"changed_ts": changed_ts},
+            desc="record_secret_storage_change",
         )
 
-    async def was_master_cross_signing_key_in_recovery(self, user_id: str) -> bool:
-        """Checks whether the user's latest master key has been in secret storage.
+    async def get_last_secret_storage_change_ts(self, user_id: str) -> int | None:
+        """Gets when the user last changed secret storage while it held their master
+        signing key, in milliseconds since the epoch.
 
-        See `mark_master_cross_signing_key_as_in_recovery`.
+        See `record_secret_storage_change`.
         """
-
-        def impl(txn: LoggingTransaction) -> bool:
-            txn.execute(
-                """
-                SELECT was_in_recovery
-                FROM e2e_cross_signing_keys
-                WHERE user_id = ? AND keytype = 'master'
-                ORDER BY stream_id DESC
-                LIMIT 1
-                """,
-                (user_id,),
-            )
-            row = txn.fetchone()
-            return row is not None and bool(row[0])
-
-        return await self.db_pool.runInteraction(
-            "was_master_cross_signing_key_in_recovery", impl
+        return await self.db_pool.simple_select_one_onecol(
+            table="e2e_secret_storage_changes",
+            keyvalues={"user_id": user_id},
+            retcol="changed_ts",
+            allow_none=True,
+            desc="get_last_secret_storage_change_ts",
         )
 
     async def has_device_signed_by_key(self, user_id: str, key_id: str) -> bool:
-        """Checks whether any of the user's devices is signed by the given key.
+        """Checks whether any of the user's non-hidden devices is signed by the given key.
 
         Args:
             user_id: the user whose devices to check, and who made the signature

@@ -11,7 +11,10 @@
 -- See the GNU Affero General Public License for more details:
 -- <https://www.gnu.org/licenses/agpl-3.0.html>.
 
--- Whether a master cross-signing key was in secret storage (recovery) when the user's
--- secret storage was changed. Clients wipe recovery before resetting their identity,
--- so this is how we know the identity could have been recovered.
-ALTER TABLE e2e_cross_signing_keys ADD COLUMN was_in_recovery BOOLEAN NOT NULL DEFAULT FALSE;
+-- When each user last changed secret storage while it held their master signing key.
+-- Some clients wipe secret storage just before resetting their cross-signing keys, so
+-- a recent change means the user had recovery.
+CREATE TABLE e2e_secret_storage_changes (
+    user_id TEXT NOT NULL PRIMARY KEY,
+    changed_ts BIGINT NOT NULL
+);

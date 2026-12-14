@@ -34,6 +34,7 @@ from twisted.internet.testing import MemoryReactor
 from synapse.api.errors import Codes
 from synapse.rest import admin
 from synapse.rest.client import keys, login, room, sync
+from synapse.rest.client.keys import RECENT_SECRET_STORAGE_CHANGE_MS
 from synapse.server import HomeServer
 from synapse.types import JsonDict, create_requester
 from synapse.util.clock import Clock
@@ -502,12 +503,7 @@ class SigningKeyUploadServletTestCase(unittest.HomeserverTestCase):
         """A device signed by a previous identity doesn't count."""
         old_self_signing_key = self._upload_cross_signing_keys()
         self._add_device("ALICE2", old_self_signing_key)
-        self.get_success(
-            self.store.allow_master_cross_signing_key_replacement_without_uia(
-                self.USER_ID, 60_000
-            )
-        )
-        self._upload_cross_signing_keys()
+        self._replace_identity()
 
         channel = self._reset()
 
@@ -556,17 +552,38 @@ class SigningKeyUploadServletTestCase(unittest.HomeserverTestCase):
 
         self._assert_needs_reauthentication(channel)
 
-    def test_reset_after_previous_identity_was_in_recovery(self) -> None:
-        """Recovery of a previous identity doesn't count."""
+    def test_reset_long_after_recovery_wiped(self) -> None:
+        """Recovery wiped long before the reset, e.g. turned off, doesn't count."""
         self._upload_cross_signing_keys()
         self._set_up_recovery()
         self._set_account_data("m.secret_storage.default_key", {})
-        self.get_success(
-            self.store.allow_master_cross_signing_key_replacement_without_uia(
-                self.USER_ID, 60_000
-            )
-        )
+        self._wait_until_secret_storage_change_is_old()
+
+        channel = self._reset()
+
+        self.assertEqual(channel.code, HTTPStatus.OK, channel.result)
+
+    def test_reset_after_previous_identity_was_in_recovery(self) -> None:
+        """Recovery of a previous identity, wiped before replacing it, doesn't count."""
         self._upload_cross_signing_keys()
+        self._set_up_recovery()
+        self._set_account_data("m.secret_storage.default_key", {})
+        self._replace_identity()
+        self._wait_until_secret_storage_change_is_old()
+
+        channel = self._reset()
+
+        self.assertEqual(channel.code, HTTPStatus.OK, channel.result)
+
+    def test_reset_after_previous_identity_was_in_recovery_wiped_afterwards(
+        self,
+    ) -> None:
+        """Recovery of a previous identity, wiped after replacing it, doesn't count."""
+        self._upload_cross_signing_keys()
+        self._set_up_recovery()
+        self._replace_identity()
+        self._set_account_data("m.secret_storage.default_key", {})
+        self._wait_until_secret_storage_change_is_old()
 
         channel = self._reset()
 
@@ -612,6 +629,18 @@ class SigningKeyUploadServletTestCase(unittest.HomeserverTestCase):
             )
         )
         return self_signing_key
+
+    def _replace_identity(self) -> None:
+        """Replaces the identity after approving it, as MAS would."""
+        self.get_success(
+            self.store.allow_master_cross_signing_key_replacement_without_uia(
+                self.USER_ID, 60_000
+            )
+        )
+        self._upload_cross_signing_keys()
+
+    def _wait_until_secret_storage_change_is_old(self) -> None:
+        self.reactor.advance(RECENT_SECRET_STORAGE_CHANGE_MS / 1000)
 
     def _add_device(
         self, device_id: str, self_signing_key: SigningKey | None = None

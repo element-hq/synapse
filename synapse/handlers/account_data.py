@@ -48,6 +48,7 @@ class AccountDataHandler:
         self._store = hs.get_datastores().main
         self._instance_name = hs.get_instance_name()
         self._notifier = hs.get_notifier()
+        self._clock = hs.get_clock()
 
         self._add_user_data_client = (
             ReplicationAddUserAccountDataRestServlet.make_client(hs)
@@ -195,7 +196,7 @@ class AccountDataHandler:
         """
 
         if self._instance_name in self._account_data_writers:
-            await self._remember_recovery_before_change(user_id, account_data_type)
+            await self._record_secret_storage_change(user_id, account_data_type)
             max_stream_id = await self._store.add_account_data_for_user(
                 user_id, account_data_type, content
             )
@@ -230,7 +231,7 @@ class AccountDataHandler:
         """
 
         if self._instance_name in self._account_data_writers:
-            await self._remember_recovery_before_change(user_id, account_data_type)
+            await self._record_secret_storage_change(user_id, account_data_type)
             max_stream_id = await self._store.remove_account_data_for_user(
                 user_id, account_data_type
             )
@@ -252,14 +253,15 @@ class AccountDataHandler:
             )
             return response["max_stream_id"]
 
-    async def has_master_key_in_secret_storage(self, user_id: str) -> bool:
-        """Checks if the user's master cross-signing key is in secret storage (recovery).
+    async def has_master_signing_key_in_secret_storage(self, user_id: str) -> bool:
+        """Checks if the user's master signing key is in secret storage (recovery).
 
         Args:
             user_id: The user to check
         """
-        # Clients "delete" these by replacing them with empty content, so only a
-        # master key encrypted with the current default key counts.
+        # Clients "delete" these by replacing them with empty content, and some leave
+        # the secrets of a previous identity behind, so only a master signing key
+        # encrypted with the current default key counts.
         default_key = await self._store.get_global_account_data_by_type_for_user(
             user_id, AccountDataTypes.SECRET_STORAGE_DEFAULT_KEY
         )
@@ -277,19 +279,21 @@ class AccountDataHandler:
         encrypted = master_key_secret.get("encrypted")
         return isinstance(encrypted, Mapping) and default_key_id in encrypted
 
-    async def _remember_recovery_before_change(
+    async def _record_secret_storage_change(
         self, user_id: str, account_data_type: str
     ) -> None:
-        # Clients wipe secret storage before resetting their identity, so record
-        # whether the identity was in it while we still can.
+        # Some clients wipe secret storage before resetting their identity, so
+        # remember when recovery was last changed while it was set up.
         if account_data_type not in (
             AccountDataTypes.SECRET_STORAGE_DEFAULT_KEY,
             AccountDataTypes.CROSS_SIGNING_MASTER,
         ):
             return
 
-        if await self.has_master_key_in_secret_storage(user_id):
-            await self._store.mark_master_cross_signing_key_as_in_recovery(user_id)
+        if await self.has_master_signing_key_in_secret_storage(user_id):
+            await self._store.record_secret_storage_change(
+                user_id, self._clock.time_msec()
+            )
 
     async def add_tag_to_room(
         self, user_id: str, room_id: str, tag: str, content: JsonMapping

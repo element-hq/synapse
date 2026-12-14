@@ -56,6 +56,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# How long a change to secret storage counts as the user having had recovery when they
+# replace their cross-signing keys: some clients wipe it just before the upload.
+RECENT_SECRET_STORAGE_CHANGE_MS = 10 * 60 * 1000
+
 
 class KeyUploadServlet(RestServlet):
     """
@@ -513,6 +517,8 @@ class SigningKeyUploadServlet(RestServlet):
         self.auth = hs.get_auth()
         self.e2e_keys_handler = hs.get_e2e_keys_handler()
         self.auth_handler = hs.get_auth_handler()
+        self._store = hs.get_datastores().main
+        self._clock = hs.get_clock()
 
     @interactive_auth_handler
     async def on_POST(self, request: SynapseRequest) -> tuple[int, JsonDict]:
@@ -602,12 +608,23 @@ class SigningKeyUploadServlet(RestServlet):
         if await self.e2e_keys_handler.has_verification_methods(user_id):
             return True
 
+        # Recovery that was wiped just before the upload still counts.
+        if await self._changed_secret_storage_recently(user_id):
+            return True
+
         logger.info(
             "Allowing %s to reset cross-signing without re-authentication: "
             "no verification methods",
             user_id,
         )
         return False
+
+    async def _changed_secret_storage_recently(self, user_id: str) -> bool:
+        changed_ts = await self._store.get_last_secret_storage_change_ts(user_id)
+        return (
+            changed_ts is not None
+            and self._clock.time_msec() - changed_ts < RECENT_SECRET_STORAGE_CHANGE_MS
+        )
 
 
 class SignaturesUploadServlet(RestServlet):
