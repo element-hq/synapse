@@ -392,6 +392,22 @@ class PostgresConnectionTestCase(HomeserverTestCase):
         self.conn.commit()
         self.assertEqual(self.committed_ids(), [1, 2])
 
+    def test_executemany_runs_in_order(self) -> None:
+        """`executemany` runs the statements in order, including when it sends
+        several before waiting for a reply."""
+        cur = self.conn.cursor()
+        cur.execute("INSERT INTO t VALUES (1)")
+
+        # Each update renames the row the one before it wrote, so it only
+        # matches a row if the statements run in order.
+        cur.executemany(
+            "UPDATE t SET id = $1 WHERE id = $2", [[i + 1, i] for i in range(1, 350)]
+        )
+        self.assertEqual(cur.rowcount, 349)
+
+        self.conn.commit()
+        self.assertEqual(self.committed_ids(), [350])
+
     def test_executemany_error(self) -> None:
         """A failing statement aborts the whole batch. In autocommit mode the
         statements before it stay committed and the rest don't run."""

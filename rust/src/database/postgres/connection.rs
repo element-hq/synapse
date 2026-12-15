@@ -94,6 +94,9 @@ use crate::database::postgres::{
 
 /// How many statements `executemany` sends inside a transaction before waiting
 /// for the first reply.
+///
+/// 100 is an arbitrary choice, large enough to mitigate the overhead of
+/// round-trip latency.
 const PIPELINE_DEPTH: usize = 100;
 
 /// The state of a Postgres transaction for a connection.
