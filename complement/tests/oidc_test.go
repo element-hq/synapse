@@ -53,8 +53,8 @@ oidc_providers:
 func TestOIDCProviderUnavailable(t *testing.T) {
 	// Deploy a single homeserver
 	//
-	// Since we're modifying the homeserver config and stopping/restarting the server, so
-	// use a clean deployment (rather than the shared one) to avoid polluting/affecting
+	// Since we're modifying the homeserver config and stopping/restarting the server, use
+	// a clean deployment (rather than the shared one) to avoid polluting/affecting
 	// subsequent tests.
 	//  - Any subsequent test would run against the modified config.
 	//  - While this server is stopped, other homeservers may see it as offline and back
