@@ -49,8 +49,11 @@ pub struct TlsConfig {
     pub minimum_version: ProtocolVersion,
 }
 
+/// Runs the TLS handshake for outbound federation, verifying the server's
+/// certificate unless verification is off for that destination.
 pub struct TlsPolicy {
-    /// `None` when there are no trusted roots, so verified handshakes fail.
+    /// `None` when there are no trusted roots: every handshake that needs
+    /// verification then fails.
     verify: Option<TlsConnector>,
     no_verify: TlsConnector,
     should_verify: bool,
