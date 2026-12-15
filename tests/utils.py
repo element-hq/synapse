@@ -24,6 +24,7 @@ import os
 import signal
 from types import FrameType, TracebackType
 from typing import (
+    Any,
     Literal,
     TypeVar,
     overload,
@@ -61,6 +62,22 @@ POSTGRES_PORT = (
     else None
 )
 POSTGRES_BASE_DB = "_synapse_unit_tests_base_%s" % (os.getpid(),)
+
+
+def make_dsn(args: dict[str, Any]) -> str:
+    """Build a libpq-style DSN from the Postgres connection arguments that are
+    set, as in a database config's `args`."""
+
+    def quote(value: Any) -> str:
+        escaped = str(value).replace("\\", "\\\\").replace("'", "\\'")
+        return f"'{escaped}'"
+
+    return " ".join(
+        f"{key}={quote(args[key])}"
+        for key in ("host", "port", "user", "password", "dbname")
+        if args.get(key) is not None
+    )
+
 
 # When debugging a specific test, it's occasionally useful to write the
 # DB to disk and query it with the sqlite CLI.

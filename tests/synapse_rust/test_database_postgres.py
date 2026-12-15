@@ -23,7 +23,7 @@ from synapse.synapse_rust.database import postgres
 from synapse.util.clock import Clock
 
 from tests.unittest import HomeserverTestCase
-from tests.utils import POSTGRES_HOST, USE_POSTGRES_FOR_TESTS
+from tests.utils import POSTGRES_HOST, USE_POSTGRES_FOR_TESTS, make_dsn
 
 # A statement that starts successfully and then fails part way through its
 # rows, with a division by zero at `x = 3`. `execute` returns without an
@@ -41,20 +41,6 @@ ABORTED = "the transaction was aborted"
 NO_RESULT_SET = "no result set"
 EXHAUSTED = "already exhausted"
 CLOSED = "connection already closed"
-
-
-def make_dsn(args: dict[str, Any]) -> str:
-    """Build a libpq-style DSN from the connection arguments that are set."""
-
-    def quote(value: Any) -> str:
-        escaped = str(value).replace("\\", "\\\\").replace("'", "\\'")
-        return f"'{escaped}'"
-
-    return " ".join(
-        f"{key}={quote(args[key])}"
-        for key in ("host", "port", "user", "password", "dbname")
-        if args.get(key) is not None
-    )
 
 
 def pooled_pid(conn: postgres.Connection) -> int:
