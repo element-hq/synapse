@@ -534,7 +534,7 @@ impl Event {
     // event to a Python dict and then delegating to the standard dict methods.
     // We can't remove these functions as third-party modules may rely on them.
 
-    fn __contains__<'py>(&self, py: Python<'py>, key: &str) -> PyResult<bool> {
+    fn __contains__<'py>(&self, py: Python<'py>, key: &Bound<'py, PyAny>) -> PyResult<bool> {
         let dict = self.get_dict(py)?;
         dict.contains(key)
     }
@@ -542,12 +542,18 @@ impl Event {
     /// This is deprecated in favor of `get`, but we still need to support it
     /// for backwards compatibility with modules. This is therefore not exposed
     /// in the type stubs.
-    fn __getitem__<'py>(&self, py: Python<'py>, key: &str) -> PyResult<Bound<'py, PyAny>> {
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let dict = self.get_dict(py)?;
         if dict.contains(key)? {
             dict.get_item(key)
         } else {
-            Err(PyKeyError::new_err(key.to_owned()))
+            // Pass the key inside a 1-tuple, so that a tuple or `None` key stays the
+            // single argument of the `KeyError`, as with a dict.
+            Err(PyKeyError::new_err((key.clone().unbind(),)))
         }
     }
 
@@ -555,7 +561,7 @@ impl Event {
     fn get<'py>(
         &self,
         py: Python<'py>,
-        key: &str,
+        key: &Bound<'py, PyAny>,
         default: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let dict = self.get_dict(py)?;
@@ -1032,5 +1038,28 @@ mod tests {
             .contains_key("some_unknown_field"));
 
         assert_eq!(event_value, parsed_value);
+    }
+
+    #[test]
+    fn test_mapping_methods_with_non_str_key() {
+        // The key `1` gets the answers of a dict, through the same Python
+        // calls a module makes: `False`, `KeyError` and the default, not
+        // `TypeError`.
+        Python::initialize();
+        Python::attach(|py| {
+            let json = r#"{"auth_events":[],"prev_events":[],"type":"m.room.message","sender":"@user:id","content":{},"depth":0,"room_id":"!room:id","event_id":"$event:id","origin_server_ts":0,"hashes":{},"signatures":{}}"#;
+            let room_version = (&RoomVersion::V1).into_pyobject(py).unwrap();
+            let event = Event::new_from_py(py, json, room_version.as_any(), &PyDict::new(py), None)
+                .unwrap();
+            let event = Bound::new(py, event).unwrap().into_any();
+            let key = 1i64.into_pyobject(py).unwrap();
+
+            assert!(!event.contains(&key).unwrap());
+            assert!(event
+                .get_item(&key)
+                .unwrap_err()
+                .is_instance_of::<PyKeyError>(py));
+            assert!(event.call_method1("get", (&key,)).unwrap().is_none());
+        });
     }
 }

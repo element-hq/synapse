@@ -33,6 +33,7 @@ pub struct SynapseHomeServerConfig {
     pub room: RoomConfig,
     pub auth: AuthConfig,
     pub server: ServerConfig,
+    pub matrix_rtc: MatrixRtcConfig,
     pub experimental: ExperimentalConfig,
 }
 
@@ -50,6 +51,11 @@ pub struct ServerConfig {
     pub msc4140_enabled: bool,
     pub public_baseurl: String,
     pub include_profile_updates_in_sync: bool,
+}
+
+#[derive(FromPyObject, Clone)]
+pub struct MatrixRtcConfig {
+    pub advertise_msc4195_stable: bool,
 }
 
 #[derive(FromPyObject, Clone)]
@@ -75,4 +81,5 @@ pub struct ExperimentalConfig {
     pub msc4143_enabled: bool,
     pub msc4446_enabled: bool,
     pub msc4502_enabled: bool,
+    pub msc4536_enabled: bool,
 }

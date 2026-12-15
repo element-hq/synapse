@@ -1331,7 +1331,7 @@ class EventsBackgroundUpdatesStore(
             )
 
             results = list(txn)
-            # (event_id, parent_id, rel_type) for each relation
+            # (room_id, event_id, parent_id, rel_type) for each relation
             relations_to_insert: list[tuple[str, str, str, str]] = []
             for event_id, event_json_raw in results:
                 try:
@@ -1395,7 +1395,24 @@ class EventsBackgroundUpdatesStore(
                 self._invalidate_cache_and_stream_bulk(
                     txn,
                     self.get_thread_summary,  # type: ignore[attr-defined]
-                    {(r[1],) for r in relations_to_insert},
+                    {
+                        (
+                            r[2],  # parent_id
+                        )
+                        for r in relations_to_insert
+                        if r[3] == RelationTypes.THREAD
+                    },
+                )
+                self._invalidate_cache_and_stream_bulk(
+                    txn,
+                    self.get_thread_participated,  # type: ignore[attr-defined]
+                    {
+                        (
+                            r[2],  # parent_id
+                        )
+                        for r in relations_to_insert
+                        if r[3] == RelationTypes.THREAD
+                    },
                 )
 
             if results:
@@ -1440,10 +1457,11 @@ class EventsBackgroundUpdatesStore(
                 """,
                 (last_stream, batch_size),
             )
-            row_count = txn.rowcount
-            if row_count == 0:
+            # We need to read the rows before calling `rowcount`.
+            last_stream = max((row[0] for row in txn), default=None)
+            if last_stream is None:
                 return 0
-            last_stream = max(row[0] for row in txn)
+            row_count = txn.rowcount
             logger.info("populated stream_ordering2 up to %i", last_stream)
 
             self.db_pool.updates._background_update_progress_txn(
