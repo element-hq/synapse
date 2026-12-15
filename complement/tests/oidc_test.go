@@ -53,10 +53,13 @@ oidc_providers:
 func TestOIDCProviderUnavailable(t *testing.T) {
 	// Deploy a single homeserver
 	//
-	// FIXME: Since we're modifying the homeserver config, this should be using a clean
-	// deploy that won't affect subsequent tests because Complement will re-use the
-	// deployment, see https://github.com/element-hq/synapse/issues/19937
-	deployment := complement.Deploy(t, 1)
+	// Since we're modifying the homeserver config and stopping/restarting the server, so
+	// use a clean deployment (rather than the shared one) to avoid polluting/affecting
+	// subsequent tests.
+	//  - Any subsequent test would run against the modified config.
+	//  - While this server is stopped, other homeservers may see it as offline and back
+	//    off from federating with it, causing subsequent federation tests to fail.
+	deployment := complement.CleanDeploy(t, 1)
 	defer deployment.Destroy(t)
 
 	// Get Docker client to manipulate container
