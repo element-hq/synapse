@@ -30,6 +30,11 @@ minimal.
 
 See [the TCP replication documentation](tcp_replication.md).
 
+### HTTP Replication
+
+Workers also make direct requests to other workers over HTTP.
+See [the HTTP replication documentation](development/http_replication.md).
+
 ### The TCP Replication Module
 Information about how the tcp replication module is structured, including how
 the classes interact, can be found in

@@ -580,12 +580,25 @@ configured as stream writer for the `device_lists` stream:
     ^/_matrix/client/(api/v1|r0|v3|unstable)/keys/device_signing/upload$
     ^/_matrix/client/(api/v1|r0|v3|unstable)/keys/signatures/upload$
 
+##### The `thread_subscriptions` stream
+
+This stream is only used for [MSC4306](https://github.com/matrix-org/matrix-spec-proposals/pull/4306) (experimental).
+It is not used when the `msc4306_enabled` experimental feature is disabled.
+
+The `thread_subscriptions` stream supports multiple writers.
+The following endpoints should be routed directly to one of the workers
+configured as stream writer for the `thread_subscriptions` stream:
+
+    ^/_matrix/client/unstable/io.element.msc4306/.*
+
 ##### The `quarantined_media_changes` stream
 
-The `quarantined_media_changes` stream supports multiple writers. The following endpoints
-must be routed directly to one of the workers configured as stream writer for the
-`quarantined_media_changes` stream (which must also be able to run the media
-repository, as these endpoints are only registered on media-capable workers):
+The `quarantined_media_changes` stream supports multiple writers.
+
+The following endpoints must be routed directly to one of the workers configured as
+the stream writer for the `quarantined_media_changes` stream (which must also be able
+to run the media repository, as these endpoints are only registered on media-capable
+workers):
 
     ^/_synapse/admin/v1/quarantine_media/.*$
     ^/_synapse/admin/v1/room/.*/media/quarantine$
