@@ -93,7 +93,11 @@ impl TlsPolicy {
                 }
             }
             None => {
-                roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+                let native = rustls_native_certs::load_native_certs();
+                for error in &native.errors {
+                    log::warn!("Failed to load system CA certificates: {error}");
+                }
+                roots.add_parsable_certificates(native.certs);
             }
         }
         if config.verify && roots.is_empty() {
