@@ -107,14 +107,7 @@ class EventValidator:
                 )
 
         elif event.type == EventTypes.PowerLevels:
-            try:
-                jsonschema.validate(
-                    instance=event.content,
-                    schema=POWER_LEVELS_SCHEMA,
-                    cls=POWER_LEVELS_VALIDATOR,
-                )
-            except jsonschema.ValidationError as e:
-                raise _validation_error_to_api_error(e)
+            _validate_against_schema(event.content, POWER_LEVELS_VALIDATOR)
 
         elif event.type == EventTypes.RoomEncryption:
             if config.room.prevent_room_encryption_setup:
@@ -126,14 +119,9 @@ class EventValidator:
 
         # If the event contains a mentions key, validate it.
         if EventContentFields.MENTIONS in event.content:
-            try:
-                jsonschema.validate(
-                    instance=event.content[EventContentFields.MENTIONS],
-                    schema=MENTIONS_SCHEMA,
-                    cls=MENTIONS_VALIDATOR,
-                )
-            except jsonschema.ValidationError as e:
-                raise _validation_error_to_api_error(e)
+            _validate_against_schema(
+                event.content[EventContentFields.MENTIONS], MENTIONS_VALIDATOR
+            )
 
     def _validate_retention(self, event: EventBase) -> None:
         """Checks that an event that defines the retention policy for a room respects the
@@ -293,7 +281,12 @@ MENTIONS_SCHEMA = {
 
 # This could return something newer than Draft 7, but that's the current "latest"
 # validator.
-def _create_validator(schema: JsonDict) -> type[jsonschema.Draft7Validator]:
+def _create_validator(schema: JsonDict) -> jsonschema.Draft7Validator:
+    """Build a validator for `schema`.
+
+    Build one per schema and reuse it. Building it checks that the schema is
+    itself valid, which takes longer than checking an event against it.
+    """
     validator = jsonschema.validators.validator_for(schema)
 
     # by default jsonschema does not consider a immutabledict to be an object, or
@@ -307,7 +300,9 @@ def _create_validator(schema: JsonDict) -> type[jsonschema.Draft7Validator]:
         lambda checker, thing: isinstance(thing, collections.abc.Sequence),
     )
 
-    return jsonschema.validators.extend(validator, type_checker=type_checker)
+    cls = jsonschema.validators.extend(validator, type_checker=type_checker)
+    cls.check_schema(schema)
+    return cls(schema)
 
 
 def _validation_error_to_api_error(err: jsonschema.ValidationError) -> SynapseError:
@@ -333,6 +328,21 @@ def _validation_error_to_api_error(err: jsonschema.ValidationError) -> SynapseEr
         msg=message,
         errcode=Codes.BAD_JSON,
     )
+
+
+def _validate_against_schema(
+    instance: object, validator: jsonschema.Draft7Validator
+) -> None:
+    """Check `instance` against the schema of `validator`.
+
+    Raises:
+        SynapseError: 400 with `M_BAD_JSON` if `instance` does not match.
+    """
+    # `iter_errors` yields every way `instance` fails the schema. Report the
+    # most relevant one.
+    error = jsonschema.exceptions.best_match(validator.iter_errors(instance))
+    if error is not None:
+        raise _validation_error_to_api_error(error)
 
 
 POWER_LEVELS_VALIDATOR = _create_validator(POWER_LEVELS_SCHEMA)

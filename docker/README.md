@@ -9,6 +9,19 @@ Note that Docker's WS1-backend Linux Containers on Windows
 platform is [experimental](https://github.com/docker/for-win/issues/6470) and
 is not supported by this image.
 
+## Image tags
+
+Images are published to [Docker Hub](https://hub.docker.com/r/matrixdotorg/synapse) and
+[GitHub container registry](https://github.com/element-hq/synapse/pkgs/container/synapse)
+with the following tags:
+
+* `latest`: the most recent full release. Use this for production deployments.
+* `staging`: the most recent release, whether a release candidate (RC) or a full release.
+  Use this to help test release candidates before they become a full release.
+* `develop`: built from the `develop` branch. This is unreleased code and may be
+  broken.
+* `vX.Y.Z` / `vX.Y.ZrcN`: a specific release.
+
 ## Volumes
 
 By default, the image expects a single volume, located at `/data`, that will hold:
