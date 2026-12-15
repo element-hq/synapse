@@ -51,6 +51,19 @@ run "${CURL[@]}" -XPOST \
     -H "Authorization: Bearer $BOB_TOKEN" -d '{}' -o /dev/null
 sleep 2
 
+say "A second room, for Alice alone"
+explain "Bob is not in this one. It is here to show that the move takes the whole"
+explain "account: every room she holds a key for comes with her, not just the one"
+explain "the demo examines."
+ROOM2_ID=$("${CURL[@]}" -XPOST "$HS1_CLIENT/_matrix/client/v3/createRoom" \
+    -H "Authorization: Bearer $ALICE1_TOKEN" \
+    -d "{\"preset\":\"public_chat\",\"room_version\":\"$ROOM_VERSION\",\"name\":\"Alice's notes\"}" \
+    | "$PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["room_id"])')
+"${CURL[@]}" -XPUT "$HS1_CLIENT/_matrix/client/v3/rooms/$ROOM2_ID/send/m.room.message/n1" \
+    -H "Authorization: Bearer $ALICE1_TOKEN" \
+    -d '{"msgtype":"m.text","body":"A note to self, before the move"}' -o /dev/null
+note "second room is $ROOM2_ID"
+
 say "Saying something, both ways"
 "${CURL[@]}" -XPUT "$HS1_CLIENT/_matrix/client/v3/rooms/$ROOM_ID/send/m.room.message/a1" \
     -H "Authorization: Bearer $ALICE1_TOKEN" \

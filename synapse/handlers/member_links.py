@@ -293,13 +293,14 @@ class MemberLinkHandler:
             return
 
         # A key of ours is not somebody else's claim to check: we know who it
-        # belongs to, and `msc4430_member_links` describes only other servers'
-        # keys. (After a member key is moved to another server, that server's
-        # claim is still not ours to record against our own copy of the key.)
+        # belongs to, and `msc4430_member_links` describes other servers' keys.
+        # The one exception is a key of ours whose current member event claims
+        # *another* domain: the key has been copied to that server (account
+        # portability), which now speaks for the member as much as we do. The
+        # link is recorded so that we treat that server as in the room (and so
+        # serve it the history only we may hold); what the key means to us is
+        # unaffected, since a key we hold is looked up as ours before any link.
         ours = await self._store.get_local_member_keys_by_key(room_id, member_keys)
-        member_keys = [key for key in member_keys if ours.get(key) is None]
-        if not member_keys:
-            return
 
         state_ids = await self._current_member_event_ids(room_id, member_keys)
         events = await self._store.get_events(list(state_ids.values()))
@@ -310,6 +311,10 @@ class MemberLinkHandler:
             assertion = (
                 await self.assertion_for_event(event) if event is not None else None
             )
+            if ours.get(member_key) is not None and (
+                assertion is None or assertion.domain == self._server_name
+            ):
+                continue
             if assertion is None:
                 if await self._store.delete_member_link(room_id, member_key):
                     logger.info(

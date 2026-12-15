@@ -96,6 +96,7 @@ from synapse.types.state import StateFilter
 from synapse.util.async_helpers import Linearizer, concurrently_execute
 from synapse.util.duration import Duration
 from synapse.util.retryutils import NotRetryingDestination
+from synapse.util.stringutils import shortstr
 from synapse.visibility import filter_events_for_server
 
 if TYPE_CHECKING:
@@ -313,9 +314,6 @@ class FederationHandler:
         Returns:
             True if we actually tried to backfill something, otherwise False.
         """
-        if (await self.store.get_room_version(room_id)).msc4242_state_dags:
-            return False
-
         # Starting the processing time here so we can include the room backfill
         # linearizer lock queue in the timing
         processing_start_time = self.clock.time_msec() if record_time else 0
@@ -662,8 +660,31 @@ class FederationHandler:
         if success:
             return True
 
-        # TODO: we could also try servers which were previously in the room, but
-        #   are no longer.
+        # Servers which were previously in the room, but are no longer. In an
+        # MSC4430 member key room this is the normal case for a member who has
+        # moved servers: the room's state now routes to the new server, which
+        # has only the state it was handed on joining, while the history is
+        # held by the server the key left, which the state no longer names.
+        # The membership events we hold record every domain a key has claimed.
+        if (await self.store.get_room_version(room_id)).msc4430_member_keys:
+            member_events = await self.store.get_events_as_list(
+                await self.store.get_recent_membership_event_ids_in_room(
+                    room_id, limit=1000
+                )
+            )
+            previous_domains = {
+                domain
+                for ev in member_events
+                if isinstance(domain := ev.content.get("domain"), str)
+            } - set(likely_domains)
+            if previous_domains:
+                logger.info(
+                    "_maybe_backfill_inner: no current host in %s could backfill, "
+                    "trying servers previously in the room: %s",
+                    room_id,
+                    shortstr(previous_domains),
+                )
+                return await try_backfill(sorted(previous_domains))
 
         return False
 

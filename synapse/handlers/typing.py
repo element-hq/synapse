@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Iterable
 import attr
 
 from synapse.api.constants import EduTypes
-from synapse.api.errors import AuthError, ShadowBanError, SynapseError
+from synapse.api.errors import AuthError, NotFoundError, ShadowBanError, SynapseError
 from synapse.appservice import ApplicationService
 from synapse.metrics.background_process_metrics import (
     wrap_as_background_process,
@@ -527,8 +527,21 @@ class TypingNotificationEventSource(EventSource[int, JsonMapping]):
         #
         self.get_typing_handler = hs.get_typing_handler
 
-    def _make_event_for(self, room_id: str) -> JsonMapping:
+    async def _make_event_for(
+        self, room_id: str, for_user: UserID | None = None
+    ) -> JsonMapping:
         typing = self.get_typing_handler()._room_typing[room_id]
+        if for_user is not None and for_user.to_string() in typing:
+            # MSC4430: in a member key room the client knows its own member by
+            # key, so it cannot tell that a user ID in here is itself, and
+            # would show its own typing back to itself. Leave it out: no client
+            # has a use for its own typing notification.
+            try:
+                room_version = await self._main_store.get_room_version(room_id)
+            except NotFoundError:
+                room_version = None
+            if room_version is not None and room_version.msc4430_member_keys:
+                typing = typing - {for_user.to_string()}
         return {
             "type": EduTypes.TYPING,
             "room_id": room_id,
@@ -571,7 +584,7 @@ class TypingNotificationEventSource(EventSource[int, JsonMapping]):
                 if not await service.is_interested_in_room(room_id, self._main_store):
                     continue
 
-                events.append(self._make_event_for(room_id))
+                events.append(await self._make_event_for(room_id))
 
             return events, latest_room_serial
 
@@ -604,7 +617,7 @@ class TypingNotificationEventSource(EventSource[int, JsonMapping]):
                 ):
                     continue
 
-                events.append(self._make_event_for(room_id))
+                events.append(await self._make_event_for(room_id, for_user=user))
 
             return events, handler._latest_room_serial
 

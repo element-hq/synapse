@@ -29,8 +29,8 @@ SIGN INTO 3x ELEMENT-WEB FROM https://github.com/element-hq/element-web/pull/355
 USING CREDENTIALS FROM ABOVE COMMAND
 
 demo/msc4430/inspect.sh           # the "before" picture
-demo/msc4430/03-move-account.sh   # move Alice's member key to her second server
-demo/msc4430/04-rejoin.sh         # join again from there, with the same key
+demo/msc4430/03-move-account.sh   # move Alice's member keys (every room) to her second server
+demo/msc4430/04-rejoin.sh         # join each room again from there, with the same keys
 demo/msc4430/inspect.sh           # the "after" picture
 
 demo/stop.sh
@@ -76,13 +76,37 @@ Three things change when the move completes, and nothing else does:
 
 ## Honest caveats, worth saying out loud while demoing
 
-* **The old server could just keep the key.** `03-move-account.sh` deletes it as a
-  courtesy; nothing enforces that, and the old server could carry on sending
-  events as Alice forever. Fixing that needs key revocation, which this MSC does
-  not have (see its Account Portability appendix).
+* **The old server could just keep the keys.** `04-rejoin.sh` deletes them at the
+  end as a courtesy; nothing enforces that, and the old server could carry on
+  sending events as Alice forever. Fixing that needs key revocation, which this
+  MSC does not have (see its Account Portability appendix). Nor can it delete
+  them any earlier: a server is in a member key room exactly when it holds a key
+  there, so deleting them before the destination has joined leaves a room nobody
+  else is in with no server to serve the join (`03-move-account.sh` copies for
+  that reason).
 * **Encryption breaks.** Cross-signing and one-time-key signatures are made over
   a user ID, which is exactly what just changed. The demo room is unencrypted on
   purpose.
+* **The old server is never told.** Once the room's state says Alice's key lives
+  at her second server, nobody routes the room's traffic to her first one, so it
+  cannot learn from the room that she has gone. Left alone it would show her as
+  joined for ever, and a client acting on that mints a fresh key and puts her back
+  in the room as a second member. `04-rejoin.sh` therefore also deletes her
+  local memberships in the moved rooms: a leave only that server knows about.
+  Her first client cannot be told (there is no event to tell it with, and
+  `/sync` has no event-free way of saying "you have left"), so it shows the
+  rooms until it next does a full sync: clear its cache and they are gone.
+* **History has to be pulled across while the old server is still there.** A join
+  hands over the room's state, not its history; that arrives by backfill when
+  someone scrolls back. Any server in the room can serve it, but a room only the
+  old server was in has nobody left to ask once that server deletes its keys, so
+  `04-rejoin.sh` paginates every room before it does. Three server-side changes
+  make that work: backfill is allowed in MSC4242 state-DAG rooms (it had been
+  fenced off); when no current host can backfill, a member key room also tries
+  every domain its membership events have ever claimed (the old server is no
+  longer named in the room's state once the key moves); and a server records the
+  link when a key it holds is claimed by another server, so it treats that
+  server as in the room and serves it.
 * **Do not deactivate the old account** to "finish" the move. Deactivation sends a
   leave event signed with Alice's member key, which forgets the link and undoes
   everything.

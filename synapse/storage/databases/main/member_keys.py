@@ -586,6 +586,28 @@ class MemberKeysWorkerStore(CacheInvalidationWorkerStore):
             for member_key, verified, event_id, key_id in rows
         ]
 
+    async def get_recent_membership_event_ids_in_room(
+        self, room_id: str, limit: int
+    ) -> list[str]:
+        """The IDs of the most recent `limit` membership events we hold in a room,
+        current or not. Their linkage information is the only record of which
+        servers have *ever* been in a member key room: a key that moves servers
+        takes its routing with it, and the server it left names no member any
+        more, though it may still hold the room's history."""
+        rows = await self.db_pool.execute(
+            "get_recent_membership_event_ids_in_room",
+            """
+            SELECT m.event_id FROM room_memberships AS m
+            INNER JOIN events AS e ON e.event_id = m.event_id
+            WHERE m.room_id = ?
+            ORDER BY e.stream_ordering DESC
+            LIMIT ?
+            """,
+            room_id,
+            limit,
+        )
+        return [row[0] for row in rows]
+
     async def get_member_keys_for_domain_in_room(
         self, room_id: str, domain: str, verified_only: bool = False
     ) -> frozenset[str]:
