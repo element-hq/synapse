@@ -770,7 +770,19 @@ class StateSet:
             include_others=bool(self.state_keys_for_other_types),
         )
 
+    def _contains(self, event_type: str, state_key: str) -> bool:
+        """
+        Returns true if and only if the (event_type, state_key) pair is
+        matched by this StateSet.
+        """
+        state_keys = self.state_keys_by_type.get(
+            event_type, self.state_keys_for_other_types
+        )
+        return state_key in state_keys
+
     def __contains__(self, key: Any) -> bool:
+        # Unfortunately we are supposed to handle `Any`, or at least `StateFilter` does.
+
         if not isinstance(key, tuple) or len(key) != 2:
             raise TypeError(
                 f"'in StateSet' requires (str, str) as left operand, not {type(key).__name__}"
@@ -783,10 +795,7 @@ class StateSet:
                 f"'in StateSet' requires (str, str) as left operand, not ({type(event_type).__name__}, {type(state_key).__name__})"
             )
 
-        state_keys = self.state_keys_by_type.get(
-            event_type, self.state_keys_for_other_types
-        )
-        return state_key in state_keys
+        return self._contains(event_type, state_key)
 
     def __bool__(self) -> bool:
         """
@@ -889,6 +898,29 @@ class StateSet:
         but not matched by `other`.
         """
         return self & ~other
+
+    def filter_state(self, state_dict: StateMap[T]) -> MutableStateMap[T]:
+        """Returns the state filtered to only the entries that are matched by this StateSet.
+
+        Args:
+            state: The state map to filter
+
+        Returns:
+            The filtered state map.
+            This is a copy, so it's safe to mutate.
+        """
+        if self == StateSet.ALL:
+            return dict(state_dict)
+
+        filtered_state = {}
+        for k, v in state_dict.items():
+            event_type, state_key = k
+            # Use `_contains` to avoid needless runtime type checking,
+            # since this function is relatively hot
+            if self._contains(event_type, state_key):
+                filtered_state[k] = v
+
+        return filtered_state
 
     def finite_pairs(self) -> list[StateKey]:
         """
