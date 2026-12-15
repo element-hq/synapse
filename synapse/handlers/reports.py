@@ -115,7 +115,7 @@ def is_valid_report_identifier(regarding: str) -> bool:
     if regarding.startswith("$"):
         if len(regarding.encode("utf-8")) > 255:
             return False
-        return bool(_HASH_EVENT_ID_PATTERN.match(regarding)) or EventID.is_valid(
+        return bool(_HASH_EVENT_ID_PATTERN.fullmatch(regarding)) or EventID.is_valid(
             regarding
         )
     if regarding.startswith("!"):

@@ -65,6 +65,12 @@ class SafetyReportRestServlet(RestServlet):
         self.txns = HttpTransactionCache(hs)
         self.reports_handler = hs.get_reports_handler()
 
+    class PostBody(RequestBodyModel):
+        type: StrictStr
+        regarding: StrictStr
+        harm: StrictStr
+        description: StrictStr | None = None
+
     async def on_POST(
         self, request: SynapseRequest, txn_id: str
     ) -> tuple[int, JsonDict]:
@@ -77,48 +83,25 @@ class SafetyReportRestServlet(RestServlet):
     async def _do_report(
         self, request: SynapseRequest, requester: Requester
     ) -> tuple[int, JsonDict]:
-        body = parse_json_object_from_request(request)
+        try:
+            body = parse_and_validate_json_object_from_request(request, self.PostBody)
+        except SynapseError as e:
+            # This endpoint reports every missing or wrongly-typed field as
+            # M_BAD_JSON, whereas the generic helper uses M_MISSING_PARAM when
+            # exactly one required field is absent.
+            if e.errcode == Codes.MISSING_PARAM:
+                raise SynapseError(e.code, e.msg, Codes.BAD_JSON) from e
+            raise
 
-        report_type = body.get("type")
-        if not isinstance(report_type, str):
-            raise SynapseError(
-                HTTPStatus.BAD_REQUEST,
-                "Param 'type' is required and must be a string",
-                Codes.BAD_JSON,
-            )
-        if report_type != "complaint":
+        if body.type != "complaint":
             raise SynapseError(
                 HTTPStatus.BAD_REQUEST,
                 "Unknown report type",
                 Codes.INVALID_PARAM,
             )
 
-        regarding = body.get("regarding")
-        if not isinstance(regarding, str):
-            raise SynapseError(
-                HTTPStatus.BAD_REQUEST,
-                "Param 'regarding' is required and must be a string",
-                Codes.BAD_JSON,
-            )
-
-        harm = body.get("harm")
-        if not isinstance(harm, str):
-            raise SynapseError(
-                HTTPStatus.BAD_REQUEST,
-                "Param 'harm' is required and must be a string",
-                Codes.BAD_JSON,
-            )
-
-        description = body.get("description")
-        if description is not None and not isinstance(description, str):
-            raise SynapseError(
-                HTTPStatus.BAD_REQUEST,
-                "Param 'description' must be a string",
-                Codes.BAD_JSON,
-            )
-
         report_id = await self.reports_handler.report_safety_complaint(
-            requester, regarding, harm, description
+            requester, body.regarding, body.harm, body.description
         )
 
         return 200, {"report_id": str(report_id)}
