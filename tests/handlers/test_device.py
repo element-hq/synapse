@@ -50,6 +50,7 @@ from synapse.storage.databases.main.appservice import _make_exclusive_regex
 from synapse.types import (
     JsonDict,
     StateMap,
+    StrCollection,
     UserID,
     create_requester,
     get_domain_from_id,
@@ -625,6 +626,102 @@ class DehydrationTestCase(unittest.HomeserverTestCase):
         self.assertEqual(len(res.events), 2)
         self.assertEqual(res.events[0]["content"]["body"], "foo_10")
         self.assertEqual(res.events[1]["content"]["body"], "foo_11")
+
+    def _store_dehydrated_device_recording_announcements(
+        self, user_id: str, device_id: str
+    ) -> list[bool]:
+        """Store a dehydrated device and record each device list update sent for it.
+
+        Args:
+            user_id: the user to store the dehydrated device for
+            device_id: the ID of the dehydrated device
+
+        Returns:
+            One entry per device list update sent for the device, True if the
+            device's keys were already stored when the update was sent.
+        """
+        keys_stored_when_announced: list[bool] = []
+        notify_device_update = self.handler.notify_device_update
+
+        async def recording_notify_device_update(
+            notified_user_id: str, device_ids: StrCollection
+        ) -> None:
+            if device_id in device_ids:
+                keys = await self.store.get_e2e_device_keys_for_cs_api(
+                    [(notified_user_id, device_id)]
+                )
+                keys_stored_when_announced.append(
+                    device_id in keys.get(notified_user_id, {})
+                )
+            await notify_device_update(notified_user_id, device_ids)
+
+        with patch.object(
+            self.handler, "notify_device_update", recording_notify_device_update
+        ):
+            self.get_success(
+                self.handler.store_dehydrated_device(
+                    user_id=user_id,
+                    device_id=device_id,
+                    device_data={"device_data": {"foo": "bar"}},
+                    initial_device_display_name="dehydrated device",
+                    keys_for_device={
+                        "device_keys": {
+                            "user_id": user_id,
+                            "device_id": device_id,
+                            "algorithms": ["m.olm.v1.curve25519-aes-sha2"],
+                            "keys": {},
+                        }
+                    },
+                )
+            )
+
+        return keys_stored_when_announced
+
+    @unittest.override_config({"experimental_features": {"msc3814_enabled": True}})
+    def test_new_dehydrated_device_announced_after_keys_stored(self) -> None:
+        """A new dehydrated device is announced once, after its keys are stored."""
+        user_id = "@boris:server"
+        self.get_success(self.store.register_user(user_id, "foobar"))
+
+        announcements = self._store_dehydrated_device_recording_announcements(
+            user_id, "DEHYDRATED"
+        )
+
+        self.assertEqual(announcements, [True])
+
+    @unittest.override_config({"experimental_features": {"msc3814_enabled": True}})
+    def test_replacement_dehydrated_device_announced_after_keys_stored(self) -> None:
+        """A dehydrated device that replaces an old one is announced once, after its
+        keys are stored.
+        """
+        user_id = "@boris:server"
+        self.get_success(self.store.register_user(user_id, "foobar"))
+        self._store_dehydrated_device_recording_announcements(user_id, "OLD")
+
+        announcements = self._store_dehydrated_device_recording_announcements(
+            user_id, "NEW"
+        )
+
+        self.assertEqual(announcements, [True])
+
+    @unittest.override_config(
+        {
+            "experimental_features": {"msc3814_enabled": True},
+            "dont_notify_new_devices_for": ["@boris:server"],
+        }
+    )
+    def test_dehydrated_device_announced_when_user_excluded(self) -> None:
+        """A dehydrated device is announced after its keys are stored, even for users
+        listed in `dont_notify_new_devices_for`.
+        """
+        user_id = "@boris:server"
+        self.get_success(self.store.register_user(user_id, "foobar"))
+
+        announcements = self._store_dehydrated_device_recording_announcements(
+            user_id, "DEHYDRATED"
+        )
+
+        self.assertEqual(announcements, [True])
 
 
 @patch("synapse.crypto.keyring.Keyring.process_request", AsyncMock(return_value=None))
