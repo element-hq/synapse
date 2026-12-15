@@ -50,7 +50,12 @@
 //! If `COMMIT` or `ROLLBACK` fails with a server error, such as a serialization
 //! failure, Postgres has ended the transaction and the connection stays usable.
 //! After any other failure the session state is unknown, so the connection
-//! drops its client.
+//! closes its client.
+//!
+//! ## Pooling
+//!
+//! A [`Connection`] wraps a client checked out of a [`super::pool::Pool`], and
+//! hands it back when closed or dropped, unless a transaction is open.
 //!
 //! ## One cursor at a time
 //!
@@ -89,6 +94,7 @@ use crate::database::postgres::{
     cursor_state::{CursorQueryState, PgRowStream},
     errors::{pg_err_to_py, InterfaceError},
     helpers::BlockingPostgres,
+    pool::PooledClient,
     value::{pg_row_to_py, PgValue},
 };
 
@@ -123,7 +129,7 @@ pub struct Connection {
 struct ConnInner {
     /// `None` once the connection has been closed, either by `close` or after
     /// a failure that leaves the session state unknown.
-    client: Option<Client>,
+    client: Option<PooledClient>,
     /// The current state of the transaction.
     txn_state: TransactionState,
     /// If false, runs statements outside of transactions.
@@ -137,7 +143,7 @@ struct ConnInner {
 }
 
 impl ConnInner {
-    fn new(client: Option<Client>) -> Self {
+    fn new(client: Option<PooledClient>) -> Self {
         Self {
             client,
             txn_state: TransactionState::Idle,
@@ -151,16 +157,36 @@ impl ConnInner {
     /// The live client, or an error if the connection has been closed.
     fn client(&self) -> PyResult<&Client> {
         self.client
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| InterfaceError::new_err("connection already closed"))
     }
 
-    /// Drop the client, closing the socket, and the result set with it.
-    fn close(&mut self) {
-        self.client = None;
+    /// Give up the client, and forget the transaction and the result set.
+    ///
+    /// With `reuse`, the client goes back to the pool. Otherwise it is closed,
+    /// and the server rolls back any transaction. An unread result set is
+    /// dropped, and the client reads and discards the rest of it.
+    fn close(&mut self, reuse: bool) {
+        let client = self.client.take();
+
+        // Drop the result set before the client goes back. Until its row
+        // stream is dropped, the client waits for it to be read, and the next
+        // holder's statements would wait behind it.
         self.txn_state = TransactionState::Idle;
         self.state = CursorQueryState::default();
         self.owner = None;
+
+        if let Some(client) = client {
+            if !reuse {
+                // Detach it from the pool, so the pool can open a replacement.
+                drop(PooledClient::take(client));
+            }
+        }
+    }
+
+    /// Close, handing the client back unless a transaction is open or aborted.
+    fn release(&mut self) {
+        self.close(self.txn_state == TransactionState::Idle);
     }
 
     /// Run `f` on the result set, setting `aborted` if `f` fails while a row
@@ -197,9 +223,17 @@ impl ConnInner {
     }
 }
 
+impl Drop for ConnInner {
+    /// Hand the client back once the connection and all its cursors are gone.
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 impl Connection {
-    /// Wrap a client whose connection task runs on `handle`'s runtime.
-    pub fn new(client: Client, handle: Handle) -> Self {
+    /// Wrap a client checked out of a pool, whose connection task runs on
+    /// `handle`'s runtime.
+    pub fn new(client: PooledClient, handle: Handle) -> Self {
         Self {
             inner: Arc::new(Mutex::new(ConnInner::new(Some(client)))),
             handle,
@@ -216,7 +250,7 @@ impl Connection {
         match self.inner.try_lock() {
             Ok(guard) => Ok(guard),
             Err(TryLockError::Poisoned(poisoned)) => {
-                poisoned.into_inner().close();
+                poisoned.into_inner().close(false);
                 self.inner.clear_poison();
                 Err(InterfaceError::new_err("connection mutex poisoned"))
             }
@@ -442,7 +476,7 @@ impl ConnInner {
                 } else {
                     // Close the connection as the connection is in an unknown
                     // state.
-                    self.close();
+                    self.close(false);
                 }
                 // Report the error that turned this into a `ROLLBACK`. A
                 // failed drain, for example from a closed socket, is often why
@@ -476,10 +510,11 @@ impl Connection {
         self.end_txn(py, false)
     }
 
-    /// Close the connection. The server rolls back any open transaction.
-    /// Closing an already closed connection is fine.
+    /// Close the connection, handing it back to the pool. Inside a transaction
+    /// the pool's connection is closed instead, and the server rolls the
+    /// transaction back. Closing an already closed connection is fine.
     fn close(&self) -> PyResult<()> {
-        self.lock()?.close();
+        self.lock()?.release();
         Ok(())
     }
 

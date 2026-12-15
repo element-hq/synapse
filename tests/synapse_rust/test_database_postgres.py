@@ -57,6 +57,30 @@ def make_dsn(args: dict[str, Any]) -> str:
     )
 
 
+def pooled_pid(conn: postgres.Connection) -> int:
+    """The process ID of the server backend for `conn`. Commits, so that the
+    connection can go back to its pool."""
+    cur = conn.cursor()
+    cur.execute("SELECT pg_backend_pid()")
+    row = cur.fetch_one()
+    assert row is not None
+    conn.commit()
+    return row[0]
+
+
+def wait_until_gone(observer: postgres.Connection, pid: int) -> None:
+    """Wait, for up to ten seconds, until the server backend `pid` has exited."""
+    deadline = time.monotonic() + 10
+    while True:
+        cur = observer.cursor()
+        cur.execute("SELECT 1 FROM pg_stat_activity WHERE pid = $1", [pid])
+        if not cur.fetch_all():
+            return
+        if time.monotonic() > deadline:
+            raise AssertionError(f"backend {pid} is still running")
+        time.sleep(0.01)
+
+
 class PostgresConnectionTestCase(HomeserverTestCase):
     """Tests the Rust Postgres `Connection` and `Cursor` against a real server.
 
@@ -796,6 +820,101 @@ class PostgresConnectionTestCase(HomeserverTestCase):
         with self.assertRaisesRegex(postgres.InterfaceError, CLOSED):
             self.conn.commit()
         self.assertEqual(self.committed_ids(), [])
+
+    def make_pool(self, max_size: int = 1) -> postgres.ConnectionPool:
+        """A pool on the test database, closed at the end of the test."""
+        pool = postgres.ConnectionPool(self.runtime, make_dsn(self.db_args), max_size)
+        self.addCleanup(pool.close_idle)
+        return pool
+
+    def test_pool_reuses_a_returned_connection(self) -> None:
+        """`close` hands a connection back to its pool, and the next checkout
+        gets it. Settings such as autocommit don't carry over."""
+        pool = self.make_pool()
+        conn = pool.acquire()
+        pid = pooled_pid(conn)
+        conn.set_autocommit(True)
+        conn.close()
+
+        conn = pool.acquire()
+        self.assertEqual(pooled_pid(conn), pid)
+        conn.cursor().execute("INSERT INTO t VALUES (1)")
+        conn.rollback()
+        self.assertEqual(self.committed_ids(), [])
+
+        # So does dropping it, and all its cursors.
+        cur = conn.cursor()
+        del conn, cur
+        self.assertEqual(pooled_pid(pool.acquire()), pid)
+
+    def test_pool_closes_a_connection_in_a_transaction(self) -> None:
+        """A connection handed back inside a transaction, open or aborted, is
+        closed, and the server rolls the transaction back."""
+        pool = self.make_pool()
+        conn = pool.acquire()
+        pid = pooled_pid(conn)
+        conn.cursor().execute("INSERT INTO t VALUES (1)")
+        conn.close()
+
+        conn = pool.acquire()
+        new_pid = pooled_pid(conn)
+        self.assertNotEqual(new_pid, pid)
+        # This waits for the old transaction to end, and only succeeds if it
+        # rolled back.
+        self.observer.cursor().execute("INSERT INTO t VALUES (1)")
+        self.assertEqual(self.committed_ids(), [1])
+
+        with self.assertRaises(postgres.DatabaseError):
+            conn.cursor().execute("SELECT 1 / 0")
+        conn.close()
+        self.assertNotEqual(pooled_pid(pool.acquire()), new_pid)
+
+    def test_pool_waits_for_a_free_connection(self) -> None:
+        """When every connection is checked out, `acquire` waits for one to be
+        handed back, without holding the GIL."""
+        pool = self.make_pool()
+        conn = pool.acquire()
+        pid = pooled_pid(conn)
+
+        pids: list[int] = []
+        waiter = threading.Thread(
+            target=lambda: pids.append(pooled_pid(pool.acquire()))
+        )
+        waiter.start()
+        waiter.join(0.1)
+        self.assertTrue(waiter.is_alive())
+
+        conn.close()
+        waiter.join(10)
+        self.assertEqual(pids, [pid])
+
+    def test_pool_close_idle(self) -> None:
+        """`close_idle` closes the idle connections, and the pool stays open. A
+        connection that was checked out comes back as usual."""
+        pool = self.make_pool(max_size=2)
+        idle = pool.acquire()
+        idle_pid = pooled_pid(idle)
+        busy = pool.acquire()
+        busy_pid = pooled_pid(busy)
+        idle.close()
+
+        pool.close_idle()
+        wait_until_gone(self.observer, idle_pid)
+
+        busy.close()
+        self.assertEqual(pooled_pid(pool.acquire()), busy_pid)
+
+    def test_pool_connect_errors(self) -> None:
+        """A pool raises for a DSN it can't use when built, and for a server it
+        can't reach when a checkout opens a connection."""
+        with self.assertRaisesRegex(postgres.InterfaceError, "Failed to parse DSN"):
+            postgres.ConnectionPool(self.runtime, "this is not a dsn", 1)
+
+        pool = postgres.ConnectionPool(
+            self.runtime, "host=/nonexistent user=synapse", 1
+        )
+        with self.assertRaises(postgres.DatabaseError):
+            pool.acquire()
 
     def backend_pid(self) -> int:
         """The process ID of the server backend for `self.conn`."""
