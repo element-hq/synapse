@@ -25,6 +25,7 @@ from synapse.handlers.sliding_sync import room_lists
 from synapse.rest.client import login, room, sync
 from synapse.server import HomeServer
 from synapse.storage.databases.main.sliding_sync import CONNECTION_EXPIRY
+from synapse.types import RoomStreamToken, SlidingSyncStreamToken, StreamKeyType
 from synapse.util.clock import Clock
 
 from tests.rest.client.sliding_sync.test_sliding_sync import (
@@ -533,5 +534,50 @@ class SlidingSyncConnectionTrackingTestCase(SlidingSyncBase):
         }
 
         channel = self.make_sync_request(sync_body, since=pos, tok=user1_tok)
+        self.assertEqual(channel.code, 400, channel.json_body)
+        self.assertEqual(channel.json_body["errcode"], Codes.UNKNOWN_POS)
+
+    def test_future_pos(self) -> None:
+        """
+        Test that a `pos` with a stream token from the future (i.e. ahead of
+        anything the server has handed out) is rejected with `M_UNKNOWN_POS`.
+        """
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+        user2_id = self.register_user("user2", "pass")
+        user2_tok = self.login(user2_id, "pass")
+
+        room_id1 = self.helper.create_room_as(user2_id, tok=user2_tok)
+        self.helper.join(room_id1, user1_id, tok=user1_tok)
+
+        sync_body = {
+            "lists": {
+                "foo-list": {
+                    "range": [0, 1],
+                    "required_state": {},
+                    "timeline_limit": 1,
+                }
+            }
+        }
+        _, from_token = self.do_sync(sync_body, tok=user1_tok)
+
+        # Move the events stream position of the `pos` far into the future
+        sliding_sync_token = self.get_success(
+            SlidingSyncStreamToken.from_string(self.store, from_token)
+        )
+        future_stream_token = sliding_sync_token.stream_token.copy_and_replace(
+            StreamKeyType.ROOM,
+            RoomStreamToken(
+                stream=sliding_sync_token.stream_token.room_key.stream + 1000
+            ),
+        )
+        future_pos = self.get_success(
+            SlidingSyncStreamToken(
+                stream_token=future_stream_token,
+                connection_position=sliding_sync_token.connection_position,
+            ).to_string(self.store)
+        )
+
+        channel = self.make_sync_request(sync_body, since=future_pos, tok=user1_tok)
         self.assertEqual(channel.code, 400, channel.json_body)
         self.assertEqual(channel.json_body["errcode"], Codes.UNKNOWN_POS)
