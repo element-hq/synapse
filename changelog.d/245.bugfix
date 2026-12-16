@@ -1,1 +1,0 @@
-Fix [GHSA-x5rg-w87j-96q7](https://github.com/element-hq/synapse/security/advisories/GHSA-x5rg-w87j-96q7): remote homeservers can make Synapse sign arbitrary events as its own users.

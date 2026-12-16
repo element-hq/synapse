@@ -1,1 +1,0 @@
-Refactor workerized Docker scripts to use named types like `WorkerType`.

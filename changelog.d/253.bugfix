@@ -1,1 +1,0 @@
-Fix [GHSA-85qm-j8xp-c5c8](https://github.com/element-hq/synapse/security/advisories/GHSA-85qm-j8xp-c5c8): remote homeservers can forge usable invites into any room.

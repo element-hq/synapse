@@ -1,1 +1,0 @@
-Fix [GHSA-gww6-985p-v6q7](https://github.com/element-hq/synapse/security/advisories/GHSA-gww6-985p-v6q7): remote homeservers can forge events from local users in rooms with a third-party invite.

@@ -1,1 +1,0 @@
-Fix [GHSA-5932-7xvf-gh5q](https://github.com/element-hq/synapse/security/advisories/GHSA-5932-7xvf-gh5q): remote homeservers can enable any local user to join any local room.

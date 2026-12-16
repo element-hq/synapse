@@ -1,1 +1,0 @@
-Fix [GHSA-8rmq-64fp-85fp](https://github.com/element-hq/synapse/security/advisories/GHSA-8rmq-64fp-85fp): room authorisation rules can be bypassed over federation.
