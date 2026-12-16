@@ -14,13 +14,28 @@ FROM ghcr.io/astral-sh/uv:python${PYTHON_VERSION}-${DEBIAN_VERSION} AS deps_base
 
     ARG DEBIAN_VERSION
     ARG REDIS_VERSION
+    ARG REDIS_PACKAGE_SIGNING_KEY_FINGERPRINT=7D18B3118601AE8E7164060C1DAFBC586C45B649
 
     # Tell apt to keep downloaded package files, as we're using cache mounts.
     RUN rm -f /etc/apt/apt.conf.d/docker-clean; echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
 
     # The upstream redis-server deb has fewer dynamic libraries than Debian's package which makes it easier to copy later on
+    #
+    # Based on https://redis.io/docs/latest/operate/oss_and_stack/install/install-stack/apt/#install-redis-open-source-on-ubuntu-or-debian-linux-using-apt
+    RUN curl -fsSL https://packages.redis.io/keys/deb -o /tmp/redis_package_signing_key.asc
+    # Check to make sure the key fingerprint is as expected
+    #
+    # `--with-colons` is the machine readable format. The fingerprint is field 10 of the `fpr:` record
+    # In the `awk` command:
+    # - `-F:` sets the field separator to `:`
+    # - `$1 == "fpr"` to only work on the line starting with "fpr"
+    # - `print $10;` to print the 10th field
+    # - `exit` to stop after the first match we find (avoid fingerprints that could come from any sub keys)
+    RUN actual="$(gpg --show-keys --with-colons /tmp/redis_package_signing_key.asc | awk -F: '$1 == "fpr" { print $10; exit }')"; \
+      [ "$actual" = "$REDIS_PACKAGE_SIGNING_KEY_FINGERPRINT" ] || { echo "Redis signing key fingerprint mismatch: expected ${REDIS_PACKAGE_SIGNING_KEY_FINGERPRINT}, got ${actual}" >&2; exit 1; }
+    # Trust the signing key
     RUN \
-      curl -fsSL https://packages.redis.io/keys/deb | gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg && \
+      cat /tmp/redis_package_signing_key.asc | gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg && \
       chmod 644 /usr/share/keyrings/redis-archive-keyring.gpg && \
       echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb ${DEBIAN_VERSION} main" | tee /etc/apt/sources.list.d/redis.list
 
