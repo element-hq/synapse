@@ -1623,12 +1623,7 @@ class FederationHandler:
         event.internal_metadata.out_of_band_membership = True
 
         event.signatures.update(
-            compute_event_signature(
-                room_version,
-                event.get_pdu_json(),
-                self.hs.hostname,
-                self.hs.signing_key,
-            )
+            compute_event_signature(event, self.hs.hostname, self.hs.signing_key)
         )
 
         context = EventContext.for_outlier(self._storage_controllers)
@@ -1694,13 +1689,6 @@ class FederationHandler:
 
         logger.debug("Got response to make_%s: %s", membership, event)
 
-        # We should assert some things.
-        # FIXME: Do this in a nicer way
-        assert event.type == EventTypes.Member
-        assert event.sender == user_id
-        assert event.state_key == user_id
-        assert event.room_id == room_id
-        assert event.content.get("membership") == membership
         return origin, event, room_version
 
     async def on_make_leave_request(

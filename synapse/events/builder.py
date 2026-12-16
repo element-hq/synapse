@@ -36,7 +36,7 @@ from synapse.api.room_versions import (
     EventFormatVersions,
     RoomVersion,
 )
-from synapse.crypto.event_signing import add_hashes_and_signatures
+from synapse.crypto.event_signing import add_hashes, compute_event_signature
 from synapse.event_auth import auth_types_for_event
 from synapse.events import EventBase, make_event_from_dict
 from synapse.state import StateHandler
@@ -421,10 +421,15 @@ def create_local_event_from_event_dict(
 
     event_dict.setdefault("signatures", {})
 
-    add_hashes_and_signatures(room_version, event_dict, hostname, signing_key)
-    return make_event_from_dict(
+    add_hashes(event_dict)
+
+    event = make_event_from_dict(
         event_dict, room_version, internal_metadata_dict=internal_metadata_dict
     )
+    # Sign the parsed event, not `event_dict`. The parsed event is what we check
+    # and send, and it is not guaranteed to read the same as the dict it came from.
+    event.signatures.update(compute_event_signature(event, hostname, signing_key))
+    return event
 
 
 # A counter used when generating new event IDs

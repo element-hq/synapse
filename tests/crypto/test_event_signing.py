@@ -19,6 +19,7 @@
 #
 #
 
+import json
 from typing import TypedDict
 
 from signedjson.key import (
@@ -26,6 +27,7 @@ from signedjson.key import (
     generate_signing_key,
     get_verify_key,
 )
+from signedjson.sign import verify_signed_json
 from signedjson.types import SigningKey
 
 from synapse.api.room_versions import RoomVersions
@@ -34,10 +36,13 @@ from synapse.crypto.event_signing import (
     event_needs_resigning,
     resign_event,
 )
-from synapse.events import EventBase
+from synapse.events import EventBase, make_event_from_dict
+from synapse.events.builder import create_local_event_from_event_dict
+from synapse.events.utils import prune_event
 from synapse.types import JsonDict
 
 from tests import unittest
+from tests.server import get_clock
 from tests.test_utils.event_builders import make_test_event
 
 # Perform these tests using given secret key so we get entirely deterministic
@@ -59,24 +64,30 @@ class EventSigningTestCase(unittest.TestCase):
 
     def test_sign_minimal(self) -> None:
         event_dict = {
-            "event_id": "$0:domain",
+            "room_id": "!x:domain",
+            "sender": "@a:domain",
+            "origin": "domain",
             "origin_server_ts": 1000000,
             "signatures": {},
+            "hashes": {},
             "type": "X",
             "content": {},
+            "prev_events": [],
+            "auth_events": [],
+            "depth": 3,
             "unsigned": {"age_ts": 1000000},
         }
 
         add_hashes_and_signatures(
-            RoomVersions.V1, event_dict, HOSTNAME, self.signing_key
+            RoomVersions.V10, event_dict, HOSTNAME, self.signing_key
         )
 
-        event = make_test_event(event_dict)
+        event = make_test_event(event_dict, RoomVersions.V10)
 
         self.assertTrue(hasattr(event, "hashes"))
         self.assertIn("sha256", event.hashes)
         self.assertEqual(
-            event.hashes["sha256"], "mq4QfPPpC+QsBd6eqfVsmJIEz8uvMSVK0+AU67PLESk"
+            event.hashes["sha256"], "5jM4wQpv6lnBo7CLIghJuHdW+s2CMBJPUOGOC89ncos"
         )
 
         self.assertTrue(hasattr(event, "signatures"))
@@ -84,8 +95,8 @@ class EventSigningTestCase(unittest.TestCase):
         self.assertIn(KEY_NAME, event.signatures["domain"])
         self.assertEqual(
             event.signatures[HOSTNAME][KEY_NAME],
-            "18rGIkd4JJXxw9m+1j3BtN+TmqmLip4VHvFbyXLngpB"
-            "LXOqbxlQViQABRzep2cODQ2aa5FnFgz+Llt2P03WiAw",
+            "KxwGjPSDEtvnFgU00fwFz+l6d2pJM6XBIaMEn81SXPT"
+            "Rl16AqLAYqfIReFGZlHi5KLjAWbOoMszkwsQma+lYAg",
         )
 
     def test_sign_message(self) -> None:
@@ -96,6 +107,9 @@ class EventSigningTestCase(unittest.TestCase):
             "type": "m.room.message",
             "room_id": "!r:domain",
             "sender": "@u:domain",
+            "auth_events": [],
+            "prev_events": [],
+            "depth": 1,
             "signatures": {},
             "unsigned": {"age_ts": 1000000},
         }
@@ -109,7 +123,7 @@ class EventSigningTestCase(unittest.TestCase):
         self.assertTrue(hasattr(event, "hashes"))
         self.assertIn("sha256", event.hashes)
         self.assertEqual(
-            event.hashes["sha256"], "rDCeYBepPlI891h/RkI2/Lkf9bt7u0TxFku4tMs7WKk"
+            event.hashes["sha256"], "jVNNaBLCtFM2ikpuaBzsFnuyY8WLXVSCFMTOI9lcLdo"
         )
 
         self.assertTrue(hasattr(event, "signatures"))
@@ -117,9 +131,115 @@ class EventSigningTestCase(unittest.TestCase):
         self.assertIn(KEY_NAME, event.signatures["domain"])
         self.assertEqual(
             event.signatures[HOSTNAME][KEY_NAME],
-            "Ay4aj2b5oJ1k8INYZ9n3KnszCflM0emwcmQQ7vxpbdc"
-            "Sv9bkJxIZdWX1IJllcZLq89+D3sSabE+vqPtZs9akDw",
+            "zP3yoLnpimmZ3ugPpFRHuAu5ebafDIe08/IJsNUqlA6"
+            "eGqFGbK0il2QN0WdV8NVwW2GnAmDZ3X+GP2+cTiFgAA",
         )
+
+    def test_sign_with_second_key_keeps_first_signature(self) -> None:
+        event_dict: JsonDict = {
+            "type": "m.room.message",
+            "sender": "@u:domain",
+            "room_id": "!r:domain",
+            "content": {"body": "Here is the message content"},
+            "auth_events": [],
+            "prev_events": [],
+            "depth": 1,
+            "origin_server_ts": 1000000,
+            "signatures": {},
+            "unsigned": {"age_ts": 1000000},
+        }
+        signing_key_2 = generate_signing_key("2")
+
+        add_hashes_and_signatures(
+            RoomVersions.V10, event_dict, HOSTNAME, self.signing_key
+        )
+        add_hashes_and_signatures(RoomVersions.V10, event_dict, HOSTNAME, signing_key_2)
+
+        self.assertEqual(
+            set(event_dict["signatures"][HOSTNAME]), {KEY_NAME, "ed25519:2"}
+        )
+        event = make_event_from_dict(event_dict, RoomVersions.V10)
+        redacted = prune_event(event).get_pdu_json()
+        redacted.pop("unsigned", None)
+        verify_signed_json(redacted, HOSTNAME, get_verify_key(self.signing_key))
+        verify_signed_json(redacted, HOSTNAME, get_verify_key(signing_key_2))
+
+    def test_local_event_is_signed_as_built(self) -> None:
+        """The signature on a locally created event is over the event that is
+        returned, even if the dict it was made from can be read as another event.
+        """
+        other_event = {
+            "type": "m.room.power_levels",
+            "state_key": "",
+            "sender": "@admin:domain",
+            "room_id": "!x:domain",
+            "content": {"users": {"@mallory:evil": 100}},
+            "auth_events": [],
+            "prev_events": [],
+            "depth": 2,
+            "origin_server_ts": 1000000,
+        }
+        event_dict: JsonDict = {
+            # `serde_json` reads a map that starts with this key as the JSON in
+            # its value.
+            "$serde_json::private::RawValue": json.dumps(other_event),
+            "type": "m.room.member",
+            "state_key": "@user:domain",
+            "sender": "@user:domain",
+            "room_id": "!x:domain",
+            "content": {"membership": "join"},
+            "auth_events": [],
+            "prev_events": [],
+            "depth": 2,
+        }
+
+        event = create_local_event_from_event_dict(
+            get_clock()[1],
+            HOSTNAME,
+            self.signing_key,
+            RoomVersions.V10,
+            event_dict,
+        )
+
+        self.assertEqual(event.type, "m.room.member")
+        redacted = prune_event(event).get_pdu_json()
+        redacted.pop("unsigned", None)
+        self.assertEqual(redacted["type"], "m.room.member")
+        # Raises if the signature is over anything else.
+        verify_signed_json(redacted, HOSTNAME, get_verify_key(self.signing_key))
+
+    def test_local_event_is_signed_as_built_with_nested_raw_value(self) -> None:
+        """Tests that a `$serde_json::private::RawValue` key inside `content`
+        cannot cause a locally created event to be signed with different
+        `content` than the parsed event holds.
+        """
+        event_dict: JsonDict = {
+            "type": "m.room.member",
+            "state_key": "@user:domain",
+            "sender": "@user:domain",
+            "room_id": "!x:domain",
+            "content": {
+                "$serde_json::private::RawValue": json.dumps({"membership": "join"}),
+                "membership": "leave",
+            },
+            "auth_events": [],
+            "prev_events": [],
+            "depth": 2,
+        }
+
+        event = create_local_event_from_event_dict(
+            get_clock()[1],
+            HOSTNAME,
+            self.signing_key,
+            RoomVersions.V10,
+            event_dict,
+        )
+
+        self.assertEqual(event.content["membership"], "leave")
+        redacted = prune_event(event).get_pdu_json()
+        redacted.pop("unsigned", None)
+        self.assertEqual(redacted["content"], {"membership": "leave"})
+        verify_signed_json(redacted, HOSTNAME, get_verify_key(self.signing_key))
 
 
 class EventResigningTestCase(unittest.TestCase):
@@ -136,6 +256,9 @@ class EventResigningTestCase(unittest.TestCase):
             "type": "m.room.message",
             "room_id": "!r:" + HOSTNAME,
             "sender": "@u:" + HOSTNAME,
+            "auth_events": [],
+            "prev_events": [],
+            "depth": 1,
             "signatures": {},
             "unsigned": {"age_ts": 1000000},
         }
@@ -169,6 +292,9 @@ class EventResigningTestCase(unittest.TestCase):
             "type": "m.room.message",
             "room_id": "!r:" + HOSTNAME,
             "sender": "@u:" + HOSTNAME,
+            "auth_events": [],
+            "prev_events": [],
+            "depth": 1,
             "signatures": {},
             "unsigned": {"age_ts": 1000000},
         }

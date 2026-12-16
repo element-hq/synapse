@@ -1239,12 +1239,7 @@ class FederationServer(FederationBase):
                 )
 
             event.signatures.update(
-                compute_event_signature(
-                    room_version,
-                    event.get_pdu_json(),
-                    self.hs.hostname,
-                    self.hs.signing_key,
-                )
+                compute_event_signature(event, self.hs.hostname, self.hs.signing_key)
             )
 
         try:

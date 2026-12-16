@@ -538,10 +538,3 @@ def redact_event(event: Event) -> Event:
     """Returns a pruned version of the given event, which removes all keys we
     don't know about or think could potentially be dodgy.
     """
-
-def redact_event_dict(room_version: RoomVersion, event_dict: JsonMapping) -> JsonDict:
-    """Returns a pruned version of the given event dict, which removes all keys
-    we don't know about or think could potentially be dodgy.
-
-    Returns the redacted event as a dict.
-    """

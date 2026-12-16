@@ -31,7 +31,6 @@ class FederationBaseTestCase(unittest.HomeserverTestCase):
         """Ensure that event JSON signed using a banned server_signing_key fails verification."""
         event_dict = {
             "content": {"body": "Here is the message content"},
-            "event_id": "$0:domain",
             "origin_server_ts": 1000000,
             "type": "m.room.message",
             "room_id": "!r:domain",
@@ -49,7 +48,9 @@ class FederationBaseTestCase(unittest.HomeserverTestCase):
             self.hs.config.server.server_name,
             self.hs.signing_key,
         )
-        event = make_event_from_dict(event_dict)
+        event = make_event_from_dict(
+            event_dict, self.hs.config.server.default_room_version
+        )
         fs = self.hs.get_federation_server()
 
         # Ensure the signatures check out normally

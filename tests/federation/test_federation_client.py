@@ -25,6 +25,7 @@ import twisted.web.client
 from twisted.internet import defer
 from twisted.internet.testing import MemoryReactor
 
+from synapse.api.room_versions import RoomVersions
 from synapse.events import EventBase
 from synapse.rest import admin
 from synapse.rest.client import login, room
@@ -33,7 +34,7 @@ from synapse.util.clock import Clock
 
 from tests.test_utils import FakeResponse, event_injection
 from tests.test_utils.event_builders import make_test_pdu_event
-from tests.unittest import FederatingHomeserverTestCase
+from tests.unittest import FederatingHomeserverTestCase, HomeserverTestCase
 
 
 class FederationClientTest(FederatingHomeserverTestCase):
@@ -336,3 +337,70 @@ class FederationClientTest(FederatingHomeserverTestCase):
         # This is 2 because it failed once from `self.OTHER_SERVER_NAME` and the
         # other from "yet.another.server"
         self.assertEqual(backfill_num_attempts, 2)
+
+
+class MakeMembershipEventTestCase(HomeserverTestCase):
+    def test_only_allowed_template_fields_are_kept(self) -> None:
+        """Fields of the template that the resident server has no say in are
+        dropped or replaced by our own values."""
+        room_id = "!room:remote1"
+        user_id = "@alice:test"
+        template = {
+            "type": "m.room.member",
+            "room_id": room_id,
+            "sender": user_id,
+            "state_key": user_id,
+            "content": {
+                "membership": "join",
+                "join_authorised_via_users_server": "@bob:remote1",
+                "displayname": "Mallory",
+                "reason": "chosen by the resident server",
+            },
+            "auth_events": ["$auth"],
+            "prev_events": ["$prev"],
+            "depth": 10,
+            "origin": "remote1",
+            "origin_server_ts": 1234,
+            "unsigned": {"chosen_by": "remote1"},
+            "hashes": {"sha1": "abcd"},
+            "signatures": {"remote1": {"ed25519:a": "abcd"}},
+            "extra_field": "chosen by the resident server",
+        }
+
+        federation_client = self.hs.get_federation_client()
+        federation_client.transport_layer.make_membership_event = mock.AsyncMock(  # type: ignore[method-assign]
+            return_value={
+                "room_version": RoomVersions.V10.identifier,
+                "event": template,
+            }
+        )
+
+        _, event, _ = self.get_success(
+            federation_client.make_membership_event(
+                ["remote1"],
+                room_id,
+                user_id,
+                "join",
+                {"membership": "join", "displayname": "Alice"},
+                params=None,
+            )
+        )
+
+        pdu = event.get_pdu_json()
+        self.assertEqual(
+            pdu["content"],
+            {
+                "membership": "join",
+                "displayname": "Alice",
+                "join_authorised_via_users_server": "@bob:remote1",
+            },
+        )
+        self.assertNotIn("origin", pdu)
+        self.assertNotIn("extra_field", pdu)
+        self.assertEqual(event.origin_server_ts, self.clock.time_msec())
+        self.assertNotIn("chosen_by", pdu["unsigned"])
+        self.assertEqual(list(pdu["hashes"]), ["sha256"])
+        self.assertEqual(list(pdu["signatures"]), ["test"])
+        self.assertEqual(pdu["auth_events"], ["$auth"])
+        self.assertEqual(pdu["prev_events"], ["$prev"])
+        self.assertEqual(pdu["depth"], 10)

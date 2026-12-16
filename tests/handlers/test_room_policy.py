@@ -113,8 +113,7 @@ class RoomPolicyTestCase(unittest.FederatingHomeserverTestCase):
             destination: str, pdu: EventBase, timeout: int | None = None
         ) -> JsonDict | None:
             sigs = compute_event_signature(
-                pdu.room_version,
-                pdu.get_dict(),
+                pdu,
                 self.OTHER_SERVER_NAME,
                 self.signing_key,
             )
@@ -133,8 +132,7 @@ class RoomPolicyTestCase(unittest.FederatingHomeserverTestCase):
         ) -> JsonDict | None:
             sk = signedjson.key.generate_signing_key("policy_server")
             sigs = compute_event_signature(
-                pdu.room_version,
-                pdu.get_dict(),
+                pdu,
                 self.OTHER_SERVER_NAME,
                 sk,
             )
@@ -188,8 +186,7 @@ class RoomPolicyTestCase(unittest.FederatingHomeserverTestCase):
         )
         event.signatures.update(
             compute_event_signature(
-                event.room_version,
-                event.get_dict(),
+                event,
                 server_name,
                 non_policyserver_key,
             )
@@ -316,8 +313,7 @@ class RoomPolicyTestCase(unittest.FederatingHomeserverTestCase):
         # We're going to sign the event and check it marks the event as not-spam, without hitting the
         # policy server
         sigs = compute_event_signature(
-            event.room_version,
-            event.get_dict(),
+            event,
             self.OTHER_SERVER_NAME,
             self.signing_key,
         )
