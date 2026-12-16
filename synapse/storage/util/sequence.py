@@ -147,8 +147,6 @@ class PostgresSequenceGenerator(SequenceGenerator):
             txn.close()
             return
 
-        last_value = self.get_max_allocated(txn)
-
         # If we have an associated stream check the stream_positions table.
         max_in_stream_positions: int | None = None
         if stream_name:
@@ -159,6 +157,8 @@ class PostgresSequenceGenerator(SequenceGenerator):
             row = txn.fetchone()
             if row:
                 max_in_stream_positions = row[0]
+
+        last_value = self.get_max_allocated(txn)
 
         if max_stream_id > last_value:
             # The sequence is lagging behind the tables. This is probably due to
