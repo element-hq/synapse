@@ -47,6 +47,22 @@ from synapse.util.threepids import validate_email
 
 T = TypeVar("T")
 
+OpaqueIdentifierStr = Annotated[
+    StrictStr,
+    StringConstraints(
+        pattern=r"^[0-9A-Za-z\-._~]+$",
+        min_length=1,
+        max_length=255,
+    ),
+]
+"""
+The opaque identifier grammar from the Matrix spec:
+
+https://spec.matrix.org/v1.17/appendices/#opaque-identifiers
+> - Identifiers must be entirely composed of the characters [0-9], [A-Z], [a-z], -, ., _, and ~.
+> - Unless otherwise specified, identifiers must be at least one character and at most 255 characters in length
+"""
+
 
 def _none_to_absent(value: T | None) -> T | AbsentType:
     """Map a `None` (from a legacy request body) onto `Absent`."""
@@ -171,9 +187,8 @@ class SlidingSyncBody(RequestBodyModel):
             Only one sliding sync connection is allowed per given conn_id (empty
             or not).
         lists: Sliding window API. A map of list key to list information
-            (:class:`SlidingSyncList`). Max lists: 100. The list keys should be
-            arbitrary strings which the client is using to refer to the list. Keep this
-            small as it needs to be sent a lot. Max length: 64 bytes.
+            (:class:`SlidingSyncList`). Max lists: 100. The list keys are opaque
+            identifiers which the client is using to refer to the list.
         room_subscriptions: Room subscription API. A map of room ID to room subscription
             information. Used to subscribe to a specific room. Sometimes clients know
             exactly which room they want to get information about e.g by following a
@@ -630,10 +645,7 @@ class SlidingSyncBody(RequestBodyModel):
     # whether empty string and absent field should be distinguished),
     # but it's what Synapse has always done and it probably won't cause any problems.
     conn_id: StrictStr = ""
-    lists: dict[
-        Annotated[str, StringConstraints(max_length=64, strict=True)],
-        SlidingSyncList,
-    ] = {}
+    lists: dict[OpaqueIdentifierStr, SlidingSyncList] = {}
     room_subscriptions: dict[StrictStr, RoomSubscription] = {}
     extensions: Extensions = Field(default_factory=Extensions)
 
