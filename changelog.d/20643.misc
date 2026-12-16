@@ -1,0 +1,1 @@
+Batch event lookups for redaction targets and previous state events in `get_events_as_list`, reducing sequential cache/database round trips on `/messages` pages. Contributed by @iva-zhu.
