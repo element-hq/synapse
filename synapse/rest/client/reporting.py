@@ -33,7 +33,9 @@ from synapse.http.servlet import (
     parse_json_object_from_request,
 )
 from synapse.http.site import SynapseRequest
-from synapse.types import JsonDict
+from synapse.logging.opentracing import set_tag
+from synapse.rest.client.transactions import HttpTransactionCache
+from synapse.types import JsonDict, Requester
 from synapse.types.rest import RequestBodyModel
 
 from ._base import client_patterns
@@ -43,6 +45,66 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+class SafetyReportRestServlet(RestServlet):
+    """This endpoint lets clients file a report via the generic reporting API.
+
+    Introduced by MSC4457: https://github.com/matrix-org/matrix-spec-proposals/pull/4457
+    """
+
+    PATTERNS = client_patterns(
+        "/org.matrix.msc4457/safety/report/(?P<txn_id>[^/]*)$",
+        releases=(),
+        unstable=True,
+    )
+
+    def __init__(self, hs: "HomeServer"):
+        super().__init__()
+        self.auth = hs.get_auth()
+        self.txns = HttpTransactionCache(hs)
+        self.reports_handler = hs.get_reports_handler()
+
+    class PostBody(RequestBodyModel):
+        type: StrictStr
+        regarding: StrictStr
+        harm: StrictStr
+        description: StrictStr | None = None
+
+    async def on_POST(
+        self, request: SynapseRequest, txn_id: str
+    ) -> tuple[int, JsonDict]:
+        requester = await self.auth.get_user_by_req(request, allow_guest=True)
+        set_tag("txn_id", txn_id)
+        return await self.txns.fetch_or_execute_request(
+            request, requester, self._do_report, request, requester
+        )
+
+    async def _do_report(
+        self, request: SynapseRequest, requester: Requester
+    ) -> tuple[int, JsonDict]:
+        try:
+            body = parse_and_validate_json_object_from_request(request, self.PostBody)
+        except SynapseError as e:
+            # This endpoint reports every missing or wrongly-typed field as
+            # M_BAD_JSON, whereas the generic helper uses M_MISSING_PARAM when
+            # exactly one required field is absent.
+            if e.errcode == Codes.MISSING_PARAM:
+                raise SynapseError(e.code, e.msg, Codes.BAD_JSON) from e
+            raise
+
+        if body.type != "complaint":
+            raise SynapseError(
+                HTTPStatus.BAD_REQUEST,
+                "Unknown report type",
+                Codes.INVALID_PARAM,
+            )
+
+        report_id = await self.reports_handler.report_safety_complaint(
+            requester, body.regarding, body.harm, body.description
+        )
+
+        return 200, {"report_id": str(report_id)}
 
 
 class ReportEventRestServlet(RestServlet):
@@ -191,6 +253,8 @@ class ReportUserRestServlet(RestServlet):
 
 
 def register_servlets(hs: "HomeServer", http_server: HttpServer) -> None:
+    if hs.config.experimental.msc4457_enabled:
+        SafetyReportRestServlet(hs).register(http_server)
     ReportEventRestServlet(hs).register(http_server)
     ReportRoomRestServlet(hs).register(http_server)
     ReportUserRestServlet(hs).register(http_server)
