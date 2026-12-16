@@ -35,15 +35,15 @@ pub struct Unsigned {
 /// The fields in the unsigned data of an event that are persisted in the
 /// database.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct PersistedUnsignedFields {
+pub(crate) struct PersistedUnsignedFields {
     #[serde(skip_serializing_if = "Option::is_none")]
-    age_ts: Option<Number>,
+    pub(crate) age_ts: Option<Number>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    replaces_state: Option<String>,
+    pub(crate) replaces_state: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    invite_room_state: Option<Vec<serde_json::Value>>,
+    pub(crate) invite_room_state: Option<Vec<serde_json::Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    knock_room_state: Option<Vec<serde_json::Value>>,
+    pub(crate) knock_room_state: Option<Vec<serde_json::Value>>,
 }
 
 /// The inner representation of the unsigned data of an event, which includes
@@ -52,11 +52,11 @@ struct PersistedUnsignedFields {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct UnsignedInner {
     #[serde(flatten)]
-    persisted_fields: PersistedUnsignedFields,
+    pub(crate) persisted_fields: PersistedUnsignedFields,
     #[serde(skip_serializing_if = "Option::is_none")]
-    prev_content: Option<Box<serde_json::Value>>, // We use Box to minimise stack space
+    pub(crate) prev_content: Option<Box<serde_json::Value>>, // We use Box to minimise stack space
     #[serde(skip_serializing_if = "Option::is_none")]
-    prev_sender: Option<String>,
+    pub(crate) prev_sender: Option<String>,
 }
 
 /// The fields that exist on the unsigned data of an event.
@@ -294,6 +294,10 @@ impl Unsigned {
 impl Unsigned {
     /// Get the `age_ts` field, which is used to generate the `age` field when
     /// serializing an event.
+    pub(crate) fn read(&self) -> PyResult<RwLockReadGuard<'_, UnsignedInner>> {
+        self.py_read()
+    }
+
     pub fn age_ts(&self) -> PyResult<Option<Number>> {
         Ok(self.py_read()?.persisted_fields.age_ts.clone())
     }
