@@ -14,7 +14,7 @@
 import logging
 from http import HTTPStatus
 
-from parameterized import parameterized_class
+from parameterized import parameterized, parameterized_class
 
 from twisted.internet.testing import MemoryReactor
 
@@ -441,6 +441,39 @@ class SlidingSyncRoomSubscriptionsTestCase(SlidingSyncBase):
 
         # but 101 are not
         channel = self.make_sync_request(make_sync_body(101), tok=user1_tok)
+        self.assertEqual(channel.code, HTTPStatus.BAD_REQUEST, channel.json_body)
+        self.assertEqual(
+            channel.json_body["errcode"], Codes.INVALID_PARAM, channel.json_body
+        )
+
+    @parameterized.expand(
+        [
+            ("not_sigiled", "room:test"),
+            ("user_id", "@user:test"),
+            ("room_alias", "#alias:test"),
+            ("empty", ""),
+        ]
+    )
+    def test_room_subscriptions_must_be_room_ids(
+        self, _name: str, room_subscription_key: str
+    ) -> None:
+        """
+        Test that requests with room subscriptions keyed by something other than a
+        room ID are rejected.
+        """
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+
+        sync_body = {
+            "room_subscriptions": {
+                room_subscription_key: {
+                    "required_state": {},
+                    "timeline_limit": 1,
+                }
+            },
+        }
+
+        channel = self.make_sync_request(sync_body, tok=user1_tok)
         self.assertEqual(channel.code, HTTPStatus.BAD_REQUEST, channel.json_body)
         self.assertEqual(
             channel.json_body["errcode"], Codes.INVALID_PARAM, channel.json_body
