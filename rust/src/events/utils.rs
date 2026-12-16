@@ -25,7 +25,8 @@ use super::constants::{
     unsigned_field::AGE_TS,
 };
 use crate::{
-    canonical_json::CanonicalizationOptions, events::constants::event_field::PREV_STATE_EVENTS,
+    canonical_json::{to_vec_canonical_value, CanonicalizationOptions},
+    events::constants::event_field::PREV_STATE_EVENTS,
 };
 use crate::{
     events::constants::event_field::M_RELATES_TO,
@@ -78,13 +79,10 @@ pub fn compute_event_reference_hash(
     // We use `CanonicalizationOptions::relaxed()` as we have some events that
     // have already been accepted with int fields outside the valid range. We
     // still want to be able to load them and calculate their event ID.
-    let json = crate::canonical_json::to_string_canonical(
-        &redacted_value_mut,
-        CanonicalizationOptions::relaxed(),
-    )
-    .map_err(|err| anyhow::anyhow!(err))?;
+    let json = to_vec_canonical_value(&redacted_value, CanonicalizationOptions::relaxed())
+        .map_err(|err| anyhow::anyhow!(err))?;
 
-    let hash = Sha256::digest(json.as_bytes());
+    let hash = Sha256::digest(&json);
 
     let base64_alphabet = if room_version.event_format == EventFormatVersions::ROOM_V3 {
         base64::alphabet::STANDARD

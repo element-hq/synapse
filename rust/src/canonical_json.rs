@@ -104,6 +104,24 @@ where
     Ok(vec)
 }
 
+/// Serialize a [`Value`] as a canonical JSON byte vector in a single pass.
+///
+/// Unlike [`to_vec_canonical`], nested objects and arrays are written directly
+/// to the output rather than each being serialized to an intermediate string.
+///
+/// # Errors
+///
+/// Serialization can fail if `value` contains non-integer numbers or integers
+/// out of range when `options` enforces the integer range.
+pub fn to_vec_canonical_value(
+    value: &Value,
+    options: CanonicalizationOptions,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let mut vec = Vec::new();
+    write_canonical_value(&mut vec, value, &options)?;
+    Ok(vec)
+}
+
 /// Serialize the given data structure as a canonical JSON string.
 ///
 /// See the [Canonical
@@ -143,6 +161,87 @@ where
         Ok(MIN_VALID_INTEGER..=MAX_VALID_INTEGER) => Ok(()),
         Ok(_) | Err(_) => Err(serde_json::Error::custom("integer out of range")),
     }
+}
+
+fn write_canonical_bytes<W: Write>(
+    writer: &mut W,
+    bytes: &[u8],
+) -> Result<(), serde_json::Error> {
+    writer.write_all(bytes).map_err(serde_json::Error::io)
+}
+
+fn write_canonical_string<W: Write>(
+    writer: &mut W,
+    value: &str,
+) -> Result<(), serde_json::Error> {
+    let mut serializer = Serializer::with_formatter(writer, CanonicalFormatter);
+    serde::Serializer::serialize_str(&mut serializer, value)
+}
+
+fn write_canonical_value<W: Write>(
+    writer: &mut W,
+    value: &Value,
+    options: &CanonicalizationOptions,
+) -> Result<(), serde_json::Error> {
+    match value {
+        Value::Null => write_canonical_bytes(writer, b"null"),
+        Value::Bool(true) => write_canonical_bytes(writer, b"true"),
+        Value::Bool(false) => write_canonical_bytes(writer, b"false"),
+        Value::Number(number) => {
+            if options.enforce_int_range {
+                match number.as_i64() {
+                    Some(int) => assert_integer_in_range(int)?,
+                    None => return Err(serde_json::Error::custom("integer out of range")),
+                }
+            }
+
+            write_canonical_bytes(writer, number.as_str().as_bytes())
+        }
+        Value::String(string) => write_canonical_string(writer, string),
+        Value::Array(array) => {
+            write_canonical_bytes(writer, b"[")?;
+            for (index, item) in array.iter().enumerate() {
+                if index > 0 {
+                    write_canonical_bytes(writer, b",")?;
+                }
+                write_canonical_value(writer, item, options)?;
+            }
+            write_canonical_bytes(writer, b"]")
+        }
+        Value::Object(map) => {
+            write_canonical_bytes(writer, b"{")?;
+
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+
+            for (index, (key, entry_value)) in entries.into_iter().enumerate() {
+                if index > 0 {
+                    write_canonical_bytes(writer, b",")?;
+                }
+                write_canonical_string(writer, key)?;
+                write_canonical_bytes(writer, b":")?;
+                write_canonical_value(writer, entry_value, options)?;
+            }
+
+            write_canonical_bytes(writer, b"}")
+        }
+    }
+}
+
+/// Converts a value serialized with [`to_string_canonical`] into a [`RawValue`].
+fn to_raw_value<T>(
+    value: &T,
+    options: CanonicalizationOptions,
+) -> Result<Box<RawValue>, serde_json::Error>
+where
+    T: Serialize + ?Sized,
+{
+    let json = to_string_canonical(value, options)?;
+
+    // SAFETY: `to_string_canonical` uses our own JSON serializer, whose output
+    // is always a single well-formed JSON value without leading or trailing
+    // whitespace.
+    Ok(unsafe { RawValue::from_string_unchecked(json) })
 }
 
 /// A JSON formatter that ensures all strings are encoded as per the [Canonical
@@ -539,10 +638,9 @@ where
 
         // We serialize the value canonically, then store it as a `RawValue` in
         // the buffer map.
-        let value_string = to_string_canonical(value, self.options.clone())?;
+        let value = to_raw_value(value, self.options.clone())?;
 
-        self.map
-            .insert(key_string, RawValue::from_string(value_string)?);
+        self.map.insert(key_string, value);
 
         Ok(())
     }
@@ -643,9 +741,9 @@ where
 
         // We serialize the value canonically, then store it as a `RawValue` in
         // the buffer map.
-        let value_string = to_string_canonical(value, self.options.clone())?;
+        let value = to_raw_value(value, self.options.clone())?;
 
-        self.map.insert(key, RawValue::from_string(value_string)?);
+        self.map.insert(key, value);
 
         Ok(())
     }
@@ -763,6 +861,47 @@ mod tests {
         let json_string = to_string_canonical(&test, CanonicalizationOptions::strict()).unwrap();
 
         assert_eq!(json_string, r#"{"a":{"b":1}}"#);
+    }
+
+    #[test]
+    fn canonical_value_matches_generic_serializer() {
+        let test = json!({
+            "z": [
+                1,
+                {"b": [true, null, "a\nb\"c\\d\u{0001}🍻"], "a": {}},
+                -42,
+            ],
+            "a": {"y": 1, "x": 2},
+            "empty_array": [],
+            "empty_object": {},
+            "max": MAX_VALID_INTEGER,
+            "min": MIN_VALID_INTEGER,
+        });
+
+        for options in [
+            CanonicalizationOptions::strict(),
+            CanonicalizationOptions::relaxed(),
+        ] {
+            let expected = to_string_canonical(&test, options.clone()).unwrap();
+            let actual = to_vec_canonical_value(&test, options).unwrap();
+
+            assert_eq!(actual, expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn canonical_value_integer_validation() {
+        let value = json!({
+            "a": [(9007199254740992_u64)],
+            "b": {"c": 1.5},
+        });
+
+        assert!(to_vec_canonical_value(&value, CanonicalizationOptions::strict()).is_err());
+
+        let expected = to_string_canonical(&value, CanonicalizationOptions::relaxed()).unwrap();
+        let actual = to_vec_canonical_value(&value, CanonicalizationOptions::relaxed()).unwrap();
+        assert_eq!(actual, expected.as_bytes());
+        assert_eq!(actual, br#"{"a":[9007199254740992],"b":{"c":1.5}}"#);
     }
 
     #[test]
