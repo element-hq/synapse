@@ -53,7 +53,7 @@ pythonize = { version = "0.29.0", features = ["arbitrary_precision"] }
 regex = "1.6.0"
 sha2 = "0.11.0"
 serde = { version = "1.0.220", features = ["derive", "rc"] }
-serde_json = { version = "1.0.85", features = [
+serde_json = { version = "1.0.151", features = [
     "raw_value",
     # We need to be able to parse arbitrary precision numbers, as some numbers
     # in the database may be out of range of i64 (as Python uses arbitrary
