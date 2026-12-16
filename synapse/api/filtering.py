@@ -413,7 +413,10 @@ class Filter:
                 # API (.get() / __contains__) re-serializes the entire event to
                 # a Python dict on every access, which is very expensive in the
                 # /sync and /messages filter path. Read the common fields via
-                # the cheap typed getters instead.
+                # the cheap typed getters instead. Note that `event.room_id`
+                # returns the derived room ID for create events in room versions
+                # that omit it from the JSON; this is intentional and matches
+                # the canonical room ID.
                 content = event.content
                 sender = event.sender
                 room_id = event.room_id
