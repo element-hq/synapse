@@ -581,3 +581,44 @@ class SlidingSyncConnectionTrackingTestCase(SlidingSyncBase):
         channel = self.make_sync_request(sync_body, since=future_pos, tok=user1_tok)
         self.assertEqual(channel.code, 400, channel.json_body)
         self.assertEqual(channel.json_body["errcode"], Codes.UNKNOWN_POS)
+
+    def test_pos_with_zero_connection_position(self) -> None:
+        """
+        Test that the server never hands out a `pos` with a zero connection position
+        (even when there is nothing to persist for the connection), and rejects such
+        a `pos` with `M_UNKNOWN_POS` as it can't have been issued to the user.
+        """
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+
+        # User1 isn't in any rooms, so there is no per-connection state to
+        # persist.
+        sync_body = {
+            "lists": {
+                "foo-list": {
+                    "range": [0, 1],
+                    "required_state": {},
+                    "timeline_limit": 1,
+                }
+            }
+        }
+        _, from_token = self.do_sync(sync_body, tok=user1_tok)
+
+        sliding_sync_token = self.get_success(
+            SlidingSyncStreamToken.from_string(self.store, from_token)
+        )
+        self.assertNotEqual(sliding_sync_token.connection_position, 0)
+
+        # The `pos` we were given works...
+        self.do_sync(sync_body, since=from_token, tok=user1_tok)
+
+        # ... but the same `pos` with a zero connection position doesn't
+        zero_pos = self.get_success(
+            SlidingSyncStreamToken(
+                stream_token=sliding_sync_token.stream_token,
+                connection_position=0,
+            ).to_string(self.store)
+        )
+        channel = self.make_sync_request(sync_body, since=zero_pos, tok=user1_tok)
+        self.assertEqual(channel.code, 400, channel.json_body)
+        self.assertEqual(channel.json_body["errcode"], Codes.UNKNOWN_POS)

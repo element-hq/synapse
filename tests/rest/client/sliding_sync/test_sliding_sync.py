@@ -682,6 +682,22 @@ class SlidingSyncTestCase(SlidingSyncBase):
         user1_id = self.register_user("user1", "pass")
         user1_tok = self.login(user1_id, "pass")
 
+        sync_body = {
+            "lists": {
+                "foo-list": {
+                    "range": [0, 99],
+                    "required_state": {},
+                    "timeline_limit": 1,
+                }
+            }
+        }
+
+        # Start a connection
+        _, from_token = self.do_sync(sync_body, tok=user1_tok)
+        connection_position = self.get_success(
+            SlidingSyncStreamToken.from_string(self.store, from_token)
+        ).connection_position
+
         # Create a future token that will cause us to wait. Since we never send a new
         # event to reach that future stream_ordering, the worker will wait until the
         # full timeout.
@@ -694,19 +710,12 @@ class SlidingSyncTestCase(SlidingSyncBase):
         )
 
         future_position_token_serialized = self.get_success(
-            SlidingSyncStreamToken(future_position_token, 0).to_string(self.store)
+            SlidingSyncStreamToken(
+                future_position_token, connection_position
+            ).to_string(self.store)
         )
 
         # Make the Sliding Sync request
-        sync_body = {
-            "lists": {
-                "foo-list": {
-                    "range": [0, 99],
-                    "required_state": {},
-                    "timeline_limit": 1,
-                }
-            }
-        }
         channel = self.make_sync_request(
             sync_body,
             since=future_position_token_serialized,
