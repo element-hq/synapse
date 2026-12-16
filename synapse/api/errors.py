@@ -998,6 +998,17 @@ class PartialStateConflictError(SynapseError):
         )
 
 
+class InvalidStreamTokenError(SynapseError):
+    """Raised when a stream token (or sliding sync position) cannot be parsed."""
+
+    def __init__(self, message: str = "Invalid stream token") -> None:
+        super().__init__(
+            HTTPStatus.BAD_REQUEST,
+            msg=message,
+            errcode=Codes.UNKNOWN,
+        )
+
+
 class SlidingSyncUnknownPosition(SynapseError):
     """An error that Synapse can return to signal to the client to expire their
     sliding sync connection (i.e. send a new request without a `?since=`
