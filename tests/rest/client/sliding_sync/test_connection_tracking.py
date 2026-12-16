@@ -506,3 +506,32 @@ class SlidingSyncConnectionTrackingTestCase(SlidingSyncBase):
         channel = self.make_sync_request(sync_body, since=from_token, tok=user1_tok)
         self.assertEqual(channel.code, 400)
         self.assertEqual(channel.json_body["errcode"], Codes.UNKNOWN_POS)
+
+    @parameterized.expand(
+        [
+            ("no_slash", "garbage"),
+            ("non_integer_connection_position", "x/s1_1_1"),
+            ("malformed_stream_token", "1/garbage"),
+        ]
+    )
+    def test_malformed_pos(self, _name: str, pos: str) -> None:
+        """
+        Test that a malformed `pos` is rejected with `M_UNKNOWN_POS`, so that the
+        client starts a new connection.
+        """
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+
+        sync_body = {
+            "lists": {
+                "foo-list": {
+                    "range": [0, 1],
+                    "required_state": {},
+                    "timeline_limit": 1,
+                }
+            }
+        }
+
+        channel = self.make_sync_request(sync_body, since=pos, tok=user1_tok)
+        self.assertEqual(channel.code, 400, channel.json_body)
+        self.assertEqual(channel.json_body["errcode"], Codes.UNKNOWN_POS)
