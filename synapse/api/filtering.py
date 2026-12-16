@@ -23,6 +23,7 @@
 import json
 from typing import (
     TYPE_CHECKING,
+    Any,
     Awaitable,
     Callable,
     Collection,
@@ -418,7 +419,7 @@ class Filter:
                 # that omit it from the JSON; this is intentional and matches
                 # the canonical room ID.
                 content = event.content
-                sender = event.sender
+                sender: str | Any = event.sender
                 room_id = event.room_id
                 ev_type = event.type
             else:

@@ -459,9 +459,7 @@ class FilteringTestCase(unittest.HomeserverTestCase):
 
         self.assertTrue(event.room_id.startswith("!"))
         self.assertTrue(Filter(self.hs, {"rooms": [event.room_id]})._check(event))
-        self.assertFalse(
-            Filter(self.hs, {"not_rooms": [event.room_id]})._check(event)
-        )
+        self.assertFalse(Filter(self.hs, {"not_rooms": [event.room_id]})._check(event))
         self.assertFalse(
             Filter(self.hs, {"rooms": ["!other:example.com"]})._check(event)
         )
