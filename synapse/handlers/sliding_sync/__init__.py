@@ -409,9 +409,21 @@ class SlidingSyncHandler:
             )
         elif from_token:
             connection_position = from_token.connection_position
-        else:
+        elif sync_config.is_legacy:
             # Initial sync without a `from_token` starts at `0`
             connection_position = 0
+        else:
+            # On v4 Sync, we always persist the connection on an initial sync, so
+            # that the `pos` we hand out can be checked against the user and device
+            # it was issued to.
+            # This is nothing to do with security, but prevents users fiddling with
+            # the sync token and follows the letter of the MSC, which requires us
+            # to check that a `pos` is owned by the current user.
+            connection_position = await self.connection_store.record_new_state(
+                sync_config=sync_config,
+                from_token=from_token,
+                new_connection_state=new_connection_state,
+            )
 
         sliding_sync_result = SlidingSyncResult(
             next_pos=SlidingSyncStreamToken(to_token, connection_position),

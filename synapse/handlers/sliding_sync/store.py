@@ -16,6 +16,7 @@ import logging
 
 import attr
 
+from synapse.api.errors import SlidingSyncUnknownPosition
 from synapse.logging.opentracing import trace
 from synapse.storage.databases.main import DataStore
 from synapse.types import SlidingSyncStreamToken
@@ -72,7 +73,18 @@ class SlidingSyncConnectionStore:
             SlidingSyncUnknownPosition if the connection_token is unknown
         """
         # If this is our first request, there is no previous connection state to fetch out of the database
-        if from_token is None or from_token.connection_position == 0:
+        if from_token is None:
+            return PerConnectionState(last_used_ts=None)
+
+        if from_token.connection_position == 0:
+            if not sync_config.is_legacy:
+                # We never issue a zero connection position for v4 Sync
+                # connections (see `record_new_state`), so this `pos` wasn't
+                # issued to this user and device.
+                raise SlidingSyncUnknownPosition()
+
+            # Legacy connections may have been issued a zero connection position
+            # when there was no connection state to persist.
             return PerConnectionState(last_used_ts=None)
 
         conn_id = sync_config.conn_id
@@ -103,8 +115,10 @@ class SlidingSyncConnectionStore:
         if not new_connection_state.has_updates(self.clock):
             if from_token is not None:
                 return from_token.connection_position
-            else:
+            elif sync_config.is_legacy:
                 return 0
+            # Otherwise, we persist the (empty) connection state anyway, so that
+            # the `pos` we hand out can be checked against this user and device.
 
         # A from token with a zero connection position means there was no
         # previously stored connection state, so we treat a zero the same as
