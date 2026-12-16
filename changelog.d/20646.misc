@@ -1,0 +1,1 @@
+Build serialized client events as Python dictionaries directly, avoiding an intermediate JSON value tree on `/sync` and `/messages` responses. Contributed by @iva-zhu.
