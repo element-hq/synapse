@@ -1,0 +1,1 @@
+Allow Synapse to store a state group whose changes remove a piece of room state.

@@ -14,18 +14,15 @@
 
 """Reading state groups whose deltas hold tombstone rows.
 
-A tombstone is a `state_groups_state` row with a NULL `event_id`. No code
-writes them yet and the column is still `NOT NULL`, so these tests relax the
-column and insert the rows directly.
+A tombstone is a `state_groups_state` row with a NULL `event_id`. The read
+tests insert the rows directly, so that they control the shape of the chain.
 """
 
 from twisted.internet.testing import MemoryReactor
 
 from synapse.api.constants import EventTypes
 from synapse.server import HomeServer
-from synapse.storage.database import LoggingTransaction
 from synapse.storage.databases.state.store import _GetStateGroupDelta
-from synapse.storage.engines import PostgresEngine
 from synapse.types import MutableStateMap, StateKey, StateMap
 from synapse.types.state import StateFilter
 from synapse.util.clock import Clock
@@ -85,67 +82,7 @@ class StateTombstoneReadTestCase(HomeserverTestCase):
     def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
         self.state_store = hs.get_datastores().state
         self.state_deletion_store = hs.get_datastores().state_deletion
-        self.get_success(
-            self.state_store.db_pool.runInteraction(
-                "make_event_id_nullable", self._make_event_id_nullable_txn
-            )
-        )
         self.groups = self._write_chain()
-
-    @staticmethod
-    def _make_event_id_nullable_txn(txn: LoggingTransaction) -> None:
-        """Drop `NOT NULL` from `state_groups_state.event_id`, as a later schema
-        change will."""
-        # TODO: Remove this helper once a schema delta makes the column
-        # nullable. The asserts below fail then, as a reminder.
-        if isinstance(txn.database_engine, PostgresEngine):
-            txn.execute(
-                "SELECT is_nullable FROM information_schema.columns"
-                " WHERE table_name = 'state_groups_state'"
-                " AND column_name = 'event_id'"
-            )
-            assert txn.fetchall() == [("NO",)], "event_id is already nullable"
-
-            txn.execute(
-                "ALTER TABLE state_groups_state ALTER COLUMN event_id DROP NOT NULL"
-            )
-            return
-
-        txn.execute(
-            "SELECT \"notnull\" FROM pragma_table_info('state_groups_state')"
-            " WHERE name = 'event_id'"
-        )
-        assert txn.fetchall() == [(1,)], "event_id is already nullable"
-
-        # SQLite cannot drop a constraint, so rebuild the table.
-        txn.execute(
-            "SELECT sql FROM sqlite_master"
-            " WHERE type = 'index' AND tbl_name = 'state_groups_state'"
-            " AND sql IS NOT NULL"
-        )
-        index_sqls = [sql for (sql,) in txn.fetchall()]
-        txn.execute(
-            """
-            CREATE TABLE state_groups_state_nullable (
-                state_group BIGINT NOT NULL,
-                room_id TEXT NOT NULL,
-                type TEXT NOT NULL,
-                state_key TEXT NOT NULL,
-                event_id TEXT
-            )
-            """
-        )
-        txn.execute(
-            "INSERT INTO state_groups_state_nullable"
-            " SELECT state_group, room_id, type, state_key, event_id"
-            " FROM state_groups_state"
-        )
-        txn.execute("DROP TABLE state_groups_state")
-        txn.execute(
-            "ALTER TABLE state_groups_state_nullable RENAME TO state_groups_state"
-        )
-        for sql in index_sqls:
-            txn.execute(sql)
 
     def _write_chain(self) -> list[int]:
         """Write `CHAIN` as a chain of groups, and return their IDs, oldest

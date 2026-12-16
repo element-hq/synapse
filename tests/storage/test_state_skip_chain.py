@@ -26,7 +26,6 @@ from synapse.types import MutableStateMap, StateMap
 from synapse.types.state import StateFilter
 from synapse.util.clock import Clock
 
-from tests.storage import test_state_tombstones
 from tests.unittest import HomeserverTestCase, TestCase
 
 # Small levels, so that a few dozen groups fold at every level and fill a chain.
@@ -359,18 +358,11 @@ class StateSkipChainTestCase(HomeserverTestCase):
     def test_fold_keeps_tombstones(self) -> None:
         """A skip group keeps a tombstone that one of the groups it folds holds,
         so the key stays absent although the group it is stored against has it."""
-        # Positions 0 to 3. Nothing writes tombstones yet, so give position 2
-        # one for the create event, which position 0 holds.
+        # Positions 0 to 3. Give position 2 a tombstone for the create event,
+        # which position 0 holds.
         groups, states = self._store_chain(3)
-        db_pool = self.state_store.db_pool
         self.get_success(
-            db_pool.runInteraction(
-                "make_event_id_nullable",
-                test_state_tombstones.StateTombstoneReadTestCase._make_event_id_nullable_txn,
-            )
-        )
-        self.get_success(
-            db_pool.simple_insert(
+            self.state_store.db_pool.simple_insert(
                 table="state_groups_state",
                 values={
                     "state_group": groups[2],

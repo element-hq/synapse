@@ -39,7 +39,13 @@ from synapse.storage.util.partial_state_events_tracker import (
     PartialStateEventsTracker,
 )
 from synapse.synapse_rust.acl import ServerAclEvaluator
-from synapse.types import MutableStateMap, StateMap, StreamToken, get_domain_from_id
+from synapse.types import (
+    MutableStateMap,
+    StateMap,
+    StateMapDelta,
+    StreamToken,
+    get_domain_from_id,
+)
 from synapse.types.state import StateFilter
 from synapse.util.async_helpers import Linearizer
 from synapse.util.caches import intern_string
@@ -552,7 +558,7 @@ class StateStorageController:
         event_id: str,
         room_id: str,
         prev_group: int | None,
-        delta_ids: StateMap[str] | None,
+        delta_ids: StateMapDelta | None,
         current_state_ids: StateMap[str] | None,
     ) -> int:
         """Store a new set of state, returning a newly assigned state group.
@@ -562,8 +568,8 @@ class StateStorageController:
             room_id: ID of the room for which the state was calculated.
             prev_group: A previous state group for the room, optional.
             delta_ids: The delta between state at `prev_group` and
-                `current_state_ids`, if `prev_group` was given. Same format as
-                `current_state_ids`.
+                `current_state_ids`, if `prev_group` was given. A key that maps
+                to `None` is removed.
             current_state_ids: The state to store. Map of (type, state_key)
                 to event_id.
 

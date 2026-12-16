@@ -51,7 +51,7 @@ from synapse.storage.databases.state.bg_updates import StateBackgroundUpdateStor
 from synapse.storage.engines import PostgresEngine
 from synapse.storage.types import Cursor
 from synapse.storage.util.sequence import build_sequence_generator
-from synapse.types import MutableStateMap, StateKey, StateMap
+from synapse.types import MutableStateMap, StateKey, StateMap, StateMapDelta
 from synapse.types.state import StateFilter
 from synapse.util.caches.descriptors import cached
 from synapse.util.caches.dictionary_cache import DictionaryCache
@@ -98,7 +98,8 @@ class _NewStateGroup:
     state_group: int
     event_id: str
     prev_group: int | None
-    # A skip group's rows can hold tombstones, see `_fold_rows_txn`.
+    # A `None` event ID is a tombstone: the key is absent from this group's
+    # state. Only a group with a `prev_group` has tombstones.
     rows: StateMap[str | None]
     chain_pos: int | None = None
     same_state_as: int | None = None
@@ -273,13 +274,10 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
             delta: dict[StateKey, str] = {}
             for event_type, state_key, event_id in delta_ids:
                 if event_id is None:
-                    # Callers don't currently handle tombstones, so we return
-                    # (None, None) to indicate no delta. We do this for now as
-                    # the callers are used to create new state deltas to insert,
-                    # but we currently don't insert any tombstones.
+                    # The callers can't yet handle a delta that removes keys, so
+                    # we return (None, None) to indicate no delta.
                     #
-                    # TODO: Handle tombstones properly in the callers once we
-                    # support inserting them.
+                    # TODO: Return the removed keys once the callers handle them.
                     return _GetStateGroupDelta(None, None)
                 delta[(event_type, state_key)] = event_id
 
@@ -1041,7 +1039,7 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
         event_id: str,
         room_id: str,
         prev_group: int | None,
-        delta_ids: StateMap[str] | None,
+        delta_ids: StateMapDelta | None,
         current_state_ids: StateMap[str] | None,
     ) -> int:
         """Store a new set of state, returning a newly assigned state group.
@@ -1054,8 +1052,9 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
             room_id
             prev_group: A previous state group for the room.
             delta_ids: The delta between state at `prev_group` and
-                `current_state_ids`, if `prev_group` was given. Same format as
-                `current_state_ids`.
+                `current_state_ids`, if `prev_group` was given. A key that maps
+                to `None` is absent from the new state, and is stored as a
+                tombstone, a row with a NULL `event_id`.
             current_state_ids: The state to store. Map of (type, state_key)
                 to event_id.
 
@@ -1070,7 +1069,7 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
             raise Exception("delta_ids is None when prev_group is not None")
 
         def insert_delta_group_txn(
-            txn: LoggingTransaction, prev_group: int, delta_ids: StateMap[str]
+            txn: LoggingTransaction, prev_group: int, delta_ids: StateMapDelta
         ) -> int | None:
             """Try and persist the new group as a delta.
 
@@ -1170,8 +1169,13 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
             assert prev_group is not None
             assert delta_ids is not None
             groups = await self._get_state_for_groups([prev_group])
-            current_state_ids = dict(groups[prev_group])
-            current_state_ids.update(delta_ids)
+            new_state = dict(groups[prev_group])
+            for key, state_id in delta_ids.items():
+                if state_id is None:
+                    new_state.pop(key, None)
+                else:
+                    new_state[key] = state_id
+            current_state_ids = new_state
 
         state_group = await self.db_pool.runInteraction(
             "store_state_group.insert_full_state",
