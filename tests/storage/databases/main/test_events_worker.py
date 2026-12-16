@@ -20,7 +20,7 @@
 #
 import json
 from contextlib import contextmanager
-from typing import Generator
+from typing import Any, Generator
 from unittest import mock
 
 from twisted.enterprise.adbapi import ConnectionPool
@@ -32,6 +32,7 @@ from synapse.logging.context import LoggingContext
 from synapse.rest import admin
 from synapse.rest.client import login, room
 from synapse.server import HomeServer
+from synapse.storage.database import LoggingTransaction
 from synapse.storage.databases.main.events_worker import (
     EVENT_QUEUE_THREADS,
     EventsWorkerStore,
@@ -340,6 +341,96 @@ class GetEventsTestCase(unittest.HomeserverTestCase):
 
         # Sanity check that we got the events back
         self.assertIncludes(fetched_event_map.keys(), event_ids, exact=True)
+
+
+class MSC4293RedactionMatchingTestCase(unittest.HomeserverTestCase):
+    servlets = [
+        admin.register_servlets,
+        room.register_servlets,
+        login.register_servlets,
+    ]
+
+    def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
+        self.store: EventsWorkerStore = hs.get_datastores().main
+
+        self.user1 = self.register_user("user1", "pass")
+        self.user1_tok = self.login(self.user1, "pass")
+        self.user2 = self.register_user("user2", "pass")
+        self.user2_tok = self.login(self.user2, "pass")
+        self.room_id = self.helper.create_room_as(self.user1, tok=self.user1_tok)
+        self.helper.join(self.room_id, self.user2, tok=self.user2_tok)
+
+    def test_redaction_matching_multiple_users_and_end_ordering(self) -> None:
+        event1 = self.get_success(
+            inject_event(
+                self.hs,
+                room_id=self.room_id,
+                sender=self.user1,
+                type="m.room.message",
+                content={"body": "one"},
+            )
+        )
+        event2 = self.get_success(
+            inject_event(
+                self.hs,
+                room_id=self.room_id,
+                sender=self.user2,
+                type="m.room.message",
+                content={"body": "two"},
+            )
+        )
+        event3 = self.get_success(
+            inject_event(
+                self.hs,
+                room_id=self.room_id,
+                sender=self.user2,
+                type="m.room.message",
+                content={"body": "three"},
+            )
+        )
+
+        event_ids = [event1.event_id, event2.event_id, event3.event_id]
+
+        def fetch_rows(txn: LoggingTransaction) -> dict[str, Any]:
+            return self.store._fetch_event_rows(txn, event_ids)
+
+        rows = self.get_success(
+            self.store.db_pool.runInteraction("fetch_rows", fetch_rows)
+        )
+        self.assertEqual(rows[event1.event_id].unconfirmed_redactions, [])
+        self.assertEqual(rows[event2.event_id].unconfirmed_redactions, [])
+        self.assertEqual(rows[event3.event_id].unconfirmed_redactions, [])
+
+        self.get_success(
+            self.store.db_pool.simple_insert(
+                "room_ban_redactions",
+                {
+                    "room_id": self.room_id,
+                    "user_id": self.user1,
+                    "redacting_event_id": "$redact1",
+                    "redact_end_ordering": None,
+                },
+            )
+        )
+        self.get_success(
+            self.store.db_pool.simple_insert(
+                "room_ban_redactions",
+                {
+                    "room_id": self.room_id,
+                    "user_id": self.user2,
+                    "redacting_event_id": "$redact2",
+                    # Events with this stream ordering or later are not redacted.
+                    "redact_end_ordering": rows[event3.event_id].stream_ordering,
+                },
+            )
+        )
+
+        rows = self.get_success(
+            self.store.db_pool.runInteraction("fetch_rows", fetch_rows)
+        )
+        self.assertEqual(rows[event1.event_id].unconfirmed_redactions, ["$redact1"])
+        self.assertEqual(rows[event2.event_id].unconfirmed_redactions, ["$redact2"])
+        self.assertEqual(rows[event3.event_id].unconfirmed_redactions, [])
 
 
 class DatabaseOutageTestCase(unittest.HomeserverTestCase):
