@@ -228,6 +228,30 @@ class PostgresConnectionTestCase(HomeserverTestCase):
         with self.assertRaisesRegex(postgres.InterfaceError, EXHAUSTED):
             cur.fetch_one()
 
+    def test_description(self) -> None:
+        """`description` names the result set's columns, while its cursor owns
+        it."""
+        cur = self.conn.cursor()
+        self.assertIsNone(cur.description)
+
+        cur.execute("SELECT 1 AS a, 'x' AS b")
+        expected = [("a",) + (None,) * 6, ("b",) + (None,) * 6]
+        self.assertEqual(cur.description, expected)
+        # The names outlive the rows.
+        cur.fetch_all()
+        self.assertEqual(cur.description, expected)
+
+        # Another cursor's statement replaces the result set.
+        self.conn.cursor().execute("SELECT 1")
+        self.assertIsNone(cur.description)
+
+        # A statement with no columns has no description. Nor does a query
+        # with no rows, as the names come from the first row.
+        cur.execute("INSERT INTO t VALUES (1)")
+        self.assertIsNone(cur.description)
+        cur.execute("SELECT id FROM t WHERE false")
+        self.assertIsNone(cur.description)
+
     def test_values_round_trip(self) -> None:
         """Each supported Python type survives a trip through Postgres."""
         values = [True, -7, 70_000, 2**40, 0.5, 1.5, "héllo", b"\x00\xff", None]
@@ -342,6 +366,99 @@ class PostgresConnectionTestCase(HomeserverTestCase):
         self.assertIsNone(cur.fetch_one())
         with self.assertRaisesRegex(postgres.InterfaceError, EXHAUSTED):
             cur.fetch_one()
+
+    def test_executemany(self) -> None:
+        """`executemany` runs the statement per parameter set, and `rowcount`
+        is the total of the rows they affected."""
+        cur = self.conn.cursor()
+        # Any iterable of parameter sets will do.
+        cur.executemany("INSERT INTO t VALUES ($1), ($1 + 10)", ([i] for i in (1, 2)))
+        self.assertEqual(cur.rowcount, 4)
+        self.assertIsNone(cur.description)
+        with self.assertRaisesRegex(postgres.InterfaceError, EXHAUSTED):
+            cur.fetch_one()
+
+        cur.executemany("DELETE FROM t WHERE id > $1", [[10], [100]])
+        self.assertEqual(cur.rowcount, 2)
+
+        # More statements than the driver sends before waiting for a reply.
+        cur.executemany("INSERT INTO t VALUES ($1)", [[i] for i in range(100, 350)])
+        self.assertEqual(cur.rowcount, 250)
+        cur.execute("DELETE FROM t WHERE id >= 100")
+
+        cur.executemany("INSERT INTO t VALUES ($1)", [])
+        self.assertEqual(cur.rowcount, 0)
+
+        self.conn.commit()
+        self.assertEqual(self.committed_ids(), [1, 2])
+
+    def test_executemany_runs_in_order(self) -> None:
+        """`executemany` runs the statements in order, including when it sends
+        several before waiting for a reply."""
+        cur = self.conn.cursor()
+        cur.execute("INSERT INTO t VALUES (1)")
+
+        # Each update renames the row the one before it wrote, so it only
+        # matches a row if the statements run in order.
+        cur.executemany(
+            "UPDATE t SET id = $1 WHERE id = $2", [[i + 1, i] for i in range(1, 350)]
+        )
+        self.assertEqual(cur.rowcount, 349)
+
+        self.conn.commit()
+        self.assertEqual(self.committed_ids(), [350])
+
+    def test_executemany_error(self) -> None:
+        """A failing statement aborts the whole batch. In autocommit mode the
+        statements before it stay committed and the rest don't run."""
+        cur = self.conn.cursor()
+        cur.execute("INSERT INTO t VALUES (1)")
+
+        # The error is the first failure's, not that of the statements behind
+        # it, which fail because the transaction is aborted.
+        with self.assert_pg_error(postgres.IntegrityError, UNIQUE_VIOLATION):
+            cur.executemany("INSERT INTO t VALUES ($1)", [[2], [1], [3]])
+        with self.assertRaisesRegex(postgres.InterfaceError, ABORTED):
+            self.conn.commit()
+        self.assertEqual(self.committed_ids(), [])
+
+        self.conn.set_autocommit(True)
+        cur.execute("INSERT INTO t VALUES (1)")
+        with self.assert_pg_error(postgres.IntegrityError, UNIQUE_VIOLATION):
+            cur.executemany("INSERT INTO t VALUES ($1)", [[2], [1], [3]])
+        self.assertEqual(self.committed_ids(), [1, 2])
+
+    def test_executescript(self) -> None:
+        """`executescript` runs every statement of a script in the open
+        transaction, and leaves no rows to fetch."""
+        cur = self.conn.cursor()
+        cur.executescript("INSERT INTO t VALUES (1); INSERT INTO t VALUES (2), (3);")
+        self.assertEqual(cur.rowcount, -1)
+        with self.assertRaisesRegex(postgres.InterfaceError, EXHAUSTED):
+            cur.fetch_one()
+
+        # Neither script commits, so one rollback undoes both.
+        cur.executescript("INSERT INTO t VALUES (4);")
+        self.assertEqual(self.committed_ids(), [])
+        self.conn.rollback()
+
+        cur.executescript("INSERT INTO t VALUES (1); INSERT INTO t VALUES (2);")
+        self.conn.commit()
+        self.assertEqual(self.committed_ids(), [1, 2])
+
+        # A failing statement aborts the transaction, so the statements before
+        # it are rolled back too.
+        with self.assert_pg_error(postgres.ProgrammingError, "42601"):
+            cur.executescript("INSERT INTO t VALUES (3); NOT SQL;")
+        with self.assertRaisesRegex(postgres.InterfaceError, ABORTED):
+            cur.executescript("INSERT INTO t VALUES (4);")
+        self.conn.rollback()
+        self.assertEqual(self.committed_ids(), [1, 2])
+
+        # In autocommit mode the script commits by itself.
+        self.conn.set_autocommit(True)
+        cur.executescript("INSERT INTO t VALUES (3); INSERT INTO t VALUES (4);")
+        self.assertEqual(self.committed_ids(), [1, 2, 3, 4])
 
     def test_commit(self) -> None:
         """Writes are in a transaction, and visible to others once committed."""
