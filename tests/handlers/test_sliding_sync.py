@@ -32,7 +32,7 @@ from synapse.api.constants import (
 )
 from synapse.api.room_versions import RoomVersions
 from synapse.handlers.sliding_sync import (
-    MAX_NUMBER_PREVIOUS_STATE_KEYS_TO_REMEMBER,
+    MAX_NUMBER_PREVIOUS_ENTRIES_TO_REMEMBER,
     RoomsForUserType,
     RoomSyncConfig,
     _required_state_changes,
@@ -53,7 +53,7 @@ from synapse.types.rest.client import (
     SlidingSyncBody,
     StateValues,
 )
-from synapse.types.state import StateFilter, StateSet
+from synapse.types.state import StateSet
 from synapse.util.clock import Clock
 
 from tests import unittest
@@ -3950,10 +3950,10 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                     state_deltas={("type1", "state_key"): "$event_id"},
                     # No changes
                     expected_with_state_deltas=_RequiredStateChangesReturn(
-                        None, StateFilter.none()
+                        None, StateSet.NONE
                     ),
                     expected_without_state_deltas=_RequiredStateChangesReturn(
-                        None, StateFilter.none()
+                        None, StateSet.NONE
                     ),
                 ),
             ),
@@ -3975,14 +3975,14 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                             ("type2", "state_key"),
                         ),
                         # We should see the new type added
-                        StateFilter.from_types([("type2", "state_key")]),
+                        StateSet.from_pairs([("type2", "state_key")]),
                     ),
                     expected_without_state_deltas=_RequiredStateChangesReturn(
                         _required_state(
                             ("type1", "state_key"),
                             ("type2", "state_key"),
                         ),
-                        StateFilter.from_types([("type2", "state_key")]),
+                        StateSet.from_pairs([("type2", "state_key")]),
                     ),
                 ),
             ),
@@ -4004,7 +4004,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                             ("type2", "state_key"),
                         ),
                         # We should see the new types added
-                        StateFilter.from_types(
+                        StateSet.from_pairs(
                             [("type1", "state_key"), ("type2", "state_key")]
                         ),
                     ),
@@ -4013,7 +4013,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                             ("type1", "state_key"),
                             ("type2", "state_key"),
                         ),
-                        StateFilter.from_types(
+                        StateSet.from_pairs(
                             [("type1", "state_key"), ("type2", "state_key")]
                         ),
                     ),
@@ -4037,14 +4037,14 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                             ("type", "state_key2"),
                         ),
                         # We should see the new state_keys added
-                        StateFilter.from_types([("type", "state_key2")]),
+                        StateSet.from_pairs([("type", "state_key2")]),
                     ),
                     expected_without_state_deltas=_RequiredStateChangesReturn(
                         _required_state(
                             ("type", "state_key1"),
                             ("type", "state_key2"),
                         ),
-                        StateFilter.from_types([("type", "state_key2")]),
+                        StateSet.from_pairs([("type", "state_key2")]),
                     ),
                 ),
             ),
@@ -4069,7 +4069,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                             ("type", "state_key3"),
                         ),
                         # We should see the new state_keys added
-                        StateFilter.from_types(
+                        StateSet.from_pairs(
                             [("type", "state_key2"), ("type", "state_key3")]
                         ),
                     ),
@@ -4079,7 +4079,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                             ("type", "state_key2"),
                             ("type", "state_key3"),
                         ),
-                        StateFilter.from_types(
+                        StateSet.from_pairs(
                             [("type", "state_key2"), ("type", "state_key3")]
                         ),
                     ),
@@ -4110,7 +4110,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         _required_state(("type1", "state_key")),
                         # We don't need to request anything more if they are requesting
                         # less state now
-                        StateFilter.none(),
+                        StateSet.NONE,
                     ),
                     expected_without_state_deltas=_RequiredStateChangesReturn(
                         # `type2` is no longer requested but since that state hasn't
@@ -4119,7 +4119,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         None,
                         # We don't need to request anything more if they are requesting
                         # less state now
-                        StateFilter.none(),
+                        StateSet.NONE,
                     ),
                 ),
             ),
@@ -4144,7 +4144,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         _required_state(("type1", "state_key")),
                         # We don't need to request anything more if they are requesting
                         # less state now
-                        StateFilter.none(),
+                        StateSet.NONE,
                     ),
                     expected_without_state_deltas=_RequiredStateChangesReturn(
                         # `type2` is no longer requested but since that state hasn't
@@ -4153,7 +4153,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         None,
                         # We don't need to request anything more if they are requesting
                         # less state now
-                        StateFilter.none(),
+                        StateSet.NONE,
                     ),
                 ),
             ),
@@ -4179,7 +4179,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         _required_state(("type", "state_key1")),
                         # We don't need to request anything more if they are requesting
                         # less state now
-                        StateFilter.none(),
+                        StateSet.NONE,
                     ),
                     expected_without_state_deltas=_RequiredStateChangesReturn(
                         # `(type, state_key2)` is no longer requested but since that
@@ -4189,7 +4189,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         None,
                         # We don't need to request anything more if they are requesting
                         # less state now
-                        StateFilter.none(),
+                        StateSet.NONE,
                     ),
                 ),
             ),
@@ -4197,11 +4197,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                 "type_wildcards_add",
                 """
                 Test adding a wildcard type causes the persisted required state config
-                to change and we request everything.
-
-                If a event type wildcard has been added or removed we don't try and do
-                anything fancy, and instead always update the effective room required
-                state config to match the request.
+                to change and we request the newly-matched state.
                 """,
                 RequiredStateChangesTestParameters(
                     previous_required_state=_required_state(("type1", "state_key2")),
@@ -4212,20 +4208,21 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                     state_deltas={
                         ("other_type", "state_key"): "$event_id",
                     },
-                    # We've added a wildcard, so we persist the change and request everything
+                    # We've added a wildcard, so we persist the change and request
+                    # the state it matches
                     expected_with_state_deltas=_RequiredStateChangesReturn(
                         _required_state(
                             ("type1", "state_key2"),
                             (None, "state_key"),
                         ),
-                        StateFilter.all(),
+                        StateSet.from_pairs([(None, "state_key")]),
                     ),
                     expected_without_state_deltas=_RequiredStateChangesReturn(
                         _required_state(
                             ("type1", "state_key2"),
                             (None, "state_key"),
                         ),
-                        StateFilter.all(),
+                        StateSet.from_pairs([(None, "state_key")]),
                     ),
                 ),
             ),
@@ -4254,7 +4251,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         ),
                         # We don't need to request anything more if they are requesting
                         # less state now
-                        StateFilter.none(),
+                        StateSet.NONE,
                     ),
                     # We've removed a type wildcard but there have been no matching
                     # state changes, so no changes needed.
@@ -4262,7 +4259,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         None,
                         # We don't need to request anything more if they are requesting
                         # less state now
-                        StateFilter.none(),
+                        StateSet.NONE,
                     ),
                 ),
             ),
@@ -4283,14 +4280,14 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                             ("type1", "state_key"),
                             ("type2", None),
                         ),
-                        StateFilter.from_types([("type2", None)]),
+                        StateSet.from_pairs([("type2", None)]),
                     ),
                     expected_without_state_deltas=_RequiredStateChangesReturn(
                         _required_state(
                             ("type1", "state_key"),
                             ("type2", None),
                         ),
-                        StateFilter.from_types([("type2", None)]),
+                        StateSet.from_pairs([("type2", None)]),
                     ),
                 ),
             ),
@@ -4315,7 +4312,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         ),
                         # We don't need to request anything more if they are requesting
                         # less state now
-                        StateFilter.none(),
+                        StateSet.NONE,
                     ),
                     # We've removed a state_key wildcard but there have been no matching
                     # state changes, so no changes needed, just persist the
@@ -4324,7 +4321,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         None,
                         # We don't need to request anything more if they are requesting
                         # less state now
-                        StateFilter.none(),
+                        StateSet.NONE,
                     ),
                 ),
             ),
@@ -4351,7 +4348,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         ),
                         # We don't need to request anything more if they are requesting
                         # less state now
-                        StateFilter.none(),
+                        StateSet.NONE,
                     ),
                     expected_without_state_deltas=_RequiredStateChangesReturn(
                         # No changes needed, just persist the
@@ -4359,7 +4356,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         None,
                         # We don't need to request anything more if they are requesting
                         # less state now
-                        StateFilter.none(),
+                        StateSet.NONE,
                     ),
                 ),
             ),
@@ -4377,11 +4374,11 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         # config.
                         _required_state(("type1", "@user:test")),
                         # We should see the new state_keys added
-                        StateFilter.from_types([("type1", "@user:test")]),
+                        StateSet.from_pairs([("type1", "@user:test")]),
                     ),
                     expected_without_state_deltas=_RequiredStateChangesReturn(
                         _required_state(("type1", "@user:test")),
-                        StateFilter.from_types([("type1", "@user:test")]),
+                        StateSet.from_pairs([("type1", "@user:test")]),
                     ),
                 ),
             ),
@@ -4403,7 +4400,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         _required_state(),
                         # We don't need to request anything more if they are requesting
                         # less state now
-                        StateFilter.none(),
+                        StateSet.NONE,
                     ),
                     expected_without_state_deltas=_RequiredStateChangesReturn(
                         # `type1` is no longer requested but since that state hasn't
@@ -4412,7 +4409,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         None,
                         # We don't need to request anything more if they are requesting
                         # less state now
-                        StateFilter.none(),
+                        StateSet.NONE,
                     ),
                 ),
             ),
@@ -4429,11 +4426,11 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         # If a "$LAZY" has been added or removed we always update the
                         # required state to what was requested for simplicity.
                         _required_state(lazy_members=True),
-                        StateFilter.none(),
+                        StateSet.NONE,
                     ),
                     expected_without_state_deltas=_RequiredStateChangesReturn(
                         _required_state(lazy_members=True),
-                        StateFilter.none(),
+                        StateSet.NONE,
                     ),
                 ),
             ),
@@ -4452,7 +4449,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         _required_state(),
                         # We don't need to request anything more if they are requesting
                         # less state now
-                        StateFilter.none(),
+                        StateSet.NONE,
                     ),
                     expected_without_state_deltas=_RequiredStateChangesReturn(
                         # We always persist the requested `$LAZY` flag, for
@@ -4460,7 +4457,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         _required_state(),
                         # We don't need to request anything more if they are requesting
                         # less state now
-                        StateFilter.none(),
+                        StateSet.NONE,
                     ),
                 ),
             ),
@@ -4482,7 +4479,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         None,
                         # We don't need to request anything more if they are requesting
                         # less state now
-                        StateFilter.none(),
+                        StateSet.NONE,
                         # Previous request did not include any explicit members,
                         # so there is no extra users to add to the lazy cache.
                         extra_users_to_add_to_lazy_cache=frozenset(),
@@ -4499,7 +4496,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         None,
                         # We don't need to request anything more if they are requesting
                         # less state now
-                        StateFilter.none(),
+                        StateSet.NONE,
                         # Previous request did not include any explicit members,
                         # so there is no extra users to add to the lazy cache.
                         extra_users_to_add_to_lazy_cache=frozenset(),
@@ -4526,7 +4523,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         # The `request_required_state` hasn't changed
                         None,
                         # We should see the new state_keys added
-                        StateFilter.from_types([(EventTypes.Member, "@user4:test")]),
+                        StateSet.from_pairs([(EventTypes.Member, "@user4:test")]),
                         # Previous request did not include any explicit members,
                         # so there is no extra users to add to the lazy cache.
                         extra_users_to_add_to_lazy_cache=frozenset(),
@@ -4543,7 +4540,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         # The `request_required_state` hasn't changed
                         None,
                         # We should see the new state_keys added
-                        StateFilter.from_types([(EventTypes.Member, "@user4:test")]),
+                        StateSet.from_pairs([(EventTypes.Member, "@user4:test")]),
                         # Previous request did not include any explicit members,
                         # so there is no extra users to add to the lazy cache.
                         extra_users_to_add_to_lazy_cache=frozenset(),
@@ -4570,7 +4567,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         # changed required state config.
                         _required_state(lazy_members=True),
                         # No users are being lazy loaded, so nothing to request.
-                        StateFilter.none(),
+                        StateSet.NONE,
                         # Remember the fact that we've sent @user3 down before,
                         # but not @user2 as that has been invalidated.
                         extra_users_to_add_to_lazy_cache={"@user3:test"},
@@ -4582,7 +4579,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         # changed required state config.
                         _required_state(lazy_members=True),
                         # No users are being lazy loaded, so nothing to request.
-                        StateFilter.none(),
+                        StateSet.NONE,
                         # Remember the fact that we've sent the users down before.
                         extra_users_to_add_to_lazy_cache={"@user2:test", "@user3:test"},
                         # Nothing to invalidate as there are no existing lazy members.
@@ -4616,7 +4613,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         # already sent it down before (due to it being in
                         # `previous_required_state`), so we don't need to
                         # request it again.
-                        StateFilter.none(),
+                        StateSet.NONE,
                         # Remember the fact that we've sent @user3 down before,
                         # but not @user2 as that has been invalidated.
                         extra_users_to_add_to_lazy_cache={"@user3:test"},
@@ -4633,7 +4630,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         # already sent it down before (due to it being in
                         # `previous_required_state`), so we don't need to
                         # request it again.
-                        StateFilter.none(),
+                        StateSet.NONE,
                         # Remember the fact that we've sent the users down before.
                         extra_users_to_add_to_lazy_cache={"@user2:test", "@user3:test"},
                         # Nothing to invalidate as there are no existing lazy members.
@@ -4658,7 +4655,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         _required_state(),
                         # We don't need to request anything more if they are requesting
                         # less state now
-                        StateFilter.none(),
+                        StateSet.NONE,
                         # Previous request did not include any explicit members,
                         # so there is no extra users to add to the lazy cache.
                         extra_users_to_add_to_lazy_cache=frozenset(),
@@ -4679,7 +4676,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         _required_state(),
                         # We don't need to request anything more if they are requesting
                         # less state now
-                        StateFilter.none(),
+                        StateSet.NONE,
                         # Previous request did not include any explicit members,
                         # so there is no extra users to add to the lazy cache.
                         extra_users_to_add_to_lazy_cache=frozenset(),
@@ -4716,7 +4713,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         # already sent it down before (due to it being in
                         # `previous_required_state`), so we don't need to
                         # request it again.
-                        StateFilter.none(),
+                        StateSet.NONE,
                         # Remember the fact that we've sent @user3 down before,
                         # but not @user2 as that has been invalidated.
                         extra_users_to_add_to_lazy_cache={"@user3:test"},
@@ -4724,19 +4721,19 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         lazy_members_invalidated=frozenset(),
                     ),
                     expected_without_state_deltas=_RequiredStateChangesReturn(
-                        # While some explicit memberships were removed, there were no
-                        # state changes, so we don't need to persist the new required
-                        # state config yet.
-                        None,
+                        # Even though there were no state changes, we move the
+                        # removed explicit memberships over to lazy members
+                        # straight away, so that the config matches the request.
+                        _required_state(lazy_members=True),
                         # We have already sent @user3 down before.
                         #
                         # `@user3:test` is required for lazy loading, but we've
                         # already sent it down before (due to it being in
                         # `previous_required_state`), so we don't need to
                         # request it again.
-                        StateFilter.none(),
+                        StateSet.NONE,
                         # Remember the fact that we've sent the users down before.
-                        extra_users_to_add_to_lazy_cache=frozenset(),
+                        extra_users_to_add_to_lazy_cache={"@user2:test", "@user3:test"},
                         # Nothing to invalidate as there are no existing lazy members.
                         lazy_members_invalidated=frozenset(),
                     ),
@@ -4760,7 +4757,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         # required state config.
                         _required_state((EventTypes.Member, "@user4:test")),
                         # We should see the new state_keys added
-                        StateFilter.from_types([(EventTypes.Member, "@user4:test")]),
+                        StateSet.from_pairs([(EventTypes.Member, "@user4:test")]),
                         # Previous request did not include any explicit members,
                         # so there is no extra users to add to the lazy cache.
                         extra_users_to_add_to_lazy_cache=frozenset(),
@@ -4777,7 +4774,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         # required state config.
                         _required_state((EventTypes.Member, "@user4:test")),
                         # We should see the new state_keys added
-                        StateFilter.from_types([(EventTypes.Member, "@user4:test")]),
+                        StateSet.from_pairs([(EventTypes.Member, "@user4:test")]),
                         # Previous request did not include any explicit members,
                         # so there is no extra users to add to the lazy cache.
                         extra_users_to_add_to_lazy_cache=frozenset(),
@@ -4806,11 +4803,11 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                     # they've narrowed.
                     expected_with_state_deltas=_RequiredStateChangesReturn(
                         None,
-                        StateFilter.none(),
+                        StateSet.NONE,
                     ),
                     expected_without_state_deltas=_RequiredStateChangesReturn(
                         None,
-                        StateFilter.none(),
+                        StateSet.NONE,
                     ),
                 ),
             ),
@@ -4827,14 +4824,29 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                     ),
                     request_required_state=_required_state((None, None)),
                     state_deltas={("type1", "state_key1"): "$event_id"},
-                    # We've added a wildcard, so we persist the change and request everything
+                    # We've added a wildcard, so we persist the change and request
+                    # everything except what we had already sent down
                     expected_with_state_deltas=_RequiredStateChangesReturn(
                         _required_state((None, None)),
-                        StateFilter.all(),
+                        StateSet.ALL
+                        - StateSet.from_pairs(
+                            [
+                                (None, "state_key1"),
+                                (None, "state_key2"),
+                                (None, "state_key3"),
+                            ]
+                        ),
                     ),
                     expected_without_state_deltas=_RequiredStateChangesReturn(
                         _required_state((None, None)),
-                        StateFilter.all(),
+                        StateSet.ALL
+                        - StateSet.from_pairs(
+                            [
+                                (None, "state_key1"),
+                                (None, "state_key2"),
+                                (None, "state_key3"),
+                            ]
+                        ),
                     ),
                 ),
             ),
@@ -4856,17 +4868,17 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                     # they've narrowed.
                     expected_with_state_deltas=_RequiredStateChangesReturn(
                         None,
-                        StateFilter.none(),
+                        StateSet.NONE,
                     ),
                     expected_without_state_deltas=_RequiredStateChangesReturn(
                         None,
-                        StateFilter.none(),
+                        StateSet.NONE,
                     ),
                 ),
             ),
             (
                 "explicit_state_keys_to_wildcard_state_key",
-                """Test switching from a wildcard to explicit state keys with a concrete type""",
+                """Test switching from explicit state keys to a wildcard with a concrete type""",
                 RequiredStateChangesTestParameters(
                     previous_required_state=_required_state(
                         ("type1", "state_key1"),
@@ -4875,26 +4887,30 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                     ),
                     request_required_state=_required_state(("type1", None)),
                     state_deltas={("type1", "state_key1"): "$event_id"},
-                    # If a state_key wildcard has been added or removed, we always
-                    # update the effective room required state config to match the
-                    # request. And we need to request all of the state for that type
-                    # because we previously, only sent down a few keys.
+                    # The config expands to match the request. We need to request
+                    # the rest of the state for that type, but not the state keys we
+                    # previously sent down.
                     expected_with_state_deltas=_RequiredStateChangesReturn(
+                        _required_state(("type1", None)),
                         _required_state(
                             ("type1", None),
-                            ("type1", "state_key2"),
-                            ("type1", "state_key3"),
-                        ),
-                        StateFilter.from_types([("type1", None)]),
+                            exclude=[
+                                ("type1", "state_key1"),
+                                ("type1", "state_key2"),
+                                ("type1", "state_key3"),
+                            ],
+                        ).static_set,
                     ),
                     expected_without_state_deltas=_RequiredStateChangesReturn(
+                        _required_state(("type1", None)),
                         _required_state(
                             ("type1", None),
-                            ("type1", "state_key1"),
-                            ("type1", "state_key2"),
-                            ("type1", "state_key3"),
-                        ),
-                        StateFilter.from_types([("type1", None)]),
+                            exclude=[
+                                ("type1", "state_key1"),
+                                ("type1", "state_key2"),
+                                ("type1", "state_key3"),
+                            ],
+                        ).static_set,
                     ),
                 ),
             ),
@@ -4908,6 +4924,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
     ) -> None:
         # Without `state_deltas`
         state_changes = _required_state_changes(
+            TEST_USER_ID,
             prev_required_state=test_parameters.previous_required_state,
             request_required_state=test_parameters.request_required_state,
             previously_returned_lazy_user_ids=test_parameters.previously_returned_lazy_user_ids,
@@ -4921,9 +4938,9 @@ class RequiredStateChangesTestCase(unittest.TestCase):
             "changed_required_state does not match (without state_deltas)",
         )
         self.assertEqual(
-            state_changes.added_state_filter,
-            test_parameters.expected_without_state_deltas.added_state_filter,
-            "added_state_filter does not match (without state_deltas)",
+            state_changes.added_state_set,
+            test_parameters.expected_without_state_deltas.added_state_set,
+            "added_state_set does not match (without state_deltas)",
         )
         self.assertEqual(
             state_changes.lazy_members_invalidated,
@@ -4938,6 +4955,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
 
         # With `state_deltas`
         state_changes = _required_state_changes(
+            TEST_USER_ID,
             prev_required_state=test_parameters.previous_required_state,
             request_required_state=test_parameters.request_required_state,
             previously_returned_lazy_user_ids=test_parameters.previously_returned_lazy_user_ids,
@@ -4951,9 +4969,9 @@ class RequiredStateChangesTestCase(unittest.TestCase):
             "changed_required_state does not match (with state_deltas)",
         )
         self.assertEqual(
-            state_changes.added_state_filter,
-            test_parameters.expected_with_state_deltas.added_state_filter,
-            "added_state_filter does not match (with state_deltas)",
+            state_changes.added_state_set,
+            test_parameters.expected_with_state_deltas.added_state_set,
+            "added_state_set does not match (with state_deltas)",
         )
         self.assertEqual(
             state_changes.lazy_members_invalidated,
@@ -4987,12 +5005,13 @@ class RequiredStateChangesTestCase(unittest.TestCase):
         # identify in our assertions.
         previous_state_keys = {
             f"prev_state_key{i}"
-            for i in range(MAX_NUMBER_PREVIOUS_STATE_KEYS_TO_REMEMBER - 30)
+            for i in range(MAX_NUMBER_PREVIOUS_ENTRIES_TO_REMEMBER - 30)
         }
         request_state_keys = {f"state_key{i}" for i in range(50)}
 
         # (function under test)
         state_changes = _required_state_changes(
+            TEST_USER_ID,
             prev_required_state=_required_state(
                 *((event_type, k) for k in previous_state_keys)
             ),
@@ -5013,7 +5032,7 @@ class RequiredStateChangesTestCase(unittest.TestCase):
 
         # We should only remember up to the maximum number of state keys
         self.assertEqual(
-            len(changed_state_keys.values), MAX_NUMBER_PREVIOUS_STATE_KEYS_TO_REMEMBER
+            len(changed_state_keys.values), MAX_NUMBER_PREVIOUS_ENTRIES_TO_REMEMBER
         )
 
         # Should include all of the requested state
@@ -5038,12 +5057,13 @@ class RequiredStateChangesTestCase(unittest.TestCase):
         """
         previous_state_keys = {
             f"@prev_user{i}:test"
-            for i in range(MAX_NUMBER_PREVIOUS_STATE_KEYS_TO_REMEMBER - 30)
+            for i in range(MAX_NUMBER_PREVIOUS_ENTRIES_TO_REMEMBER - 30)
         }
         request_state_keys = {f"@user{i}:test" for i in range(50)}
 
         # (function under test)
         state_changes = _required_state_changes(
+            TEST_USER_ID,
             prev_required_state=_required_state(
                 *((EventTypes.Member, k) for k in previous_state_keys),
                 lazy_members=True,
@@ -5077,16 +5097,17 @@ class RequiredStateChangesTestCase(unittest.TestCase):
         # identify in our assertions.
         previous_state_keys = {
             f"prev_state_key{i}"
-            for i in range(MAX_NUMBER_PREVIOUS_STATE_KEYS_TO_REMEMBER - 30)
+            for i in range(MAX_NUMBER_PREVIOUS_ENTRIES_TO_REMEMBER - 30)
         }
         request_state_keys = {
             f"state_key{i}"
-            # Requesting more than the MAX_NUMBER_PREVIOUS_STATE_KEYS_TO_REMEMBER
-            for i in range(MAX_NUMBER_PREVIOUS_STATE_KEYS_TO_REMEMBER + 20)
+            # Requesting more than the MAX_NUMBER_PREVIOUS_ENTRIES_TO_REMEMBER
+            for i in range(MAX_NUMBER_PREVIOUS_ENTRIES_TO_REMEMBER + 20)
         }
 
         # (function under test)
         state_changes = _required_state_changes(
+            TEST_USER_ID,
             prev_required_state=_required_state(
                 *(("type", k) for k in previous_state_keys)
             ),
@@ -5111,11 +5132,12 @@ class RequiredStateChangesTestCase(unittest.TestCase):
         """
         state_deltas = {
             ("type1", f"state_key{i}"): f"$event{i}"
-            for i in range(MAX_NUMBER_PREVIOUS_STATE_KEYS_TO_REMEMBER + 1)
+            for i in range(MAX_NUMBER_PREVIOUS_ENTRIES_TO_REMEMBER + 1)
         }
 
         # (function under test)
         state_changes = _required_state_changes(
+            TEST_USER_ID,
             prev_required_state=_required_state(("type1", None)),
             request_required_state=_required_state(("type1", "other")),
             previously_returned_lazy_user_ids=frozenset(),
