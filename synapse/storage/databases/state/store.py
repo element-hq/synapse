@@ -66,8 +66,19 @@ logger = logging.getLogger(__name__)
 
 MAX_STATE_DELTA_HOPS = 100
 
-# The size of each level of a room's skip chain, lowest first. See `_skip_target`.
+# The size of each level of a room's skip chain, lowest first. See
+# `_skip_target`.
+#
+# Note that we have chosen the levels to be (32,32,32), giving a maximum number
+# of state groups in a given chain to be 32,768. It also means that a given
+# state change is duplicated at most 3 times (one on each level). The maximum
+# depth for a reader is 93 (31+31+31, position 32,767). This is a decent balance
+# between allowing long chains vs not duplicating a given change too often.
 SKIP_CHAIN_LEVELS = (32, 32, 32)
+
+# Ensure that the longer possible chain using skip chain levels does not exceed
+# the max state delta hops.
+assert sum(level - 1 for level in SKIP_CHAIN_LEVELS) < MAX_STATE_DELTA_HOPS
 
 
 state_group_full_copies_counter = Counter(
