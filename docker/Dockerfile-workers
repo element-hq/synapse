@@ -14,6 +14,7 @@ FROM ghcr.io/astral-sh/uv:python${PYTHON_VERSION}-${DEBIAN_VERSION} AS deps_base
 
     ARG DEBIAN_VERSION
     ARG REDIS_VERSION
+    # This value is from https://redis.io/docs/latest/operate/oss_and_stack/install/install-stack/apt/#install-redis-open-source-on-ubuntu-or-debian-linux-using-apt
     ARG REDIS_PACKAGE_SIGNING_KEY_FINGERPRINT=7D18B3118601AE8E7164060C1DAFBC586C45B649
 
     # Tell apt to keep downloaded package files, as we're using cache mounts.
