@@ -1,0 +1,1 @@
+Fix [GHSA-g6m5-2jr6-xcjx](https://github.com/element-hq/synapse/security/advisories/GHSA-g6m5-2jr6-xcjx): reflected XSS via `redirectUrl` in legacy SSO login.
