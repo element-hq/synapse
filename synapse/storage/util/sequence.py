@@ -192,6 +192,11 @@ class PostgresSequenceGenerator(SequenceGenerator):
             # greater than 1. 1 begins the sequence, not 0. Advance the sequence to
             # guarantee a Postgres WAL checkpoint of the sequence in case of high
             # availability failover. Sequence gaps are allowed.
+            #
+            # Each Synapse worker starting will cause this to advance when the condition
+            # is triggered until an actual backing table row is inserted. Do not roll
+            # the sequence back. There may still be pending work for an existing value,
+            # or it may confuse existing Positions.
             last_value = self.get_next_id_txn(txn)
 
         txn.close()
