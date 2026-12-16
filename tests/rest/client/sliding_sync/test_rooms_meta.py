@@ -1281,6 +1281,113 @@ class SlidingSyncRoomsMetaTestCase(SlidingSyncBase):
             response_body["rooms"][room_id],
         )
 
+    def test_rooms_meta_no_heroes_for_named_room_incremental_sync_with_membership_change(
+        self,
+    ) -> None:
+        """
+        Test that the `rooms` `heroes` aren't included in an incremental sync response
+        if the membership has changed but the room has a name.
+        """
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+        user2_id = self.register_user("user2", "pass")
+        user2_tok = self.login(user2_id, "pass")
+        user3_id = self.register_user("user3", "pass")
+        user3_tok = self.login(user3_id, "pass")
+
+        room_id = self.helper.create_room_as(
+            user2_id,
+            tok=user2_tok,
+            extra_content={
+                "name": "my super room",
+            },
+        )
+        self.helper.join(room_id, user1_id, tok=user1_tok)
+
+        # Make the Sliding Sync request
+        sync_body = {
+            "lists": {
+                "foo-list": {
+                    "range": [0, 1],
+                    "required_state": {},
+                    "timeline_limit": 0,
+                }
+            }
+        }
+        response_body, from_token = self.do_sync(sync_body, tok=user1_tok)
+        self.assertNotIn("heroes", response_body["rooms"][room_id])
+
+        # User3 joins (membership change)
+        self.helper.join(room_id, user3_id, tok=user3_tok)
+
+        # Incremental sync
+        response_body, _ = self.do_sync(sync_body, since=from_token, tok=user1_tok)
+
+        # The room comes down because the member counts have changed...
+        self.assertEqual(
+            response_body["rooms"][room_id]["joined_count"],
+            3,
+        )
+        # ... but there are no heroes as the room has a name
+        self.assertNotIn(
+            "heroes",
+            response_body["rooms"][room_id],
+        )
+
+    def test_rooms_meta_heroes_incremental_sync_name_removed(self) -> None:
+        """
+        Test that the `rooms` `heroes` are included in an incremental sync response if
+        the room name was removed (even if the membership hasn't changed), so that the
+        client can calculate the room name.
+        """
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+        user2_id = self.register_user("user2", "pass")
+        user2_tok = self.login(user2_id, "pass")
+
+        room_id = self.helper.create_room_as(
+            user2_id,
+            tok=user2_tok,
+            extra_content={
+                "name": "my super room",
+            },
+        )
+        self.helper.join(room_id, user1_id, tok=user1_tok)
+
+        # Make the Sliding Sync request
+        sync_body = {
+            "lists": {
+                "foo-list": {
+                    "range": [0, 1],
+                    "required_state": {},
+                    "timeline_limit": 0,
+                }
+            }
+        }
+        response_body, from_token = self.do_sync(sync_body, tok=user1_tok)
+        self.assertNotIn("heroes", response_body["rooms"][room_id])
+
+        # Remove the room name
+        self.helper.send_state(
+            room_id,
+            EventTypes.Name,
+            {EventContentFields.ROOM_NAME: ""},
+            tok=user2_tok,
+        )
+
+        # Incremental sync
+        response_body, _ = self.do_sync(sync_body, since=from_token, tok=user1_tok)
+
+        self.assertIsNone(response_body["rooms"][room_id]["name"])
+        self.assertCountEqual(
+            [
+                hero["user_id"]
+                for hero in response_body["rooms"][room_id].get("heroes", [])
+            ],
+            # Heroes shouldn't include the user themselves (we shouldn't see user1)
+            [user2_id],
+        )
+
     def test_rooms_bump_stamp(self) -> None:
         """
         Test that `bump_stamp` is present and pointing to relevant events.
