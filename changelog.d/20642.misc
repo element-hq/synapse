@@ -1,0 +1,1 @@
+Cache event auth and prev event IDs in Rust to avoid repeated allocations on hot state-resolution and federation paths. Contributed by @iva-zhu.
