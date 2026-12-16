@@ -309,7 +309,7 @@ class SlidingSyncBody(RequestBodyModel):
                 )
 
         required_state: RequiredStateRequest
-        timeline_limit: Annotated[int, Field(le=1000, strict=True)]
+        timeline_limit: Annotated[int, Field(ge=0, le=1000, strict=True)]
 
     class SlidingSyncList(CommonRoomParameters):
         """
