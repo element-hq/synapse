@@ -20,7 +20,7 @@
 #
 import json
 from contextlib import contextmanager
-from typing import Generator
+from typing import Collection, Generator
 from unittest import mock
 
 from twisted.enterprise.adbapi import ConnectionPool
@@ -34,6 +34,7 @@ from synapse.rest.client import login, room
 from synapse.server import HomeServer
 from synapse.storage.databases.main.events_worker import (
     EVENT_QUEUE_THREADS,
+    EventCacheEntry,
     EventsWorkerStore,
 )
 from synapse.storage.types import Connection
@@ -340,6 +341,103 @@ class GetEventsTestCase(unittest.HomeserverTestCase):
 
         # Sanity check that we got the events back
         self.assertIncludes(fetched_event_map.keys(), event_ids, exact=True)
+
+    def test_get_events_as_list_batches_prev_content_fetches(self) -> None:
+        """Previous state events are fetched in a single batch."""
+        user_id = self.register_user("user", "pass")
+        user_tok = self.login(user_id, "pass")
+        room_id = self.helper.create_room_as(user_id, tok=user_tok)
+
+        state_event_ids = []
+        for i in range(3):
+            response = self.helper.send_state(
+                room_id,
+                "org.example.state",
+                {"value": i},
+                tok=user_tok,
+                state_key="key",
+            )
+            state_event_ids.append(response["event_id"])
+
+        original_get_unredacted = self.store.get_unredacted_events_from_cache_or_db
+        calls: list[set[str]] = []
+
+        async def get_unredacted(
+            event_ids: Collection[str], allow_rejected: bool = False
+        ) -> dict[str, EventCacheEntry]:
+            calls.append(set(event_ids))
+            return await original_get_unredacted(
+                event_ids, allow_rejected=allow_rejected
+            )
+
+        with mock.patch.object(
+            self.store,
+            "get_unredacted_events_from_cache_or_db",
+            new=get_unredacted,
+        ):
+            fetched = self.get_success(
+                self.store.get_events_as_list(
+                    state_event_ids[1:], get_prev_content=True
+                )
+            )
+
+        self.assertEqual(len(fetched), 2)
+        self.assertEqual(fetched[0].unsigned["prev_content"], {"value": 0})
+        self.assertEqual(fetched[0].unsigned["prev_sender"], user_id)
+        self.assertEqual(fetched[1].unsigned["prev_content"], {"value": 1})
+        self.assertEqual(fetched[1].unsigned["prev_sender"], user_id)
+
+        # The initial lookup plus a single batch lookup for both previous events.
+        self.assertEqual(len(calls), 2)
+        self.assertIn(set(state_event_ids[:2]), calls)
+
+    def test_get_events_as_list_batches_redaction_fetches(self) -> None:
+        """Redacted events are fetched in a single batch."""
+        user_id = self.register_user("user", "pass")
+        user_tok = self.login(user_id, "pass")
+        room_id = self.helper.create_room_as(user_id, tok=user_tok)
+
+        message_ids = []
+        redaction_ids = []
+        for i in range(2):
+            message = self.helper.send(room_id, f"msg {i}", tok=user_tok)
+            message_id = message["event_id"]
+            message_ids.append(message_id)
+
+            channel = self.make_request(
+                "POST",
+                f"/_matrix/client/r0/rooms/{room_id}/redact/{message_id}",
+                {},
+                access_token=user_tok,
+            )
+            self.assertEqual(channel.code, 200)
+            redaction_ids.append(channel.json_body["event_id"])
+
+        original_get_unredacted = self.store.get_unredacted_events_from_cache_or_db
+        calls: list[set[str]] = []
+
+        async def get_unredacted(
+            event_ids: Collection[str], allow_rejected: bool = False
+        ) -> dict[str, EventCacheEntry]:
+            calls.append(set(event_ids))
+            return await original_get_unredacted(
+                event_ids, allow_rejected=allow_rejected
+            )
+
+        with mock.patch.object(
+            self.store,
+            "get_unredacted_events_from_cache_or_db",
+            new=get_unredacted,
+        ):
+            fetched = self.get_success(
+                self.store.get_events_as_list(redaction_ids, allow_rejected=False)
+            )
+
+        self.assertEqual([event.event_id for event in fetched], redaction_ids)
+
+        # The initial lookup plus a single batch lookup for both redacted events.
+        self.assertEqual(len(calls), 2)
+        self.assertIn(set(message_ids), calls)
 
 
 class DatabaseOutageTestCase(unittest.HomeserverTestCase):
