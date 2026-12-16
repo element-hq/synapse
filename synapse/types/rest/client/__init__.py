@@ -40,6 +40,7 @@ from synapse.types import (
     Absent,
     AbsentType,
     PositiveStrictInt,
+    RoomID,
     UserID,
 )
 from synapse.types.rest import RequestBodyModel
@@ -678,6 +679,9 @@ class SlidingSyncBody(RequestBodyModel):
             raise ValueError(
                 f"Maximum number of room subscriptions exceeded: {len(value)} > 100"
             )
+        for room_id in value:
+            if not RoomID.is_valid(room_id):
+                raise ValueError(f"Room subscription key is not a room ID: {room_id!r}")
         return value
 
 
