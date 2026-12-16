@@ -18,7 +18,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use once_cell::sync::OnceCell;
+use pyo3::sync::PyOnceLock;
 use pyo3::{
     create_exception, exceptions::PyException, exceptions::PyRuntimeError, import_exception,
     intern, prelude::*, types::PyCFunction,
@@ -52,22 +52,22 @@ impl RustPanicError {
 }
 
 /// A reference to the `twisted.internet.defer` module.
-static DEFER: OnceCell<Py<PyAny>> = OnceCell::new();
+static DEFER: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 /// Access to the `twisted.internet.defer` module.
 fn defer(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
     Ok(DEFER
-        .get_or_try_init(|| py.import("twisted.internet.defer").map(Into::into))?
+        .get_or_try_init(py, || py.import("twisted.internet.defer").map(Into::into))?
         .bind(py))
 }
 
 /// A reference to the `synapse.logging.context` module.
-static LOGGING_CONTEXT_MODULE: OnceCell<Py<PyAny>> = OnceCell::new();
+static LOGGING_CONTEXT_MODULE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 /// Access to the `synapse.logging.context` module.
 fn logging_context_module(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
     Ok(LOGGING_CONTEXT_MODULE
-        .get_or_try_init(|| py.import("synapse.logging.context").map(Into::into))?
+        .get_or_try_init(py, || py.import("synapse.logging.context").map(Into::into))?
         .bind(py))
 }
 
@@ -432,13 +432,13 @@ fn failure_to_pyerr(failure: &Bound<'_, PyAny>) -> PyErr {
 }
 
 /// A reference to `synapse.logging.context.run_in_background`.
-static RUN_IN_BACKGROUND: OnceCell<Py<PyAny>> = OnceCell::new();
+static RUN_IN_BACKGROUND: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 /// Call `synapse.logging.context.run_in_background(f)`, which calls `f` in the
 /// current logcontext and drives the awaitable it returns to completion,
 /// following the logcontext rules. Returns the resulting `Deferred`.
 fn run_in_background<'py>(py: Python<'py>, f: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-    let run_in_background = RUN_IN_BACKGROUND.get_or_try_init(|| {
+    let run_in_background = RUN_IN_BACKGROUND.get_or_try_init(py, || {
         logging_context_module(py)?
             .getattr("run_in_background")
             .map(Into::into)
@@ -451,14 +451,14 @@ fn run_in_background<'py>(py: Python<'py>, f: &Bound<'py, PyAny>) -> PyResult<Bo
 }
 
 /// A reference to `synapse.logging.context.make_deferred_yieldable`.
-static MAKE_DEFERRED_YIELDABLE: OnceCell<Py<PyAny>> = OnceCell::new();
+static MAKE_DEFERRED_YIELDABLE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 /// Given a deferred, make it follow the Synapse logcontext rules
 fn make_deferred_yieldable<'py>(
     py: Python<'py>,
     deferred: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let make_deferred_yieldable = MAKE_DEFERRED_YIELDABLE.get_or_try_init(|| {
+    let make_deferred_yieldable = MAKE_DEFERRED_YIELDABLE.get_or_try_init(py, || {
         logging_context_module(py)?
             .getattr("make_deferred_yieldable")
             .map(Into::into)
