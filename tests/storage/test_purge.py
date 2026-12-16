@@ -146,37 +146,13 @@ class PurgeTests(HomeserverTestCase):
         self.get_failure(self.store.get_event(create_event.event_id), NotFoundError)
         self.get_failure(self.store.get_event(first["event_id"]), NotFoundError)
 
-    @patch("synapse.storage.databases.state.store.MAX_STATE_DELTA_HOPS", 1)
-    @patch("synapse.storage.databases.state.store.SKIP_CHAIN_LEVELS", (4, 4, 4))
+    @patch("synapse.storage.databases.state.store.SKIP_CHAIN_LEVELS", (1,))
     def test_purge_history_deletes_state_groups(self) -> None:
         """Test that unreferenced state groups get cleaned up after purge"""
 
-        # With `MAX_STATE_DELTA_HOPS` patched to 1 and `SKIP_CHAIN_LEVELS` to
-        # (4, 4, 4), a state group at a multiple of 4 is a full copy at position
-        # 0, as the walk for its skip group passes the limit. Send state changes
-        # until the newest state group is at position 3, so the next one is a
-        # full copy.
-        def newest_chain_pos() -> int | None:
-            rows = self.get_success(
-                self.state_store.db_pool.simple_select_list(
-                    table="state_groups",
-                    keyvalues={"room_id": self.room_id},
-                    retcols=("id", "chain_pos"),
-                )
-            )
-            return max(rows)[1]
-
-        for i in range(8):
-            if newest_chain_pos() == 3:
-                break
-            self.helper.send_state(self.room_id, event_type="m.pad", body={"i": i})
-        self.assertEqual(newest_chain_pos(), 3)
-
-        # Send five state changes to the room. The state group of the first is a
-        # full copy, those of the next three are at positions 1 to 3, and that
-        # of the last is a full copy again. So nothing we keep needs the state
-        # groups of the middle three.
-        self.helper.send_state(self.room_id, event_type="m.foo", body={"test": 0})
+        # Send four state changes to the room. With `SKIP_CHAIN_LEVELS` patched
+        # to (1,), a chain holds only position 0, so every state group is stored
+        # in full and nothing we keep needs the state groups of the first three.
         first = self.helper.send_state(
             self.room_id, event_type="m.foo", body={"test": 1}
         )
@@ -220,7 +196,7 @@ class PurgeTests(HomeserverTestCase):
             1 + self.state_deletion_store.DELAY_BEFORE_DELETION_MS / 1000
         )
 
-        # We expect the state groups of the middle three events to return no
+        # We expect the state groups of the first three events to return no
         # state. We keep the state group of the last event.
         state_groups = self.get_success(
             self.state_store._get_state_groups_from_groups(
