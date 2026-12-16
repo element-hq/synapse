@@ -100,3 +100,38 @@ class LargeIntTestCase(TestCase):
         redacted_event = redact_event(event)
 
         self.assertEqual(redacted_event.content["users"]["@user:id"], self.test_int)
+
+
+class EventMembershipTestCase(TestCase):
+    def test_membership_on_member_event(self) -> None:
+        event_dict = create_minimal_event_dict(
+            type=EventTypes.Member,
+            state_key="@user:id",
+            content={"membership": "join"},
+        )
+        event = make_event_from_dict(event_dict, RoomVersions.V1)
+        self.assertEqual(event.membership, "join")
+
+    def test_membership_missing_on_member_event(self) -> None:
+        event_dict = create_minimal_event_dict(
+            type=EventTypes.Member,
+            state_key="@user:id",
+            content={},
+        )
+        event = make_event_from_dict(event_dict, RoomVersions.V1)
+        with self.assertRaises(KeyError):
+            _ = event.membership
+
+    def test_membership_on_non_member_event(self) -> None:
+        """Accessing `.membership` on a non-`m.room.member` event must fail even
+        if its content contains a `membership` key.
+        """
+        event_dict = create_minimal_event_dict(
+            type="m.call.member",
+            state_key="@user:id",
+            content={"membership": "join"},
+        )
+        event = make_event_from_dict(event_dict, RoomVersions.V1)
+        with self.assertRaises(AttributeError):
+            _ = event.membership
+        self.assertFalse(hasattr(event, "membership"))

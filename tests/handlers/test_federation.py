@@ -19,9 +19,14 @@
 #
 #
 import logging
-from typing import Collection
+from typing import Callable, Collection
 from unittest import TestCase
 from unittest.mock import AsyncMock, Mock, patch
+
+from parameterized import parameterized
+from signedjson.key import generate_signing_key, get_verify_key
+from signedjson.sign import sign_json
+from unpaddedbase64 import encode_base64
 
 from twisted.internet.defer import Deferred
 from twisted.internet.testing import MemoryReactor
@@ -41,6 +46,7 @@ from synapse.rest import admin
 from synapse.rest.client import login, room
 from synapse.server import HomeServer
 from synapse.storage.databases.main.events_worker import EventCacheEntry
+from synapse.types import JsonDict
 from synapse.util.clock import Clock
 
 from tests import unittest
@@ -79,6 +85,8 @@ class FederationTestCase(unittest.FederatingHomeserverTestCase):
         )
 
         d = self.handler.on_exchange_third_party_invite_request(
+            origin="example.org",
+            room_id=room_id,
             event_dict={
                 "type": EventTypes.Member,
                 "room_id": room_id,
@@ -89,7 +97,7 @@ class FederationTestCase(unittest.FederatingHomeserverTestCase):
                     "third_party_invite": {
                         "display_name": "alice",
                         "signed": {
-                            "mxid": "@alice:localhost",
+                            "mxid": "@someone:example.org",
                             "token": invite_token,
                             "signatures": {
                                 "magic.forest": {
@@ -107,6 +115,156 @@ class FederationTestCase(unittest.FederatingHomeserverTestCase):
         self.assertEqual(failure.code, 403, failure)
         self.assertEqual(failure.errcode, Codes.FORBIDDEN, failure)
         self.assertEqual(failure.msg, "You are not invited to this room.")
+
+    @parameterized.expand(
+        [
+            ("ban", lambda body: body["content"].update(membership="ban")),
+            ("leave", lambda body: body["content"].update(membership="leave")),
+            ("not_a_member_event", lambda body: body.update(type="m.room.custom")),
+            (
+                "no_third_party_invite",
+                lambda body: body["content"].pop("third_party_invite"),
+            ),
+            (
+                "mxid_does_not_match_state_key",
+                lambda body: body["content"]["third_party_invite"]["signed"].update(
+                    mxid="@someone_else:example.org"
+                ),
+            ),
+            ("other_room", lambda body: body.update(room_id="!other:test")),
+            (
+                "invitee_not_on_origin_server",
+                lambda body: (
+                    body.update(state_key="@someone:other.example"),
+                    body["content"]["third_party_invite"]["signed"].update(
+                        mxid="@someone:other.example"
+                    ),
+                ),
+            ),
+            ("missing_sender", lambda body: body.pop("sender")),
+        ]
+    )
+    def test_exchange_rejects_anything_but_a_third_party_invite(
+        self, _name: str, tamper: Callable[[JsonDict], object]
+    ) -> None:
+        user_id = self.register_user("kermit", "test")
+        tok = self.login("kermit", "test")
+        room_id = self.helper.create_room_as(room_creator=user_id, tok=tok)
+
+        event_dict: JsonDict = {
+            "type": EventTypes.Member,
+            "room_id": room_id,
+            "sender": user_id,
+            "state_key": "@someone:example.org",
+            "content": {
+                "membership": "invite",
+                "third_party_invite": {
+                    "display_name": "alice",
+                    "signed": {
+                        "mxid": "@someone:example.org",
+                        "token": "sometoken",
+                        "signatures": {"magic.forest": {"ed25519:3": "signature"}},
+                    },
+                },
+            },
+        }
+        tamper(event_dict)
+
+        d = self.handler.on_exchange_third_party_invite_request(
+            origin="example.org", room_id=room_id, event_dict=event_dict
+        )
+
+        failure = self.get_failure(d, SynapseError).value
+        self.assertEqual(failure.code, 400, failure)
+        self.assertEqual(failure.errcode, Codes.INVALID_PARAM, failure)
+
+    def test_exchange_rebuilds_event_from_validated_fields_only(self) -> None:
+        """Extra untrusted fields in the request body must not be signed into
+        the resulting m.room.member invite event.
+        """
+        user_id = self.register_user("kermit", "test")
+        tok = self.login("kermit", "test")
+        room_id = self.helper.create_room_as(room_creator=user_id, tok=tok)
+
+        signing_key = generate_signing_key("1")
+        pub_key = encode_base64(get_verify_key(signing_key).encode())
+        invite_token = "validtoken"
+        invitee = "@someone:example.org"
+
+        self.helper.send_state(
+            room_id=room_id,
+            event_type=EventTypes.ThirdPartyInvite,
+            state_key=invite_token,
+            body={
+                "display_name": "alice@example.org",
+                "public_keys": [{"public_key": pub_key}],
+            },
+            tok=tok,
+        )
+
+        signed = sign_json(
+            {"mxid": invitee, "token": invite_token},
+            "magic.forest",
+            signing_key,
+        )
+
+        event_dict: JsonDict = {
+            "type": EventTypes.Member,
+            "room_id": room_id,
+            "sender": user_id,
+            "state_key": invitee,
+            "origin_server_ts": 12345,
+            "unsigned": {"spoofed": True},
+            "redacts": "$some_event",
+            "msc4354_sticky": {"duration_ms": 60000},
+            "content": {
+                "membership": "invite",
+                "reason": "spoofed invite reason",
+                "extra_key": "should be stripped",
+                "third_party_invite": {
+                    "display_name": "spoofed display name",
+                    "signed": {**signed, "unsigned": {"spoofed": True}},
+                },
+            },
+        }
+
+        async def fake_send_invite(
+            destination: str, room_id: str, pdu: EventBase, context: object
+        ) -> EventBase:
+            return pdu
+
+        with patch.object(
+            self.handler.federation_client, "send_invite", side_effect=fake_send_invite
+        ):
+            self.get_success(
+                self.handler.on_exchange_third_party_invite_request(
+                    origin="example.org", room_id=room_id, event_dict=event_dict
+                )
+            )
+
+        invite_event = self.get_success(
+            self.hs.get_storage_controllers().state.get_current_state_event(
+                room_id, EventTypes.Member, invitee
+            )
+        )
+        assert invite_event is not None
+        self.assertEqual(invite_event.type, EventTypes.Member)
+        self.assertEqual(invite_event.sender, user_id)
+        self.assertEqual(invite_event.state_key, invitee)
+        self.assertNotEqual(invite_event.origin_server_ts, 12345)
+        self.assertNotIn("spoofed", invite_event.unsigned)
+        self.assertNotIn("redacts", invite_event)
+        self.assertNotIn("msc4354_sticky", invite_event)
+        self.assertEqual(
+            dict(invite_event.content),
+            {
+                "membership": "invite",
+                "third_party_invite": {
+                    "display_name": "alice@example.org",
+                    "signed": signed,
+                },
+            },
+        )
 
     def test_exchange_third_party_invite_forwards_to_sender_for_v12_room(
         self,

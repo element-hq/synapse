@@ -1623,8 +1623,14 @@ class FederationServer(FederationBase):
             sender_user_id, target_user_id, room_id, signed
         )
 
-    async def on_exchange_third_party_invite_request(self, event_dict: dict) -> None:
-        await self.handler.on_exchange_third_party_invite_request(event_dict)
+    async def on_exchange_third_party_invite_request(
+        self, origin: str, room_id: str, event_dict: dict
+    ) -> None:
+        origin_host, _ = parse_server_name(origin)
+        await self.check_server_matches_acl(origin_host, room_id)
+        await self.handler.on_exchange_third_party_invite_request(
+            origin, room_id, event_dict
+        )
 
     async def check_server_matches_acl(self, server_name: str, room_id: str) -> None:
         """Check if the given server is allowed by the server ACLs in the room

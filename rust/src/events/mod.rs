@@ -359,6 +359,12 @@ impl Event {
 
     #[getter]
     fn membership<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        if self.r#type() != M_ROOM_MEMBER {
+            return Err(PyAttributeError::new_err(format!(
+                "Cannot access 'membership' on event of type '{}'",
+                self.r#type()
+            )));
+        }
         let content = self.content();
         let value = content.get_field(MEMBERSHIP);
         match value {
