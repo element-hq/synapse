@@ -449,6 +449,50 @@ class RoomMemberMasterHandlerTestCase(HomeserverTestCase):
 
         self.assertEqual(initial_count, new_count)
 
+    def test_repeat_join_does_not_create_new_state_groups(self) -> None:
+        """Repeated /join requests should not create new state groups.
+
+        Unlike the membership endpoint, /join does not include the
+        membership in the request content.
+        """
+        channel = self.make_request(
+            "POST",
+            f"/_matrix/client/v3/join/{self.room_id}",
+            {},
+            access_token=self.bob_token,
+        )
+        self.assertEqual(channel.code, 200, channel.json_body)
+
+        sql = "SELECT COUNT(*) FROM state_groups WHERE room_id = ?"
+        rows = self.get_success(
+            self.store.db_pool.execute(
+                "test_repeat_join_does_not_create_new_state_groups",
+                sql,
+                self.room_id,
+            )
+        )
+        initial_count = rows[0][0]
+
+        for _ in range(3):
+            channel = self.make_request(
+                "POST",
+                f"/_matrix/client/v3/join/{self.room_id}",
+                {},
+                access_token=self.bob_token,
+            )
+            self.assertEqual(channel.code, 200, channel.json_body)
+
+        rows = self.get_success(
+            self.store.db_pool.execute(
+                "test_repeat_join_does_not_create_new_state_groups",
+                sql,
+                self.room_id,
+            )
+        )
+        new_count = rows[0][0]
+
+        self.assertEqual(initial_count, new_count)
+
     def _receive_invite_from_remote_server(self) -> str:
         """
         Has a remote server invite bob to a room our server is not in.
