@@ -482,6 +482,10 @@ pub fn register_module(py: Python<'_>, _m: &Bound<'_, PyModule>) -> PyResult<()>
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::CStr;
+
+    use pyo3::types::PyDict;
+
     use super::*;
     use crate::logging::context::{current_context, set_current_context, testing::test_context};
 
@@ -554,6 +558,55 @@ mod tests {
             // Reset to the sentinel so we don't leak into another test that
             // reuses this OS thread from the test harness's pool.
             set_current_context(py, None).unwrap();
+        });
+    }
+
+    /// `track` keeps a deferred that fired after it was tracked but is paused
+    /// waiting on a chained deferred, so `cancel` still reaches the chained one.
+    #[test]
+    fn track_keeps_a_deferred_paused_on_a_chained_one() {
+        Python::initialize();
+        Python::attach(|py| {
+            let globals = PyDict::new(py);
+            let run = |code: &CStr| py.run(code, Some(&globals), None).unwrap();
+            let get = |name: &str| globals.get_item(name).unwrap().unwrap();
+
+            run(c"
+from twisted.internet import defer
+
+# A deferred that `started` will wait on. Its canceller records the cancel.
+cancelled = []
+inner = defer.Deferred(cancelled.append)
+
+# The deferred of a Python awaitable the task has started.
+started = defer.Deferred()
+
+# The deferred wrapping the task, which `cancel` takes as `caller`.
+caller = defer.Deferred()
+");
+            let awaitables = PythonAwaitables::new();
+
+            // Tracked while `started` hasn't fired.
+            awaitables.track(&get("started"));
+
+            // `started` fires, and its callback returns `inner`, so `started`
+            // pauses until `inner` fires: called, but not finished.
+            run(c"
+started.callback(None)
+started.addCallback(lambda _: inner)
+# Swallow the CancelledError that `inner` passes on when cancelled.
+started.addErrback(lambda _: None)
+");
+
+            // Tracking another deferred drops those that have finished.
+            // `started` is called but paused, so it stays.
+            let fired = defer(py).unwrap().call_method1("succeed", (py.None(),));
+            awaitables.track(&fired.unwrap());
+
+            // `cancel` cancels each tracked deferred. Cancelling the paused
+            // `started` cancels `inner`, the deferred it waits on.
+            awaitables.cancel(&get("caller"), None).unwrap();
+            assert_eq!(get("cancelled").len().unwrap(), 1);
         });
     }
 }
