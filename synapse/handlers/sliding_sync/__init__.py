@@ -1002,8 +1002,15 @@ class SlidingSyncHandler:
         # TODO: Should we also check for `EventTypes.CanonicalAlias`
         # (`m.room.canonical_alias`) as a fallback for the room name? see
         # https://github.com/matrix-org/matrix-spec-proposals/pull/4186/changes#r2860107511
-        room_name: str | None | AbsentType = Absent
-        if initial or name_changed:
+        #
+        # On v4 Sync, we also need to know whether the room has a name when the
+        # membership has changed, to decide whether to include the heroes.
+        current_room_name: str | None = None
+        if (
+            initial
+            or name_changed
+            or (not sync_config.is_legacy and membership_changed)
+        ):
             # Check whether the room has a name set
             name_states = await self.get_current_state_at(
                 room_id=room_id,
@@ -1016,9 +1023,14 @@ class SlidingSyncHandler:
                 name_event_content: StrictJsonMapping = name_event.content
                 unchecked_room_name = name_event_content.get("name")
                 if isinstance(unchecked_room_name, str) and unchecked_room_name:
-                    room_name = unchecked_room_name
+                    current_room_name = unchecked_room_name
 
-            if room_name is Absent and not initial:
+        # We only return the room name if it has changed
+        room_name: str | None | AbsentType = Absent
+        if initial or name_changed:
+            if current_room_name is not None:
+                room_name = current_room_name
+            elif not initial:
                 # The room name has been removed: tell the client with a `null`
                 room_name = None
 
@@ -1044,7 +1056,14 @@ class SlidingSyncHandler:
         # care to treat an empty string as unset). But we only need to get them
         # on initial syncs (or the first time we send down the room) or if the
         # membership has changed which may change the heroes.
-        if not room_name and (initial or membership_changed):
+        if sync_config.is_legacy:
+            need_heroes = not room_name and (initial or membership_changed)
+        else:
+            # The heroes may also be needed because the room name was removed.
+            need_heroes = current_room_name is None and (
+                initial or membership_changed or name_changed
+            )
+        if need_heroes:
             # We need the room summary to extract the heroes from
             if room_membership_for_user_at_to_token.membership != Membership.JOIN:
                 # TODO: Figure out how to get the membership summary for left/banned rooms
