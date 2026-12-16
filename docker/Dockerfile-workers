@@ -27,12 +27,7 @@ FROM ghcr.io/astral-sh/uv:python${PYTHON_VERSION}-${DEBIAN_VERSION} AS deps_base
     # Check to make sure the key fingerprint is as expected
     #
     # `--with-colons` is the machine readable format. The fingerprint is field 10 of the `fpr:` record
-    # In the `awk` command:
-    # - `-F:` sets the field separator to `:`
-    # - `$1 == "fpr"` to only work on the line starting with "fpr"
-    # - `print $10;` to print the 10th field
-    # - `exit` to stop after the first match we find (avoid fingerprints that could come from any sub keys)
-    RUN actual="$(gpg --show-keys --with-colons /tmp/redis_package_signing_key.asc | awk -F: '$1 == "fpr" { print $10; exit }')"; \
+    RUN actual="$(gpg --show-keys --with-colons /tmp/redis_package_signing_key.asc  | grep '^fpr:' | cut -d: -f10)"; \
       [ "$actual" = "$REDIS_PACKAGE_SIGNING_KEY_FINGERPRINT" ] || { echo "Redis signing key fingerprint mismatch: expected ${REDIS_PACKAGE_SIGNING_KEY_FINGERPRINT}, got ${actual}" >&2; exit 1; }
     # Trust the signing key
     RUN \
