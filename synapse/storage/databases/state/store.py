@@ -730,11 +730,12 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
             # rollback.
             #
             # The skip group takes the next multiple of 32 above `base`'s
-            # position, and is stored against that position's target. The
-            # target is further back than `base`, so the groups from `base`
-            # down to it are folded in too. For example, with `base` at 40 the
-            # skip group goes at 64 and is stored against 32, and the rows of
-            # 40 down to 33 are folded in with the line's.
+            # position, and is stored against that position's target. If the
+            # target is further back than `base`, the groups from `base` down to
+            # it are folded in too. For example, with `base` at 40 the skip group
+            # goes at 64 and is stored against 32, and the rows of 40 down to 33
+            # are folded in with the line's. With `base` at 0, the skip group goes
+            # at 32 and is stored against `base` itself.
             chain_pos = (base_chain_pos // level + 1) * level
             if chain_pos >= math.prod(SKIP_CHAIN_LEVELS):
                 # Past the end of the chain.
