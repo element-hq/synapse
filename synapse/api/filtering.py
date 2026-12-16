@@ -408,22 +408,33 @@ class Filter:
             }
             return self._check_fields(field_matchers)
         else:
-            content = event.get("content")
+            if isinstance(event, EventBase):
+                # Event is a Rust-backed type. Reading fields through the mapping
+                # API (.get() / __contains__) re-serializes the entire event to
+                # a Python dict on every access, which is very expensive in the
+                # /sync and /messages filter path. Read the common fields via
+                # the cheap typed getters instead.
+                content = event.content
+                sender = event.sender
+                room_id = event.room_id
+                ev_type = event.type
+            else:
+                content = event.get("content")
+                sender = event.get("sender", None)
+                room_id = event.get("room_id", None)
+                ev_type = event.get("type", None)
+
             # Content is assumed to be a mapping below, so ensure it is. This should
             # always be true for events, but account_data has been allowed to
             # have non-dict content.
             if not isinstance(content, Mapping):
                 content = {}
 
-            sender = event.get("sender", None)
             if not sender:
                 # Presence events had their 'sender' in content.user_id, but are
                 # now handled above. We don't know if anything else uses this
                 # form. TODO: Check this and probably remove it.
                 sender = content.get("user_id")
-
-            room_id = event.get("room_id", None)
-            ev_type = event.get("type", None)
 
             # check if there is a string url field in the content for filtering purposes
             labels = content.get(EventContentFields.LABELS, [])
