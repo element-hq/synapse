@@ -239,8 +239,7 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
 
         Returns:
             _GetStateGroupDelta containing prev_group and delta_ids, where both may
-            be None. Both are None if the group has no previous group, or if its
-            delta holds a tombstone (a row with a NULL `event_id`).
+            be None. A tombstone row (a NULL `event_id`) maps its key to `None`.
         """
 
         def _get_state_group_delta_txn(txn: LoggingTransaction) -> _GetStateGroupDelta:
@@ -271,17 +270,13 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
                 ),
             )
 
-            delta: dict[StateKey, str] = {}
-            for event_type, state_key, event_id in delta_ids:
-                if event_id is None:
-                    # The callers can't yet handle a delta that removes keys, so
-                    # we return (None, None) to indicate no delta.
-                    #
-                    # TODO: Return the removed keys once the callers handle them.
-                    return _GetStateGroupDelta(None, None)
-                delta[(event_type, state_key)] = event_id
-
-            return _GetStateGroupDelta(prev_group, delta)
+            return _GetStateGroupDelta(
+                prev_group,
+                {
+                    (event_type, state_key): event_id
+                    for event_type, state_key, event_id in delta_ids
+                },
+            )
 
         return await self.db_pool.runInteraction(
             "get_state_group_delta", _get_state_group_delta_txn

@@ -141,11 +141,10 @@ class StateTombstoneReadTestCase(HomeserverTestCase):
                     )
 
     def test_get_state_group_delta(self) -> None:
-        """A group whose delta holds a tombstone reports no delta. A group with
-        a plain delta reports it as before."""
+        """A tombstone in a group's delta maps its key to `None`."""
         self.assertEqual(
             self.get_success(self.state_store.get_state_group_delta(self.groups[1])),
-            _GetStateGroupDelta(None, None),
+            _GetStateGroupDelta(self.groups[0], CHAIN[1]),
         )
         self.assertEqual(
             self.get_success(self.state_store.get_state_group_delta(self.groups[2])),
