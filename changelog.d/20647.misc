@@ -1,0 +1,1 @@
+Avoid recursive re-serialization in canonical JSON by serializing values in a single pass, improving event hashing performance. Contributed by @iva-zhu.
