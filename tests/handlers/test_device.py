@@ -716,8 +716,8 @@ class DeviceUnPartialStateTestCase(unittest.HomeserverTestCase):
         add_hashes_and_signatures(
             room_version,
             join_event_dict,
-            self.hs.hostname,
-            self.hs.signing_key,
+            self.REMOTE1_SERVER_NAME,
+            self.REMOTE1_SERVER_SIGNATURE_KEY,
         )
         join_event = make_test_pdu_event(join_event_dict, room_version)
         events.append(join_event)
