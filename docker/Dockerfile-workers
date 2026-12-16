@@ -24,10 +24,14 @@ FROM ghcr.io/astral-sh/uv:python${PYTHON_VERSION}-${DEBIAN_VERSION} AS deps_base
     #
     # Based on https://redis.io/docs/latest/operate/oss_and_stack/install/install-stack/apt/#install-redis-open-source-on-ubuntu-or-debian-linux-using-apt
     RUN curl -fsSL https://packages.redis.io/keys/deb -o /tmp/redis_package_signing_key.asc
-    # Check to make sure the key fingerprint is as expected
+    # Check the downloaded key is exactly the one we expect.
     #
-    # `--with-colons` is the machine readable format. The fingerprint is field 10 of the `fpr:` record
-    RUN actual="$(gpg --show-keys --with-colons /tmp/redis_package_signing_key.asc  | grep '^fpr:' | cut -d: -f10)"; \
+    # `--with-colons` is the machine readable format. The fingerprint is field 10 of the
+    # `fpr:` record. We compare *every* fingerprint in the file, not just the first,
+    # because `gpg --dearmor` below trusts every key in the file. An extra key (or
+    # subkey) appended after the real one therefore fails the check rather than being
+    # silently trusted.
+    RUN actual="$(gpg --show-keys --with-colons /tmp/redis_package_signing_key.asc | grep '^fpr:' | cut -d: -f10)"; \
       [ "$actual" = "$REDIS_PACKAGE_SIGNING_KEY_FINGERPRINT" ] || { echo "Redis signing key fingerprint mismatch: expected ${REDIS_PACKAGE_SIGNING_KEY_FINGERPRINT}, got ${actual}" >&2; exit 1; }
     # Trust the signing key
     RUN \
