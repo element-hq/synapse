@@ -138,10 +138,15 @@ impl Matcher {
         // We want to to do case-insensitive matching, so we convert to
         // lowercase first.
         let haystack = haystack.to_lowercase();
+        self.is_match_lowercased(&haystack)
+    }
 
+    /// Checks if the glob matches the given haystack, which must already be
+    /// lowercase.
+    pub fn is_match_lowercased(&mut self, haystack: &str) -> Result<bool, Error> {
         match self {
-            Matcher::Regex(regex) => Ok(regex.is_match(&haystack)),
-            Matcher::Whole(whole) => Ok(whole == &haystack),
+            Matcher::Regex(regex) => Ok(regex.is_match(haystack)),
+            Matcher::Whole(whole) => Ok(whole == haystack),
             Matcher::Word { word, regex } => {
                 // If we're looking for a literal word, then we first check if
                 // the haystack contains the word as a substring.
@@ -158,7 +163,7 @@ impl Matcher {
                     regex.insert(compiled_regex)
                 };
 
-                Ok(regex.is_match(&haystack))
+                Ok(regex.is_match(haystack))
             }
         }
     }
@@ -216,6 +221,24 @@ fn tset_glob() -> Result<(), Error> {
 
     assert!(glob_to_regex("@user:foo", GlobMatchType::Word)?.is_match("Some @user:foo test"));
     assert!(glob_to_regex("@user:foo", GlobMatchType::Word)?.is_match("@user:foo"));
+
+    Ok(())
+}
+
+#[test]
+fn test_matcher_is_match_lowercased() -> Result<(), Error> {
+    let mut whole = get_glob_matcher("Simple", GlobMatchType::Whole)?;
+    assert!(whole.is_match_lowercased("simple")?);
+    assert!(!whole.is_match_lowercased("simples")?);
+
+    let mut word = get_glob_matcher("Simple", GlobMatchType::Word)?;
+    assert!(word.is_match_lowercased("some simple.")?);
+    assert!(!word.is_match_lowercased("simples")?);
+
+    // Repeated calls should reuse the compiled word regex without changing
+    // matching behaviour.
+    assert!(word.is_match_lowercased("simple")?);
+    assert!(word.is_match("Some SIMPLE test")?);
 
     Ok(())
 }

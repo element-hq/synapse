@@ -20,7 +20,8 @@
  */
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, Error};
 use lazy_static::lazy_static;
@@ -29,7 +30,7 @@ use pyo3::prelude::*;
 use regex::Regex;
 
 use super::{
-    utils::{get_glob_matcher, get_localpart_from_id, GlobMatchType},
+    utils::{get_glob_matcher, get_localpart_from_id, GlobMatchType, Matcher},
     Action, Condition, EventPropertyIsCondition, FilteredPushRules, KnownCondition,
     SimpleJsonValue,
 };
@@ -41,17 +42,17 @@ lazy_static! {
 
     /// Used to determine which MSC3931 room version feature flags are actually known to
     /// the push evaluator.
-    static ref KNOWN_RVER_FLAGS: Vec<String> = vec![
-        RoomVersionFeatures::ExtensibleEvents.as_str().to_string(),
+    static ref KNOWN_RVER_FLAGS: [&'static str; 1] = [
+        RoomVersionFeatures::ExtensibleEvents.as_str(),
     ];
 
     /// The "safe" rule IDs which are not affected by MSC3932's behaviour (room versions which
     /// declare Extensible Events support ultimately *disable* push rules which do not declare
     /// *any* MSC3931 room_version_supports condition).
-    static ref SAFE_EXTENSIBLE_EVENTS_RULE_IDS: Vec<String> = vec![
-        "global/override/.m.rule.master".to_string(),
-        "global/override/.m.rule.roomnotif".to_string(),
-        "global/content/.m.rule.contains_user_name".to_string(),
+    static ref SAFE_EXTENSIBLE_EVENTS_RULE_IDS: [&'static str; 3] = [
+        "global/override/.m.rule.master",
+        "global/override/.m.rule.roomnotif",
+        "global/content/.m.rule.contains_user_name",
     ];
 }
 
@@ -74,7 +75,7 @@ pub struct PushRuleEvaluator {
     /// includes things like "type" and "content.msgtype".
     flattened_keys: BTreeMap<String, JsonValue>,
 
-    /// The "content.body", if any.
+    /// The lowercased "content.body", if any.
     body: String,
 
     /// True if the event has a m.mentions property. (Note that this is a separate
@@ -111,6 +112,12 @@ pub struct PushRuleEvaluator {
 
     /// If MSC4306 (thread subscriptions) is enabled.
     msc4306_enabled: bool,
+
+    /// Cache of compiled glob matchers for whole-value patterns, keyed by pattern.
+    whole_glob_matchers: RefCell<HashMap<String, Matcher>>,
+
+    /// Cache of compiled glob matchers for word patterns, keyed by pattern.
+    word_glob_matchers: RefCell<HashMap<String, Matcher>>,
 }
 
 #[pymethods]
@@ -145,7 +152,7 @@ impl PushRuleEvaluator {
         msc4306_enabled: bool,
     ) -> Result<Self, Error> {
         let body = match flattened_keys.get("content.body") {
-            Some(JsonValue::Value(SimpleJsonValue::Str(s))) => s.clone().into_owned(),
+            Some(JsonValue::Value(SimpleJsonValue::Str(s))) => s.to_lowercase(),
             _ => String::new(),
         };
 
@@ -162,6 +169,8 @@ impl PushRuleEvaluator {
             msc3931_enabled,
             msc4210_enabled,
             msc4306_enabled,
+            whole_glob_matchers: RefCell::new(HashMap::new()),
+            word_glob_matchers: RefCell::new(HashMap::new()),
         })
     }
 
@@ -187,12 +196,17 @@ impl PushRuleEvaluator {
         display_name: Option<&str>,
         msc4306_thread_subscription_state: Option<bool>,
     ) -> Vec<Action> {
+        let supports_extensible_events = self
+            .room_version_feature_flags
+            .iter()
+            .any(|flag| flag.as_str() == RoomVersionFeatures::ExtensibleEvents.as_str());
+
         'outer: for (push_rule, enabled) in push_rules.iter() {
             if !enabled {
                 continue;
             }
 
-            let rule_id = &push_rule.rule_id().to_string();
+            let rule_id = push_rule.rule_id();
 
             // For backwards-compatibility the legacy mention rules are disabled
             // if the event contains the 'm.mentions' property.
@@ -205,9 +219,7 @@ impl PushRuleEvaluator {
                 continue;
             }
 
-            let extev_flag = &RoomVersionFeatures::ExtensibleEvents.as_str().to_string();
-            let supports_extensible_events = self.room_version_feature_flags.contains(extev_flag);
-            let safe_from_rver_condition = SAFE_EXTENSIBLE_EVENTS_RULE_IDS.contains(rule_id);
+            let safe_from_rver_condition = SAFE_EXTENSIBLE_EVENTS_RULE_IDS.contains(&rule_id);
             let mut has_rver_condition = false;
 
             for condition in push_rule.conditions.iter() {
@@ -379,7 +391,7 @@ impl PushRuleEvaluator {
             KnownCondition::ContainsDisplayName => {
                 if let Some(dn) = display_name {
                     if !dn.is_empty() {
-                        get_glob_matcher(dn, GlobMatchType::Word)?.is_match(&self.body)?
+                        self.glob_matches(dn, GlobMatchType::Word, &self.body)?
                     } else {
                         // We specifically ignore empty display names, as otherwise
                         // they would always match.
@@ -413,9 +425,12 @@ impl PushRuleEvaluator {
                 if !self.msc3931_enabled {
                     false
                 } else {
-                    let flag = feature.to_string();
+                    let flag: &str = &**feature;
                     KNOWN_RVER_FLAGS.contains(&flag)
-                        && self.room_version_feature_flags.contains(&flag)
+                        && self
+                            .room_version_feature_flags
+                            .iter()
+                            .any(|room_flag| room_flag.as_str() == flag)
                 }
             }
             KnownCondition::Msc4306ThreadSubscription { subscribed } => {
@@ -453,8 +468,38 @@ impl PushRuleEvaluator {
             GlobMatchType::Whole
         };
 
-        let mut compiled_pattern = get_glob_matcher(pattern, match_type)?;
-        compiled_pattern.is_match(haystack)
+        let haystack_lowercased: Cow<'_, str> =
+            if key == "content.body" && std::ptr::eq(flattened_event, &self.flattened_keys) {
+                // `self.body` was lowercased once when the evaluator was created.
+                Cow::Borrowed(self.body.as_str())
+            } else {
+                Cow::Owned(haystack.to_lowercase())
+            };
+
+        self.glob_matches(pattern, match_type, &haystack_lowercased)
+    }
+
+    /// Match an already-lowercased haystack against a glob pattern, caching the
+    /// compiled matcher for reuse across calls.
+    fn glob_matches(
+        &self,
+        pattern: &str,
+        match_type: GlobMatchType,
+        haystack_lowercased: &str,
+    ) -> Result<bool, Error> {
+        let mut cache = match match_type {
+            GlobMatchType::Whole => self.whole_glob_matchers.borrow_mut(),
+            GlobMatchType::Word => self.word_glob_matchers.borrow_mut(),
+        };
+
+        if let Some(matcher) = cache.get_mut(pattern) {
+            return matcher.is_match_lowercased(haystack_lowercased);
+        }
+
+        let mut matcher = get_glob_matcher(pattern, match_type)?;
+        let matched = matcher.is_match_lowercased(haystack_lowercased)?;
+        cache.insert(pattern.to_string(), matcher);
+        Ok(matched)
     }
 
     /// Evaluates a `event_property_is` condition.
@@ -644,4 +689,60 @@ fn test_requires_room_version_supports_condition() {
         None,
     );
     assert_eq!(result.len(), 1);
+}
+
+#[test]
+fn test_precomputed_body_lowercase_and_matcher_cache() {
+    use crate::push::EventMatchCondition;
+
+    let mut flattened_keys = BTreeMap::new();
+    flattened_keys.insert(
+        "type".to_string(),
+        JsonValue::Value(SimpleJsonValue::Str(Cow::Borrowed("m.text"))),
+    );
+    flattened_keys.insert(
+        "content.body".to_string(),
+        JsonValue::Value(SimpleJsonValue::Str(Cow::Borrowed("Hello WORLD Bob"))),
+    );
+    let evaluator = PushRuleEvaluator::py_new(
+        flattened_keys,
+        false,
+        10,
+        Some(0),
+        BTreeMap::new(),
+        BTreeMap::new(),
+        true,
+        vec![],
+        true,
+        false,
+        false,
+    )
+    .unwrap();
+
+    // Matching the event body should be case-insensitive using the precomputed
+    // lowercased body, and the compiled matcher should be cached across calls.
+    let word_condition = Condition::Known(KnownCondition::EventMatch(EventMatchCondition {
+        key: "content.body".into(),
+        pattern: "hello*".into(),
+    }));
+    assert!(evaluator.match_condition(&word_condition, None, None, None).unwrap());
+    assert!(evaluator.match_condition(&word_condition, None, None, None).unwrap());
+    assert_eq!(evaluator.word_glob_matchers.borrow().len(), 1);
+    assert_eq!(evaluator.whole_glob_matchers.borrow().len(), 0);
+
+    // Whole-value matching should also be case-insensitive and cached.
+    let whole_condition = Condition::Known(KnownCondition::EventMatch(EventMatchCondition {
+        key: "type".into(),
+        pattern: "M.TEXT".into(),
+    }));
+    assert!(evaluator.match_condition(&whole_condition, None, None, None).unwrap());
+    assert_eq!(evaluator.whole_glob_matchers.borrow().len(), 1);
+    assert_eq!(evaluator.word_glob_matchers.borrow().len(), 1);
+
+    // ContainsDisplayName should use the same prelowercased body and word cache.
+    let display_name_condition = Condition::Known(KnownCondition::ContainsDisplayName);
+    assert!(evaluator
+        .match_condition(&display_name_condition, None, Some("BOB"), None)
+        .unwrap());
+    assert_eq!(evaluator.word_glob_matchers.borrow().len(), 2);
 }
