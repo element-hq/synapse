@@ -531,34 +531,53 @@ class MultiWriterIdGenerator(AbstractStreamIdGenerator):
             current_max = self._max_seen_allocated_stream_id
             self._in_flight_fetches.add(current_max)
 
-        try:
-            with self._lock:
+            try:
+                stream_ids = self._sequence_gen.get_next_mult_txn(txn, n)
+                # Advance the sequence. Check that the result did not roll back
+                # such as what happens with HA Postgres when switching back replicas
+                # after a failover. If a rollback is detected, continue advancing
+                # the sequence until it has caught up to the last current_max. This
+                # is safer than trying to set the Postgres sequence directly, which
+                # can have race conditions between checking and setting the value.
+                # Keep this inside the lock, to avoid accidental and unnecessary
+                # gaps between series of stream_ids on the same Synapse worker.
+                #
+                # Using absolute values is slightly faster than multiple condition
+                # statements checking negatives, because abs() is C optimized.
+                abs_current_max = abs(current_max)
                 while True:
-                    # Advance the sequence. Check that the result did not roll back
-                    # such as what happens with HA Postgres when switching back replicas
-                    # after a failover. If a rollback is detected, continue advancing
-                    # the sequence until it has caught up to the last current_max. This
-                    # is safer than trying to set the Postgres sequence directly, which
-                    # can have race conditions between checking and setting the value.
-                    # Keep this inside the lock, to avoid
-                    stream_ids = self._sequence_gen.get_next_mult_txn(txn, n)
+                    # The count of how many of the tokens can be discarded because they
+                    # were from before the current sequence value.
+                    count = 0
+                    for stream_id in stream_ids:
+                        abs_stream_id = abs(stream_id)
+                        # The smallest sequence value retrieved must be higher than the
+                        # largest current max position. The else statement should be the
+                        # happy path. Exclude the value of 1 here to account for the
+                        # initial sequence value behavior of first real data being 2.
+                        if abs_stream_id <= abs_current_max and abs_stream_id != 1:
+                            count += 1
+                        else:
+                            # Once the stream_id starts being larger than the
+                            # current_max, there is no need to continue checking the rest
+                            break
 
-                    # Using absolute values is slightly faster than multiple condition
-                    # statements checking negatives, because abs() is C optimized.
-                    abs_stream_id = abs(stream_ids[0])
+                    # Just like above, the else statement here should be the happy path.
+                    if count > 0:
+                        # Strip out and replace the values that are unusable to try
+                        # again.
+                        stream_ids = stream_ids[count:]
+                        new_stream_ids = self._sequence_gen.get_next_mult_txn(txn, count)
+                        stream_ids.extend(new_stream_ids)
 
-                    # The happy path is the first condition of this statement. The
-                    # smallest sequence value retrieved must be higher than the largest
-                    # current max position.
-                    if abs_stream_id > abs(current_max) or abs_stream_id == 1:
+                    else:
                         break
 
                 self._unfinished_ids.update(stream_ids)
                 self._max_seen_allocated_stream_id = max(
                     self._max_seen_allocated_stream_id, self._unfinished_ids[-1]
                 )
-        finally:
-            with self._lock:
+            finally:
                 self._in_flight_fetches.remove(current_max)
 
         return stream_ids
