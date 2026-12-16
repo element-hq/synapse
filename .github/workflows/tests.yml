@@ -666,7 +666,7 @@ jobs:
       matrix:
         include:
           - python-version: "3.11"
-            postgres-version: "14"
+            postgres-version: "15"
 
           - python-version: "3.14"
             postgres-version: "17"
