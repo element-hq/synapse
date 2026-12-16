@@ -39,8 +39,8 @@ github.com/h2non/parth v0.0.0-20190131123155-b4df798d6542 h1:2VTzZjLZBgl62/EtslC
 github.com/h2non/parth v0.0.0-20190131123155-b4df798d6542/go.mod h1:Ow0tF8D4Kplbc8s8sSb3V2oUCygFHVp8gC3Dn6U4MNI=
 github.com/hashicorp/go-set/v3 v3.0.0 h1:CaJBQvQCOWoftrBcDt7Nwgo0kdpmrKxar/x2o6pV9JA=
 github.com/hashicorp/go-set/v3 v3.0.0/go.mod h1:IEghM2MpE5IaNvL+D7X480dfNtxjRXZ6VMpK3C8s2ok=
-github.com/matrix-org/complement v0.0.0-20261215232007-bbbec7fff8e5 h1:pRMt6Ac9ku+YrQv8Ll7dbeMFwH4+8dmtmwPqE/KUDIg=
-github.com/matrix-org/complement v0.0.0-20261215232007-bbbec7fff8e5/go.mod h1:YBdfUnaeHMxAejtIFhc6dLV1VIiNShwntRYADQIq588=
+github.com/matrix-org/complement v0.0.0-20261216171421-a8c6a6c5dfb5 h1:VjZgMc0KORbMwmyXGZBiT6VSRo4zagy3JpRlShiEqFM=
+github.com/matrix-org/complement v0.0.0-20261216171421-a8c6a6c5dfb5/go.mod h1:YBdfUnaeHMxAejtIFhc6dLV1VIiNShwntRYADQIq588=
 github.com/matrix-org/gomatrix v0.0.0-20220926102614-ceba4d9f7530 h1:kHKxCOLcHH8r4Fzarl4+Y3K5hjothkVW5z7T1dUM11U=
 github.com/matrix-org/gomatrix v0.0.0-20220926102614-ceba4d9f7530/go.mod h1:/gBX06Kw0exX1HrwmoBibFA98yBk/jxKpGVeyQbff+s=
 github.com/matrix-org/gomatrixserverlib v0.0.0-20260716140101-4fe595dc7f58 h1:S42otjye0YIfq58z0nnKmiOuZDXiy6XlbMpLUmTZAqE=

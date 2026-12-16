@@ -3,7 +3,7 @@ module github.com/element-hq/synapse
 go 1.26.0
 
 require (
-	github.com/matrix-org/complement v0.0.0-20261215232007-bbbec7fff8e5
+	github.com/matrix-org/complement v0.0.0-20261216171421-a8c6a6c5dfb5
 	github.com/matrix-org/gomatrixserverlib v0.0.0-20260716140101-4fe595dc7f58
 	github.com/tidwall/gjson v1.20.7
 )
