@@ -33,7 +33,7 @@ use std::collections::HashMap;
 use pyo3::{
     exceptions::{PyTypeError, PyValueError},
     pyclass, pyfunction, pymethods,
-    types::{PyAnyMethods, PyDict, PyDictMethods},
+    types::{PyAnyMethods, PyBytes, PyDict, PyDictMethods},
     Bound, PyAny, PyResult, Python,
 };
 use pythonize::{depythonize, pythonize};
@@ -238,6 +238,54 @@ pub fn serialize_events<'py>(
                 .transpose()?)
         })
         .collect()
+}
+
+/// Benchmark only: serialize a batch straight to a JSON array, without
+/// building Python objects.
+#[pyfunction]
+#[pyo3(signature = (
+    events,
+    time_now_ms,
+    config,
+    *,
+    bundle_aggregations = None,
+    redaction_map = None,
+    unsigned_additions = None,
+))]
+pub fn serialize_events_json<'py>(
+    py: Python<'py>,
+    events: Vec<(Bound<'py, Event>, Option<String>)>,
+    time_now_ms: i64,
+    config: &SerializeEventConfig,
+    bundle_aggregations: Option<HashMap<String, Bound<'py, BundledAggregations>>>,
+    redaction_map: Option<HashMap<String, Bound<'py, Event>>>,
+    unsigned_additions: Option<HashMap<String, JsonObject>>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let redaction_map = redaction_map.unwrap_or_default();
+    let unsigned_additions = unsigned_additions.unwrap_or_default();
+
+    let mut out = Vec::with_capacity(events.len() * 512);
+    out.push(b'[');
+    for (i, (event, membership)) in events.iter().enumerate() {
+        let serialized = serialize_event(
+            event.get(),
+            time_now_ms,
+            config,
+            membership.as_deref(),
+            bundle_aggregations.as_ref(),
+            &redaction_map,
+            &unsigned_additions,
+            None,
+        )?
+        .expect("no filter supplied, so the event is never filtered out");
+        if i > 0 {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut out, &serialized)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    }
+    out.push(b']');
+    Ok(PyBytes::new(py, &out))
 }
 
 /// The recursive core: serialize a single event, fold in its redaction,
