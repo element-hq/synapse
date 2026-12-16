@@ -41,8 +41,8 @@ from synapse.state import (
     _make_state_cache_entry,
     _state_map_size,
 )
-from synapse.types import JsonDict, MutableStateMap, StateMap
-from synapse.types.state import StateFilter
+from synapse.types import JsonDict, MutableStateMap, StateMap, StateMapDelta
+from synapse.types.state import StateFilter, StateMapWithDelta
 from synapse.util import MutableOverlayMapping
 from synapse.util.macaroons import MacaroonGenerator
 
@@ -123,7 +123,7 @@ class _DummyStore:
         event_id: str,
         room_id: str,
         prev_group: int | None,
-        delta_ids: StateMap[str] | None,
+        delta_ids: StateMapDelta | None,
         current_state_ids: StateMap[str] | None,
     ) -> int:
         state_group = self._next_group
@@ -132,8 +132,9 @@ class _DummyStore:
         if current_state_ids is None:
             assert prev_group is not None
             assert delta_ids is not None
-            current_state_ids = dict(self._group_to_state[prev_group])
-            current_state_ids.update(delta_ids)
+            current_state_ids = StateMapWithDelta(
+                self._group_to_state[prev_group], delta_ids
+            )
 
         self._group_to_state[state_group] = dict(current_state_ids)
 
@@ -155,7 +156,7 @@ class _DummyStore:
 
     async def get_state_group_delta(
         self, name: str
-    ) -> tuple[int | None, StateMap[str] | None]:
+    ) -> tuple[int | None, StateMapDelta | None]:
         return None, None
 
     def register_events(self, events: Iterable[EventBase]) -> None:

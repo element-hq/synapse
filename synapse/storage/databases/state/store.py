@@ -52,7 +52,7 @@ from synapse.storage.engines import PostgresEngine
 from synapse.storage.types import Cursor
 from synapse.storage.util.sequence import build_sequence_generator
 from synapse.types import MutableStateMap, StateKey, StateMap, StateMapDelta
-from synapse.types.state import StateFilter
+from synapse.types.state import StateFilter, StateMapWithDelta
 from synapse.util.caches.descriptors import cached
 from synapse.util.caches.dictionary_cache import DictionaryCache
 from synapse.util.cancellation import cancellable
@@ -144,7 +144,7 @@ class _GetStateGroupDelta:
     """
 
     prev_group: int | None
-    delta_ids: StateMap[str] | None
+    delta_ids: StateMapDelta | None
 
     def __len__(self) -> int:
         return len(self.delta_ids) if self.delta_ids else 0
@@ -1169,13 +1169,7 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
             assert prev_group is not None
             assert delta_ids is not None
             groups = await self._get_state_for_groups([prev_group])
-            new_state = dict(groups[prev_group])
-            for key, state_id in delta_ids.items():
-                if state_id is None:
-                    new_state.pop(key, None)
-                else:
-                    new_state[key] = state_id
-            current_state_ids = new_state
+            current_state_ids = StateMapWithDelta(groups[prev_group], delta_ids)
 
         state_group = await self.db_pool.runInteraction(
             "store_state_group.insert_full_state",

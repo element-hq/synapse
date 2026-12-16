@@ -95,7 +95,7 @@ class StateStorageController:
     @tag_args
     async def get_state_group_delta(
         self, state_group: int
-    ) -> tuple[int | None, StateMap[str] | None]:
+    ) -> tuple[int | None, StateMapDelta | None]:
         """Given a state group try to return a previous group and a delta between
         the old and the new.
 
@@ -103,8 +103,8 @@ class StateStorageController:
             state_group: The state group used to retrieve state deltas.
 
         Returns:
-            A tuple of the previous group and a state map of the event IDs which
-            make up the delta between the old and new state groups.
+            A tuple of the previous group and the delta between the old and new
+            state groups. A key that maps to `None` is removed.
         """
 
         state_group_delta = await self.stores.state.get_state_group_delta(state_group)
@@ -875,8 +875,12 @@ class StateStorageController:
                     user_id = state_key
                     known_joins = cache.hosts_to_joined_users.setdefault(host, set())
 
-                    event = await self.stores.main.get_event(event_id)
-                    if event.membership == Membership.JOIN:
+                    # A removed membership key means the user is not joined.
+                    membership = None
+                    if event_id is not None:
+                        event = await self.stores.main.get_event(event_id)
+                        membership = event.membership
+                    if membership == Membership.JOIN:
                         known_joins.add(user_id)
                     else:
                         known_joins.discard(user_id)

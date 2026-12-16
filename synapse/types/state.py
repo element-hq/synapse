@@ -19,6 +19,7 @@
 # [This file includes modifications made by New Vector Limited]
 #
 #
+import collections.abc
 import logging
 from typing import (
     TYPE_CHECKING,
@@ -26,6 +27,7 @@ from typing import (
     Callable,
     Collection,
     Iterable,
+    Iterator,
     Mapping,
     TypeVar,
 )
@@ -34,7 +36,7 @@ import attr
 from immutabledict import immutabledict
 
 from synapse.api.constants import EventTypes
-from synapse.types import MutableStateMap, StateKey, StateMap
+from synapse.types import MutableStateMap, StateKey, StateMap, StateMapDelta
 
 if TYPE_CHECKING:
     pass  # noqa: used within quoted type hint; flake8 sad
@@ -632,3 +634,41 @@ _ALL_NON_MEMBER_STATE_FILTER = StateFilter(
     types=immutabledict({EventTypes.Member: frozenset()}), include_others=True
 )
 _NONE_STATE_FILTER = StateFilter(types=immutabledict(), include_others=False)
+
+
+@attr.s(slots=True, frozen=True, auto_attribs=True)
+class StateMapWithDelta(collections.abc.Mapping[StateKey, str]):
+    """A read-only state map: `base` with `delta` applied on top, without
+    copying either. A key that maps to `None` in `delta` is absent.
+
+    Note: neither `base` nor `delta` may change while this is in use.
+    """
+
+    base: StateMap[str]
+    delta: StateMapDelta
+
+    def __getitem__(self, key: StateKey) -> str:
+        if key in self.delta:
+            event_id = self.delta[key]
+            if event_id is None:
+                raise KeyError(key)
+            return event_id
+        return self.base[key]
+
+    def __iter__(self) -> Iterator[StateKey]:
+        for key, event_id in self.delta.items():
+            if event_id is not None:
+                yield key
+        for key in self.base:
+            if key not in self.delta:
+                yield key
+
+    def __len__(self) -> int:
+        length = len(self.base)
+        for key, event_id in self.delta.items():
+            if event_id is None:
+                if key in self.base:
+                    length -= 1
+            elif key not in self.base:
+                length += 1
+        return length
