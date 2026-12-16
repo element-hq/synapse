@@ -37,7 +37,7 @@ use pyo3::{
     Bound, PyAny, PyResult, Python,
 };
 use pythonize::{depythonize, pythonize};
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Value};
 
 use crate::{
     events::{
@@ -224,6 +224,7 @@ pub fn serialize_events<'py>(
         .iter()
         .map(|(event, membership)| {
             let serialized = serialize_event(
+                py,
                 event.get(),
                 time_now_ms,
                 config,
@@ -233,9 +234,7 @@ pub fn serialize_events<'py>(
                 &unsigned_additions,
                 filter,
             )?;
-            Ok(serialized
-                .map(|serialized| pythonize(py, &Value::Object(serialized)))
-                .transpose()?)
+            Ok(serialized.map(|serialized| serialized.into_any()))
         })
         .collect()
 }
@@ -249,7 +248,8 @@ pub fn serialize_events<'py>(
 /// If a filter is supplied, this function can return `None` if the event is to be filtered out.
 /// Otherwise, this function never returns `None`.
 #[allow(clippy::too_many_arguments)]
-fn serialize_event(
+fn serialize_event<'py>(
+    py: Python<'py>,
     event: &Event,
     time_now_ms: i64,
     config: &SerializeEventConfig,
@@ -258,9 +258,9 @@ fn serialize_event(
     redaction_map: &HashMap<String, Bound<'_, Event>>,
     unsigned_additions: &HashMap<String, JsonObject>,
     filter: Option<&SerializeEventFilter>,
-) -> PyResult<Option<Map<String, Value>>> {
+) -> PyResult<Option<Bound<'py, PyDict>>> {
     let Some(mut serialized) =
-        serialize_event_value(event, time_now_ms, config, membership, filter)?
+        serialize_event_value(py, event, time_now_ms, config, membership, filter)?
     else {
         // Event was filtered out
         return Ok(None);
@@ -269,28 +269,26 @@ fn serialize_event(
     // If the event was redacted, include the (pre-fetched) redaction event in
     // the serialized event's unsigned section.
     if let Some(redacted_by) = event.internal_metadata.redacted_by()? {
-        unsigned_mut(&mut serialized)?.insert(
-            unsigned_field::REDACTED_BY.to_owned(),
-            Value::String(redacted_by.clone()),
-        );
+        let unsigned = unsigned_mut(py, &serialized)?;
+        unsigned.set_item(unsigned_field::REDACTED_BY, redacted_by.as_str())?;
 
         if let Some(redaction_event) = redaction_map.get(&redacted_by) {
-            let serialized_redaction = Value::Object(
-                serialize_event_value(redaction_event.get(), time_now_ms, config, None, None)?
-                    .expect("no filter supplied, so the event is never filtered out"),
-            );
-            unsigned_mut(&mut serialized)?.insert(
-                unsigned_field::REDACTED_BECAUSE.to_owned(),
-                serialized_redaction.clone(),
-            );
+            let serialized_redaction = serialize_event_value(
+                py,
+                redaction_event.get(),
+                time_now_ms,
+                config,
+                None,
+                None,
+            )?
+            .expect("no filter supplied, so the event is never filtered out");
+            let unsigned = unsigned_mut(py, &serialized)?;
+            unsigned.set_item(unsigned_field::REDACTED_BECAUSE, &serialized_redaction)?;
             // The v1 client format (apply_event_format) copies redacted_because
             // up to the top level, but since we add it after that runs, do it
             // here too.
             if config.as_client_event && config.event_format == EventFormat::ClientV1 {
-                serialized.insert(
-                    unsigned_field::REDACTED_BECAUSE.to_owned(),
-                    serialized_redaction,
-                );
+                serialized.set_item(unsigned_field::REDACTED_BECAUSE, &serialized_redaction)?;
             }
         }
     }
@@ -299,11 +297,11 @@ fn serialize_event(
     // and overlay the event's own unsigned on top, so modules can't clobber
     // existing fields.
     if let Some(adds) = unsigned_additions.get(event.event_id()) {
-        let unsigned = unsigned_mut(&mut serialized)?;
+        let unsigned = unsigned_mut(py, &serialized)?;
         for (key, value) in adds {
             // Don't let modules clobber existing unsigned fields.
-            if let serde_json::map::Entry::Vacant(entry) = unsigned.entry(&**key) {
-                entry.insert(value.clone());
+            if !unsigned.contains(&**key)? {
+                unsigned.set_item(&**key, pythonize(py, value)?)?;
             }
         }
     }
@@ -311,7 +309,7 @@ fn serialize_event(
     // Only include fields that the client has requested.
     if let Some(fields) = &config.event_field_allowlist {
         if !fields.is_empty() {
-            serialized = only_fields(&serialized, fields)?;
+            serialized = only_fields(py, &serialized, fields)?;
         }
     }
 
@@ -320,10 +318,11 @@ fn serialize_event(
     if let Some(bundles) = bundle_aggregations {
         if let Some(aggregation) = bundles.get(event.event_id()) {
             inject_bundled_aggregations(
+                py,
                 time_now_ms,
                 config,
                 aggregation.get(),
-                &mut serialized,
+                &serialized,
                 bundle_aggregations,
                 redaction_map,
                 unsigned_additions,
@@ -337,28 +336,22 @@ fn serialize_event(
 /// Inject an event's bundled aggregations (references, edit, thread summary)
 /// into the `m.relations` section of its serialized `unsigned`.
 #[allow(clippy::too_many_arguments)]
-fn inject_bundled_aggregations(
+fn inject_bundled_aggregations<'py>(
+    py: Python<'py>,
     time_now_ms: i64,
     config: &SerializeEventConfig,
     aggregation: &BundledAggregations,
-    serialized_event: &mut Map<String, Value>,
+    serialized_event: &Bound<'py, PyDict>,
     bundle_aggregations: Option<&HashMap<String, Bound<'_, BundledAggregations>>>,
     redaction_map: &HashMap<String, Bound<'_, Event>>,
     unsigned_additions: &HashMap<String, JsonObject>,
 ) -> PyResult<()> {
-    let mut serialized_aggregations = Map::new();
+    let serialized_aggregations = PyDict::new(py);
 
     if let Some(references) = &aggregation.references {
         if !references.is_empty() {
-            serialized_aggregations.insert(
-                relation_type::REFERENCE.to_owned(),
-                Value::Object(
-                    references
-                        .iter()
-                        .map(|(k, v)| (k.clone().into_string(), v.clone()))
-                        .collect(),
-                ),
-            );
+            serialized_aggregations
+                .set_item(relation_type::REFERENCE, pythonize(py, references)?)?;
         }
     }
 
@@ -368,6 +361,7 @@ fn inject_bundled_aggregations(
         // sender, but per MSC3925 we include the full edit.
         // https://spec.matrix.org/v1.5/client-server-api/#server-side-aggregation-of-mreplace-relationships
         let serialized = serialize_event(
+            py,
             replace.get(),
             time_now_ms,
             config,
@@ -378,8 +372,7 @@ fn inject_bundled_aggregations(
             None,
         )?
         .expect("no filter supplied, so the event is never filtered out");
-        serialized_aggregations
-            .insert(relation_type::REPLACE.to_owned(), Value::Object(serialized));
+        serialized_aggregations.set_item(relation_type::REPLACE, serialized)?;
     }
 
     if let Some(thread) = &aggregation.thread {
@@ -387,6 +380,7 @@ fn inject_bundled_aggregations(
         // The thread's latest event is serialized with the same bundle map, so
         // it may recurse further.
         let serialized_latest = serialize_event(
+            py,
             thread.latest_event.get(),
             time_now_ms,
             config,
@@ -398,27 +392,21 @@ fn inject_bundled_aggregations(
         )?
         .expect("no filter supplied, so the event is never filtered out");
 
-        let mut thread_summary = Map::new();
-        thread_summary.insert("latest_event".to_owned(), Value::Object(serialized_latest));
-        thread_summary.insert(
-            "count".to_owned(),
-            Value::Number(Number::from(thread.count)),
-        );
-        thread_summary.insert(
-            "current_user_participated".to_owned(),
-            Value::Bool(thread.current_user_participated),
-        );
-        serialized_aggregations.insert(
-            relation_type::THREAD.to_owned(),
-            Value::Object(thread_summary),
-        );
+        let thread_summary = PyDict::new(py);
+        thread_summary.set_item("latest_event", serialized_latest)?;
+        thread_summary.set_item("count", thread.count)?;
+        thread_summary.set_item(
+            "current_user_participated",
+            thread.current_user_participated,
+        )?;
+        serialized_aggregations.set_item(relation_type::THREAD, thread_summary)?;
     }
 
     if !serialized_aggregations.is_empty() {
-        let unsigned = unsigned_mut(serialized_event)?;
-        let relations = object_entry_mut(unsigned, unsigned_field::M_RELATIONS)?;
-        for (key, value) in serialized_aggregations {
-            relations.insert(key, value);
+        let unsigned = unsigned_mut(py, serialized_event)?;
+        let relations = object_entry_mut(py, &unsigned, unsigned_field::M_RELATIONS)?;
+        for (key, value) in serialized_aggregations.iter() {
+            relations.set_item(key, value)?;
         }
     }
 
@@ -432,33 +420,22 @@ fn inject_bundled_aggregations(
 ///
 /// If a filter is supplied, this function can return `None` if the event is to be filtered out.
 /// Otherwise, this function never returns `None`.
-fn serialize_event_value(
+fn serialize_event_value<'py>(
+    py: Python<'py>,
     event: &Event,
     time_now_ms: i64,
     config: &SerializeEventConfig,
     membership: Option<&str>,
     filter: Option<&SerializeEventFilter>,
-) -> PyResult<Option<Map<String, Value>>> {
-    let mut d: Map<String, Value> = match serde_json::to_value(&event.parsed_event) {
-        Ok(Value::Object(map)) => map,
-        Ok(_) => {
-            return Err(PyValueError::new_err(
-                "event did not serialize to a JSON object",
-            ))
-        }
-        Err(err) => {
-            return Err(PyValueError::new_err(format!(
-                "Failed to serialize event: {err}"
-            )))
-        }
-    };
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    let d = pythonize(py, &event.parsed_event)
+        .map_err(|err| PyValueError::new_err(format!("Failed to serialize event: {err}")))?
+        .cast_into::<PyDict>()
+        .map_err(|_| PyValueError::new_err("event did not serialize to a JSON object"))?;
 
     // Always include the `event_id` field in a client event. For room version
     // v3+, these aren't in the PDU event JSON.
-    d.insert(
-        EVENT_ID.to_owned(),
-        Value::String(event.event_id().to_owned()),
-    );
+    d.set_item(EVENT_ID, event.event_id())?;
 
     // Replace `age_ts` with `age`, with `age` calculated as the difference
     // between the current time and `age_ts`. This is an optional field in the
@@ -470,13 +447,10 @@ fn serialize_event_value(
     // range (e.g. if the original `age` was close to the maximum i64 value). In
     // that case, just omit `age` rather than erroring (otherwise a once valid
     // event could start failing).
-    let unsigned = unsigned_mut(&mut d)?;
+    let unsigned = unsigned_mut(py, &d)?;
     if let Some(age_ts) = event.unsigned().age_ts()?.and_then(|n| n.as_i64()) {
-        unsigned.insert(
-            unsigned_field::AGE.to_owned(),
-            Value::Number(Number::from(time_now_ms - age_ts)),
-        );
-        unsigned.remove(unsigned_field::AGE_TS);
+        unsigned.set_item(unsigned_field::AGE, time_now_ms - age_ts)?;
+        let _ = unsigned.del_item(unsigned_field::AGE_TS);
     }
 
     // Include the transaction_id / delay_id in the unsigned section if the event
@@ -487,10 +461,7 @@ fn serialize_event_value(
             if let Some(txn_id) = event.internal_metadata.txn_id()? {
                 if let Some(event_device_id) = event.internal_metadata.device_id()? {
                     if Some(event_device_id.as_str()) == requester.device_id.as_deref() {
-                        unsigned_mut(&mut d)?.insert(
-                            unsigned_field::TRANSACTION_ID.to_owned(),
-                            Value::String(txn_id),
-                        );
+                        unsigned.set_item(unsigned_field::TRANSACTION_ID, txn_id)?;
                     }
                 } else {
                     // No device ID is stored for some events: old events, and
@@ -504,38 +475,30 @@ fn serialize_event_value(
                         && requester.access_token_id.is_some()
                         && event_token_id == requester.access_token_id;
                     if token_matches || requester.is_guest || requester.app_service_id.is_some() {
-                        unsigned_mut(&mut d)?.insert(
-                            unsigned_field::TRANSACTION_ID.to_owned(),
-                            Value::String(txn_id),
-                        );
+                        unsigned.set_item(unsigned_field::TRANSACTION_ID, txn_id)?;
                     }
                 }
             }
 
             if let Some(delay_id) = event.internal_metadata.delay_id()? {
-                unsigned_mut(&mut d)?
-                    .insert(unsigned_field::DELAY_ID.to_owned(), Value::String(delay_id));
+                unsigned.set_item(unsigned_field::DELAY_ID, delay_id)?;
             }
         }
     }
 
     // Strip invite/knock room state unless requested.
     if !config.include_stripped_room_state {
-        let unsigned = unsigned_mut(&mut d)?;
-        unsigned.remove(unsigned_field::INVITE_ROOM_STATE);
-        unsigned.remove(unsigned_field::KNOCK_ROOM_STATE);
+        let _ = unsigned.del_item(unsigned_field::INVITE_ROOM_STATE);
+        let _ = unsigned.del_item(unsigned_field::KNOCK_ROOM_STATE);
     }
 
     if config.as_client_event {
-        apply_event_format(config.event_format, &mut d);
+        apply_event_format(config.event_format, &d)?;
     }
 
     // Ensure the room_id field is set for create events in MSC4291 rooms.
     if event.r#type() == M_ROOM_CREATE && event.room_version.msc4291_room_ids_as_hashes {
-        d.insert(
-            ROOM_ID.to_owned(),
-            Value::String(event.room_id().to_owned()),
-        );
+        d.set_item(ROOM_ID, event.room_id())?;
     }
 
     // A redaction stores the redacted event ID in different places depending
@@ -548,25 +511,21 @@ fn serialize_event_value(
         // surfaced JSON null as `None`, and the old code guarded with
         // `e.redacts is not None`.
         if let Some(redacts) = redacts.filter(|v| !v.is_null()) {
-            let redacts = redacts.clone();
+            let redacts = pythonize(py, redacts)?;
             if event.room_version.updated_redaction_rules {
-                d.insert(REDACTS.to_owned(), redacts);
+                d.set_item(REDACTS, redacts)?;
             } else {
-                object_entry_mut(&mut d, CONTENT)?.insert(REDACTS.to_owned(), redacts);
+                object_entry_mut(py, &d, CONTENT)?.set_item(REDACTS, redacts)?;
             }
         }
     }
 
-    let unsigned = unsigned_mut(&mut d)?;
     if config.include_admin_metadata {
         if event.internal_metadata.soft_failed()? {
-            unsigned.insert(unsigned_field::SOFT_FAILED.to_owned(), Value::Bool(true));
+            unsigned.set_item(unsigned_field::SOFT_FAILED, true)?;
         }
         if event.internal_metadata.policy_server_spammy()? {
-            unsigned.insert(
-                unsigned_field::POLICY_SERVER_SPAMMY.to_owned(),
-                Value::Bool(true),
-            );
+            unsigned.set_item(unsigned_field::POLICY_SERVER_SPAMMY, true)?;
         }
     }
 
@@ -578,10 +537,7 @@ fn serialize_event_value(
             .map(|sticky_expiry_until| sticky_expiry_until - time_now_ms)
             .filter(|sticky_remaining_ms| *sticky_remaining_ms > 0);
         if let Some(sticky_remaining_ms) = sticky_remaining_ms {
-            unsigned.insert(
-                unsigned_field::STICKY_TTL.to_owned(),
-                Value::Number(Number::from(sticky_remaining_ms)),
-            );
+            unsigned.set_item(unsigned_field::STICKY_TTL, sticky_remaining_ms)?;
         } else if filter.is_some_and(|filter| filter.sticky_only) {
             // Not sticky, or its stickiness has expired: filter it out.
             return Ok(None);
@@ -589,51 +545,51 @@ fn serialize_event_value(
     }
 
     if let Some(membership) = membership {
-        unsigned.insert(
-            unsigned_field::MEMBERSHIP.to_owned(),
-            Value::String(membership.to_owned()),
-        );
+        unsigned.set_item(unsigned_field::MEMBERSHIP, membership)?;
     }
 
     Ok(Some(d))
 }
 
 /// Apply the client event format transform in place.
-fn apply_event_format(format: EventFormat, d: &mut Map<String, Value>) {
+fn apply_event_format(format: EventFormat, d: &Bound<'_, PyDict>) -> PyResult<()> {
     match format {
         EventFormat::Raw => {}
-        EventFormat::ClientV2 => format_for_client_v2(d),
+        EventFormat::ClientV2 => format_for_client_v2(d)?,
         EventFormat::ClientV2WithoutRoomId => {
-            format_for_client_v2(d);
-            d.remove(ROOM_ID);
+            format_for_client_v2(d)?;
+            let _ = d.del_item(ROOM_ID);
         }
         EventFormat::ClientV1 => {
-            format_for_client_v2(d);
+            format_for_client_v2(d)?;
 
-            let sender = d.get(SENDER).filter(|v| !v.is_null()).cloned();
-            if let Some(sender) = sender {
-                d.insert(USER_ID.to_owned(), sender);
+            if let Some(sender) = d.get_item(SENDER)? {
+                if !sender.is_none() {
+                    d.set_item(USER_ID, sender)?;
+                }
             }
 
-            let mut to_copy = Vec::new();
-            if let Some(Value::Object(unsigned)) = d.get(UNSIGNED) {
-                for key in V1_COPY_KEYS {
-                    if let Some(value) = unsigned.get(key) {
-                        to_copy.push((key.to_owned(), value.clone()));
+            if let Some(unsigned) = d.get_item(UNSIGNED)? {
+                if let Ok(unsigned) = unsigned.cast::<PyDict>() {
+                    for key in V1_COPY_KEYS {
+                        if let Some(value) = unsigned.get_item(key)? {
+                            d.set_item(key, value)?;
+                        }
                     }
                 }
             }
-            for (key, value) in to_copy {
-                d.insert(key, value);
-            }
         }
     }
+    Ok(())
 }
 
-fn format_for_client_v2(d: &mut Map<String, Value>) {
+fn format_for_client_v2(d: &Bound<'_, PyDict>) -> PyResult<()> {
     for key in V2_DROP_KEYS {
-        d.remove(key);
+        if d.contains(key)? {
+            d.del_item(key)?;
+        }
     }
+    Ok(())
 }
 
 /// Serialize an event that only exists as JSON, such as a synthetic event that
@@ -648,19 +604,22 @@ pub fn serialize_synthetic_event<'py>(
     event: Bound<'py, PyAny>,
     config: &SerializeEventConfig,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let mut d: Map<String, Value> = depythonize(&event)?;
+    let d: Map<String, Value> = depythonize(&event)?;
+    let d = pythonize(py, &Value::Object(d))?
+        .cast_into::<PyDict>()
+        .map_err(|_| PyValueError::new_err("event did not serialize to a JSON object"))?;
 
     if config.as_client_event {
-        apply_event_format(config.event_format, &mut d);
+        apply_event_format(config.event_format, &d)?;
     }
 
     if let Some(fields) = &config.event_field_allowlist {
         if !fields.is_empty() {
-            d = only_fields(&d, fields)?;
+            return Ok(only_fields(py, &d, fields)?.into_any());
         }
     }
 
-    Ok(pythonize(py, &Value::Object(d))?)
+    Ok(d.into_any())
 }
 
 // Standalone versions of the client format transforms, re-exported from
@@ -726,54 +685,61 @@ pub fn format_event_for_client_v2_without_room_id(
     Ok(d)
 }
 
-/// Return a mutable reference to `map["unsigned"]`, creating it as an empty
-/// object if it is missing or not an object.
-fn unsigned_mut(map: &mut Map<String, Value>) -> PyResult<&mut Map<String, Value>> {
-    object_entry_mut(map, UNSIGNED)
+/// Return a reference to `map["unsigned"]`, creating it as an empty dict if it
+/// is missing.
+fn unsigned_mut<'py>(
+    py: Python<'py>,
+    map: &Bound<'py, PyDict>,
+) -> PyResult<Bound<'py, PyDict>> {
+    object_entry_mut(py, map, UNSIGNED)
 }
 
-/// Return a mutable reference to `map[key]`, creating it as an empty object if
-/// missing or not an object.
-fn object_entry_mut<'a>(
-    map: &'a mut Map<String, Value>,
+/// Return a reference to `map[key]`, creating it as an empty dict if missing,
+/// and raising `TypeError` if it exists but is not a dict.
+fn object_entry_mut<'py>(
+    py: Python<'py>,
+    map: &Bound<'py, PyDict>,
     key: &str,
-) -> PyResult<&'a mut Map<String, Value>> {
-    let entry = map
-        .entry(key.to_owned())
-        .or_insert_with(|| Value::Object(Map::new()));
+) -> PyResult<Bound<'py, PyDict>> {
+    if let Some(value) = map.get_item(key)? {
+        return value.cast_into::<PyDict>().map_err(|_| {
+            PyTypeError::new_err(format!("Expected an object for key '{key}'"))
+        });
+    }
 
-    let Some(obj) = entry.as_object_mut() else {
-        return Err(PyTypeError::new_err(format!(
-            "Expected an object for key '{key}'"
-        )));
-    };
-
+    let obj = PyDict::new(py);
+    map.set_item(key, &obj)?;
     Ok(obj)
 }
 
-/// Return a new map containing only the given (possibly dotted) field paths,
+/// Return a new dict containing only the given (possibly dotted) field paths,
 /// implementing the `event_field_allowlist` client filter.
-fn only_fields(dictionary: &Map<String, Value>, fields: &[String]) -> PyResult<Map<String, Value>> {
-    let mut output = Map::new();
+fn only_fields<'py>(
+    py: Python<'py>,
+    dictionary: &Bound<'py, PyDict>,
+    fields: &[String],
+) -> PyResult<Bound<'py, PyDict>> {
+    let output = PyDict::new(py);
     for field in fields {
-        copy_field(dictionary, &mut output, &split_field(field))?;
+        copy_field(py, dictionary, &output, &split_field(field))?;
     }
     Ok(output)
 }
 
 /// Copy a single (possibly nested) field path from `src` into `dst`, creating
-/// intermediate objects in `dst` as needed. A missing path is a no-op.
-fn copy_field(
-    src: &Map<String, Value>,
-    dst: &mut Map<String, Value>,
+/// intermediate dicts in `dst` as needed. A missing path is a no-op.
+fn copy_field<'py>(
+    py: Python<'py>,
+    src: &Bound<'py, PyDict>,
+    dst: &Bound<'py, PyDict>,
     field: &[String],
 ) -> PyResult<()> {
     if field.is_empty() {
         return Ok(());
     }
     if field.len() == 1 {
-        if let Some(value) = src.get(&field[0]) {
-            dst.insert(field[0].clone(), value.clone());
+        if let Some(value) = src.get_item(field[0].as_str())? {
+            dst.set_item(field[0].as_str(), value)?;
         }
         return Ok(());
     }
@@ -781,25 +747,28 @@ fn copy_field(
     let (key_to_move, parents) = field.split_last().expect("field is non-empty");
 
     // Drill down into `src`.
-    let mut sub = src;
+    let mut sub = src.clone();
     for parent in parents {
-        match sub.get(parent) {
-            Some(Value::Object(obj)) => sub = obj,
-            _ => return Ok(()),
+        let Some(value) = sub.get_item(parent.as_str())? else {
+            return Ok(());
+        };
+        match value.cast_into::<PyDict>() {
+            Ok(obj) => sub = obj,
+            Err(_) => return Ok(()),
         }
     }
 
-    let Some(value) = sub.get(key_to_move) else {
+    let Some(value) = sub.get_item(key_to_move.as_str())? else {
         return Ok(());
     };
-    let value = value.clone();
 
-    // Build the nested objects in `dst` as required.
-    let mut out = dst;
+    // Build the nested dicts in `dst` as required.
+    let mut out = dst.clone();
     for parent in parents {
-        out = object_entry_mut(out, parent)?;
+        let next = object_entry_mut(py, &out, parent.as_str())?;
+        out = next;
     }
-    out.insert(key_to_move.clone(), value);
+    out.set_item(key_to_move.as_str(), value)?;
 
     Ok(())
 }
@@ -856,7 +825,9 @@ fn unescape(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::split_field;
+    use pyo3::IntoPyObject;
+
+    use super::*;
 
     #[test]
     fn test_split_field() {
@@ -896,5 +867,101 @@ mod tests {
             let expected: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
             assert_eq!(split_field(input), expected, "split_field({input:?})");
         }
+    }
+
+    #[test]
+    fn test_only_fields_with_py_dict() {
+        Python::initialize();
+        Python::attach(|py| {
+            let src = PyDict::new(py);
+            let content = PyDict::new(py);
+            content.set_item("body", "hello").unwrap();
+            content.set_item("other", "ignored").unwrap();
+            src.set_item("content", content).unwrap();
+            src.set_item("type", "m.room.message").unwrap();
+
+            let fields = vec!["content.body".to_owned(), "type".to_owned()];
+            let output = only_fields(py, &src, &fields).unwrap();
+
+            assert_eq!(output.len(), 2);
+            assert_eq!(
+                output
+                    .get_item("type")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<&str>()
+                    .unwrap(),
+                "m.room.message"
+            );
+            let out_content = output
+                .get_item("content")
+                .unwrap()
+                .unwrap()
+                .cast_into::<PyDict>()
+                .unwrap();
+            assert_eq!(out_content.len(), 1);
+            assert_eq!(
+                out_content
+                    .get_item("body")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<&str>()
+                    .unwrap(),
+                "hello"
+            );
+        });
+    }
+
+    #[test]
+    fn test_serialize_event_value_python_dict() {
+        Python::initialize();
+        Python::attach(|py| {
+            let json = r#"{"auth_events":[],"prev_events":[],"type":"m.room.message","sender":"@user:id","content":{"body":"hi"},"depth":0,"room_id":"!room:id","event_id":"$event:id","origin_server_ts":0,"hashes":{},"signatures":{},"unsigned":{"age_ts":1000}}"#;
+            let room_version = (&crate::room_versions::RoomVersion::V1)
+                .into_pyobject(py)
+                .unwrap();
+            let event = Event::new_from_py(py, json, room_version.as_any(), &PyDict::new(py), None)
+                .unwrap();
+            let config = SerializeEventConfig {
+                as_client_event: true,
+                event_format: EventFormat::ClientV2,
+                requester: None,
+                event_field_allowlist: None,
+                include_stripped_room_state: false,
+                include_admin_metadata: false,
+                msc4354_enabled: false,
+            };
+
+            let output = serialize_event_value(py, &event, 1500, &config, None, None)
+                .unwrap()
+                .unwrap();
+
+            assert_eq!(
+                output
+                    .get_item("event_id")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<&str>()
+                    .unwrap(),
+                "$event:id"
+            );
+            let unsigned = output
+                .get_item("unsigned")
+                .unwrap()
+                .unwrap()
+                .cast_into::<PyDict>()
+                .unwrap();
+            assert_eq!(
+                unsigned
+                    .get_item("age")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<i64>()
+                    .unwrap(),
+                500
+            );
+            assert!(unsigned.get_item("age_ts").unwrap().is_none());
+            assert!(output.get_item("hashes").unwrap().is_none());
+        });
     }
 }
