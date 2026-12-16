@@ -907,9 +907,8 @@ class StateTestCase(unittest.TestCase):
             ("d", ""): "E",
         }
 
-        # old_state_1 has fewer differences to new_state than old_state_2, but
-        # the delta involves deleting a key, which isn't allowed in the deltas,
-        # so we should pick old_state_2 as the prev_group.
+        # old_state_1 has fewer differences to new_state than old_state_2, so
+        # we should pick it as the prev_group, although the delta removes a key.
 
         # `old_state_1` has two differences: `a` and `e`
         old_state_1 = {
@@ -930,9 +929,8 @@ class StateTestCase(unittest.TestCase):
 
         entry = _make_state_cache_entry(new_state, {1: old_state_1, 2: old_state_2})
 
-        self.assertEqual(entry.prev_group, 2)
+        self.assertEqual(entry.prev_group, 1)
 
-        # There are three changes from `old_state_2` to `new_state`
-        self.assertEqual(
-            entry.delta_ids, {("a", ""): "E", ("c", ""): "E", ("d", ""): "E"}
-        )
+        # There are two changes from `old_state_1` to `new_state`, and the
+        # removed key maps to `None`.
+        self.assertEqual(entry.delta_ids, {("a", ""): "E", ("e", ""): None})

@@ -1,1 +1,1 @@
-Allow Synapse to store a state group whose changes remove a piece of room state.
+Store a state group that removes a piece of room state as a delta, rather than a full copy of the room state.

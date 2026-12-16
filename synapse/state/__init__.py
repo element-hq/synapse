@@ -50,7 +50,7 @@ from synapse.replication.http.state import ReplicationUpdateCurrentStateRestServ
 from synapse.state import v1, v2
 from synapse.storage.databases.main.event_federation import StateDifference
 from synapse.storage.databases.main.events_worker import EventRedactBehaviour
-from synapse.types import StateMap, StateMapDelta, StrCollection
+from synapse.types import StateKey, StateMap, StateMapDelta, StrCollection
 from synapse.types.state import StateFilter, StateMapWithDelta
 from synapse.util import MutableOverlayMapping
 from synapse.util.async_helpers import Linearizer
@@ -950,19 +950,17 @@ def _make_state_cache_entry(
     # increase cache hits, but we need to make sure that it doesn't
     # end up as a prev_group without being added to the database
 
-    # failing that, look for the closest match.
+    # failing that, look for the closest match. A key that the new state lacks
+    # maps to `None` in the delta.
     prev_group = None
-    delta_ids: StateMap[str] | None = None
+    delta_ids: StateMapDelta | None = None
 
     for old_group, old_state in state_groups_ids.items():
-        if old_state.keys() - new_state.keys():
-            # Currently we don't support deltas that remove keys from the state
-            # map, so we have to ignore this group as a candidate to base the
-            # new group on.
-            continue
-
-        n_delta_ids = {k: v for k, v in new_state.items() if old_state.get(k) != v}
-        if not delta_ids or len(n_delta_ids) < len(delta_ids):
+        n_delta_ids: dict[StateKey, str | None] = {
+            k: v for k, v in new_state.items() if old_state.get(k) != v
+        }
+        n_delta_ids.update((k, None) for k in old_state.keys() - new_state.keys())
+        if delta_ids is None or len(n_delta_ids) < len(delta_ids):
             prev_group = old_group
             delta_ids = n_delta_ids
 
