@@ -20,9 +20,11 @@
 #
 
 import logging
+import math
 from typing import (
     TYPE_CHECKING,
     Iterable,
+    Iterator,
     Mapping,
     Sequence,
     cast,
@@ -64,6 +66,20 @@ logger = logging.getLogger(__name__)
 
 MAX_STATE_DELTA_HOPS = 100
 
+# The size of each level of a room's skip chain, lowest first. See
+# `_skip_target`.
+#
+# Note that we have chosen the levels to be (32,32,32), giving a maximum number
+# of state groups in a given chain to be 32,768. It also means that a given
+# state change is duplicated at most 3 times (one on each level). The maximum
+# depth for a reader is 93 (31+31+31, position 32,767). This is a decent balance
+# between allowing long chains vs not duplicating a given change too often.
+SKIP_CHAIN_LEVELS = (32, 32, 32)
+
+# Ensure that the longer possible chain using skip chain levels does not exceed
+# the max state delta hops.
+assert sum(level - 1 for level in SKIP_CHAIN_LEVELS) < MAX_STATE_DELTA_HOPS
+
 
 state_group_full_copies_counter = Counter(
     "synapse_state_group_full_copies",
@@ -76,12 +92,48 @@ state_group_full_copies_counter = Counter(
 @attr.s(slots=True, frozen=True, auto_attribs=True)
 class _NewStateGroup:
     """A state group to insert: its rows apply on top of `prev_group`, or are the
-    full state if `prev_group` is None."""
+    full state if `prev_group` is None. `same_state_as` is only set for a skip group,
+    see `_choose_delta_base_txn`."""
 
     state_group: int
     event_id: str
     prev_group: int | None
-    rows: StateMap[str]
+    # A skip group's rows can hold tombstones, see `_fold_rows_txn`.
+    rows: StateMap[str | None]
+    chain_pos: int | None = None
+    same_state_as: int | None = None
+
+
+@attr.s(slots=True, frozen=True, auto_attribs=True)
+class _DeltaBase:
+    """Where to store a new state group as a delta. Its rows apply on top of
+    `group`, and it takes position `chain_pos` on the skip chain."""
+
+    group: int
+    chain_pos: int
+
+
+def _skip_target(chain_pos: int) -> int:
+    """Return the position that a state group at `chain_pos` is stored against.
+
+    With `SKIP_CHAIN_LEVELS` = (32, 32, 32):
+
+    - A position that is not a multiple of 32 targets the position before.
+    - A multiple of 32, but not of 1024, targets the previous multiple of 32.
+    - A multiple of 1024 targets the previous multiple of 1024.
+
+    Skip groups hold the multiples of 32. From any position, following the
+    targets reaches position 0 in at most 31 steps per level.
+
+    `chain_pos` must be positive and less than the product of
+    `SKIP_CHAIN_LEVELS`.
+    """
+    place = 1
+    for size in SKIP_CHAIN_LEVELS:
+        if chain_pos % (place * size):
+            break
+        place *= size
+    return chain_pos - place
 
 
 @attr.s(slots=True, frozen=True, auto_attribs=True)
@@ -180,6 +232,10 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
         """Given a state group try to return a previous group and a delta between
         the old and the new.
 
+        A group that is stored against a skip group (see
+        `_choose_delta_base_txn`) returns the group it was written on top of,
+        which has the same state as the skip group.
+
         Returns:
             _GetStateGroupDelta containing prev_group and delta_ids, where both may
             be None. Both are None if the group has no previous group, or if its
@@ -187,16 +243,22 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
         """
 
         def _get_state_group_delta_txn(txn: LoggingTransaction) -> _GetStateGroupDelta:
-            prev_group = self.db_pool.simple_select_one_onecol_txn(
-                txn,
-                table="state_group_edges",
-                keyvalues={"state_group": state_group},
-                retcol="prev_state_group",
-                allow_none=True,
+            # The group that a skip group has the state of can be deleted while
+            # the skip group is in use, so only return it if it still exists.
+            txn.execute(
+                """
+                SELECT e.prev_state_group, parent.id
+                FROM state_group_edges AS e
+                LEFT JOIN state_groups AS prev ON prev.id = e.prev_state_group
+                LEFT JOIN state_groups AS parent ON parent.id = prev.same_state_as
+                WHERE e.state_group = ?
+                """,
+                (state_group,),
             )
-
-            if not prev_group:
+            row = cast(tuple[int, int | None] | None, txn.fetchone())
+            if row is None or not row[0]:
                 return _GetStateGroupDelta(None, None)
+            prev_group = row[1] or row[0]
 
             delta_ids = cast(
                 list[tuple[str, str, str | None]],
@@ -488,8 +550,11 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
         self.db_pool.simple_insert_many_txn(
             txn,
             table="state_groups",
-            keys=("id", "room_id", "event_id"),
-            values=[(g.state_group, room_id, g.event_id) for g in groups],
+            keys=("id", "room_id", "event_id", "chain_pos", "same_state_as"),
+            values=[
+                (g.state_group, room_id, g.event_id, g.chain_pos, g.same_state_as)
+                for g in groups
+            ],
         )
         self.db_pool.simple_insert_many_txn(
             txn,
@@ -511,6 +576,336 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
                 for key, state_id in g.rows.items()
             ],
         )
+
+    def _choose_delta_base_txn(
+        self,
+        txn: LoggingTransaction,
+        room_id: str,
+        event_id: str,
+        prev_group: int,
+    ) -> _DeltaBase | None:
+        """Choose where to store a new state group that is a delta on top of
+        `prev_group`.
+
+        A room's state groups are stored as a tree with skip levels. Each group
+        has a position on a chain that starts at 0 with a full copy, and is
+        stored against the group at the `_skip_target` of its position. Most
+        groups are stored against their parent. Skip groups hold the multiples
+        of 32 and are stored 32 or 1024 positions back, so a read follows at
+        most 31 edges per level back to position 0.
+
+        The new group takes the position after `prev_group`'s, and is usually
+        stored against `prev_group`. If that position is a multiple of 32, this
+        first inserts a skip group there. A skip group has no event of its own.
+        It has the same state as `prev_group`, stored as one delta against its
+        target, which folds in every group in between. The new group is then
+        stored against the skip group, at the position after it, so the rows of
+        the new group are the caller's delta at every position.
+
+        A skip group's `same_state_as` column holds `prev_group`. That is how
+        `get_state_group_delta` finds the group that the new group was written on
+        top of.
+
+        After the last position of the chain the new group starts a new chain as
+        a full copy.
+
+        A `prev_group` with no position was written by an older Synapse, as one
+        of a line of deltas.
+        `_choose_delta_base_on_line_txn` folds the line into a skip group.
+
+        A skip group takes its ID before the caller takes the new group's. The
+        Postgres state query relies on IDs increasing along the edges.
+
+        Args:
+            event_id: The event the new group is for. A skip group records it too.
+
+        Returns:
+            The base to store the new group against, or None if it should be a
+            full copy because its chain is full or a walk passed
+            `MAX_STATE_DELTA_HOPS` groups.
+        """
+        prev_chain_pos = self.db_pool.simple_select_one_onecol_txn(
+            txn,
+            table="state_groups",
+            keyvalues={"id": prev_group},
+            retcol="chain_pos",
+        )
+        chain_len = math.prod(SKIP_CHAIN_LEVELS)
+
+        if prev_chain_pos is None:
+            # `prev_group` is not on a chain yet.
+            return self._choose_delta_base_on_line_txn(
+                txn, room_id, event_id, prev_group
+            )
+
+        # The new group goes at the next position on `prev_group`'s chain.
+        chain_pos = prev_chain_pos + 1
+        if chain_pos >= chain_len:
+            # The chain is full. A position past the end was written with larger
+            # levels.
+            return None
+
+        # If the position is not a multiple of 32, its target is `prev_group`'s
+        # own position. The new group is then a plain delta on `prev_group`.
+        target = _skip_target(chain_pos)
+        if target == prev_chain_pos:
+            return _DeltaBase(prev_group, chain_pos)
+
+        # The position is a multiple of 32, so it needs a skip group. The skip
+        # group has the same state as `prev_group`, but is stored against the
+        # group at `target`. Find that group by walking back along the edges
+        # from `prev_group` until a group's position is at or below `target`.
+        # The skip group's delta folds together the rows of every group the
+        # walk passed.
+        #
+        # For example, at position 64 the walk starts at `prev_group`, at
+        # position 63, and stops at the skip group at 32. The new skip group at
+        # 64 is stored against 32, with the rows of positions 63 down to 33
+        # folded into one delta.
+        #
+        # On an intact chain the walk stops exactly at `target`. If purge or the
+        # state compressor has rewritten edges, it can stop elsewhere, at a full
+        # copy or below `target`. The skip group's state is still that of
+        # `prev_group`. Only the length of reads changes.
+        walk = self._walk_prev_groups_txn(txn, prev_group, target)
+        if walk is None:
+            # Something rewrote the chain's edges, such as the state compressor,
+            # and the walk gave up.
+            return None
+        walked_groups, base, _ = walk
+
+        # The new group goes on top of the skip group, at the position after it.
+        return self._insert_skip_group_txn(
+            txn, room_id, event_id, prev_group, base, walked_groups, chain_pos
+        )
+
+    def _choose_delta_base_on_line_txn(
+        self,
+        txn: LoggingTransaction,
+        room_id: str,
+        event_id: str,
+        prev_group: int,
+    ) -> _DeltaBase | None:
+        """Choose where to store a new state group on top of `prev_group`, which
+        has no position.
+
+        `prev_group` is one of a line of deltas. The line ends at the first
+        group that has a position, or at a full copy, which is the root of a new
+        chain at position 0. A skip group takes the next position on that chain
+        that skip groups hold, and folds the line and the chain down to that
+        position's target. The new group is then as close to the root as its
+        position allows, however long the line was.
+
+        Returns:
+            The base to store the new group against, or None if it should be a
+            full copy because the chain is full or a walk passed
+            `MAX_STATE_DELTA_HOPS` groups.
+        """
+        # Walk the groups with no position, down to the first group that has one
+        # or has no edge.
+        walk = self._walk_prev_groups_txn(txn, prev_group, None)
+        if walk is None:
+            # More than `MAX_STATE_DELTA_HOPS` deltas, which a long batch from an
+            # older Synapse or the state compressor leaves. An older Synapse
+            # writes a full copy at the same limit.
+            return None
+        walked_groups, base, base_chain_pos = walk
+        if base == prev_group:
+            # `prev_group` is a full copy, which acts as position 0 of a new
+            # chain.
+            return _DeltaBase(prev_group, 1)
+
+        # The line is folded into a skip group at a multiple of 32. Which one
+        # depends on what the line ends at.
+        level = SKIP_CHAIN_LEVELS[0]
+        if base_chain_pos is None:
+            # The line ends at a full copy with no position. This is a room whose
+            # state groups were all written by a Synapse without skip chains.
+            # The full copy acts as position 0 of a new chain, so the skip group
+            # takes position 32 and is stored against the full copy.
+            chain_pos = level
+        else:
+            # The line ends at a group on a chain. This is a line an older
+            # Synapse writes on a chain, during a rolling upgrade or after a
+            # rollback.
+            #
+            # The skip group takes the next multiple of 32 above `base`'s
+            # position, and is stored against that position's target. If the
+            # target is further back than `base`, the groups from `base` down to
+            # it are folded in too. For example, with `base` at 40 the skip group
+            # goes at 64 and is stored against 32, and the rows of 40 down to 33
+            # are folded in with the line's. With `base` at 0, the skip group goes
+            # at 32 and is stored against `base` itself.
+            chain_pos = (base_chain_pos // level + 1) * level
+            if chain_pos >= math.prod(SKIP_CHAIN_LEVELS):
+                # Past the end of the chain.
+                return None
+
+            target = _skip_target(chain_pos)
+            if base_chain_pos > target:
+                walk = self._walk_prev_groups_txn(txn, base, target)
+                if walk is None:
+                    return None
+                walked_groups += walk[0]
+                base = walk[1]
+
+        # The new group goes on top of the skip group, at the position after it.
+        return self._insert_skip_group_txn(
+            txn, room_id, event_id, prev_group, base, walked_groups, chain_pos
+        )
+
+    def _insert_skip_group_txn(
+        self,
+        txn: LoggingTransaction,
+        room_id: str,
+        event_id: str,
+        prev_group: int,
+        base: int,
+        walked_groups: list[int],
+        chain_pos: int,
+    ) -> _DeltaBase:
+        """Insert a skip group at `chain_pos` with the state of `prev_group`. It
+        is stored against `base`, with the rows of the `walked_groups` folded
+        into one delta.
+
+        Args:
+            room_id: The room of the new group.
+            event_id: The event the new group is for. The skip group has no event
+                of its own, so it records this one.
+            prev_group: The group that the new group is written on top of. The
+                skip group has its state, and names it in `same_state_as`.
+            base: The group to store the skip group against.
+            walked_groups: The groups from `prev_group` down to `base`, nearest
+                first, not including `base`. Their rows are folded into the skip
+                group's delta.
+            chain_pos: The skip group's position, a multiple of 32.
+
+        Returns:
+            The base for the new group, which is the skip group.
+        """
+        # Check that the skip group's base still exists, and delay its deletion
+        # if one is pending, as the caller did for `prev_group`.
+        if self._state_deletion_store._check_state_groups_and_bump_deletion_txn(
+            txn, {base}
+        ):
+            raise Exception(
+                f"Trying to persist state with unpersisted base group: {base!r}"
+            )
+
+        skip_group = self._state_group_seq_gen.get_next_id_txn(txn)
+        rows = self._fold_rows_txn(txn, walked_groups)
+        self._insert_state_groups_txn(
+            txn,
+            room_id,
+            [_NewStateGroup(skip_group, event_id, base, rows, chain_pos, prev_group)],
+        )
+
+        # The position after a skip group's always has the skip group as its
+        # target.
+        return _DeltaBase(skip_group, chain_pos + 1)
+
+    def _walk_prev_groups_txn(
+        self, txn: LoggingTransaction, state_group: int, target: int | None
+    ) -> tuple[list[int], int, int | None] | None:
+        """Walk back along the `prev_group` edges from `state_group` until a
+        group fails the test below.
+
+        At each group the walk applies a test. If the group passes, the walk
+        steps on to the group it is stored against. The test is:
+
+        - With a `target`, the group's position is above `target`. This finds
+          the group at the target position of a new skip group.
+        - With no `target`, the group's position is NULL. This walks a line of
+          groups with no position down to the first group that has one.
+
+        The walk stops at the first group that fails the test. It also stops at
+        a group with no edge, which is a full copy. The skip group is stored
+        against the group the walk stops at, with the rows of the groups it
+        passed folded in.
+
+        Returns:
+            The groups the walk passed, nearest first, then the group it stopped
+            at and that group's position. None if the walk passed
+            `MAX_STATE_DELTA_HOPS` groups without stopping.
+        """
+        if target is None:
+            keep_walking = "g.chain_pos IS NULL"
+            args: tuple[int, ...] = (state_group, MAX_STATE_DELTA_HOPS + 1)
+        else:
+            keep_walking = "g.chain_pos > ?"
+            args = (state_group, target, MAX_STATE_DELTA_HOPS + 1)
+
+        # Each recursive step tests the group it is on (`g`), and only if that
+        # passes adds the group it is stored against. So the group that fails
+        # the test is still returned, as the last row. A group with no edge adds
+        # nothing, which ends the walk there too.
+        sql = f"""
+            WITH RECURSIVE walk(state_group, depth) AS (
+                SELECT CAST(? AS BIGINT), 0
+                UNION ALL
+                SELECT e.prev_state_group, w.depth + 1
+                FROM walk AS w
+                INNER JOIN state_groups AS g ON g.id = w.state_group
+                INNER JOIN state_group_edges AS e ON e.state_group = w.state_group
+                WHERE {keep_walking} AND w.depth < ?
+            )
+            SELECT w.state_group, g.chain_pos
+            FROM walk AS w
+            INNER JOIN state_groups AS g ON g.id = w.state_group
+            ORDER BY w.depth
+        """
+        txn.execute(sql, args)
+        walk = cast(list[tuple[int, int | None]], txn.fetchall())
+
+        # We cap the walk so that a single state write can't do an unbounded
+        # amount of work, both here and when `_fold_rows_txn` reads the rows of
+        # every group we walked past. Normally walks are short: at most 62
+        # groups on an intact chain, and at most 100 on a line that an older
+        # Synapse wrote. Longer walks only happen after a big batch from an
+        # older Synapse, or when something like the state compressor has
+        # rewritten the edges. Then we give up and the caller writes a full copy
+        # instead, which is what Synapse has always done after 100 deltas. The
+        # full copy starts a new chain, so later writes are cheap again.
+        #
+        # The query goes one step past the cap, so if it returns that extra row
+        # the walk hadn't finished by the cap.
+        if len(walk) > MAX_STATE_DELTA_HOPS + 1:
+            return None
+
+        base, base_chain_pos = walk[-1]
+        return [group for group, _ in walk[:-1]], base, base_chain_pos
+
+    def _fold_rows_txn(
+        self, txn: LoggingTransaction, walked_groups: list[int]
+    ) -> dict[StateKey, str | None]:
+        """Fold the rows of the groups that `_walk_prev_groups_txn` walked, nearest
+        first, into one delta on top of the group the walk stopped at.
+
+        The delta keeps any tombstone (a `None` event ID) that the groups hold,
+        because the group it is on top of may have that key. That only copies a
+        tombstone that is already in the database. The fold never creates one.
+        """
+        rows_by_group: dict[int, dict[StateKey, str | None]] = {
+            g: {} for g in walked_groups
+        }
+        for group, event_type, state_key, event_id in cast(
+            list[tuple[int, str, str, str | None]],
+            self.db_pool.simple_select_many_txn(
+                txn,
+                table="state_groups_state",
+                column="state_group",
+                iterable=walked_groups,
+                keyvalues={},
+                retcols=("state_group", "type", "state_key", "event_id"),
+            ),
+        ):
+            rows_by_group[group][(event_type, state_key)] = event_id
+
+        # Nearer groups win.
+        folded: dict[StateKey, str | None] = {}
+        for group in reversed(walked_groups):
+            folded.update(rows_by_group[group])
+        return folded
 
     @trace
     @tag_args
@@ -535,13 +930,14 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
             txn: LoggingTransaction,
             events_and_context: list[tuple[EventBase, UnpersistedEventContext]],
             prev_group: int,
-        ) -> list[tuple[EventBase, UnpersistedEventContext]]:
+        ) -> tuple[list[tuple[EventBase, UnpersistedEventContext]], int]:
             """Generate and store state groups for the provided events and contexts.
 
             Requires that we have the state as a delta from the last persisted state group.
 
             Returns:
-                A list of state groups
+                The events and contexts, and the number of state groups written as
+                a full copy.
             """
 
             # We need to check that the prev group isn't about to be deleted
@@ -561,45 +957,82 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
                 1 for event, _ in events_and_context if event.is_state()
             )
 
-            state_groups = self._state_group_seq_gen.get_next_mult_txn(
-                txn, num_state_groups
-            )
-
-            new_groups = []
+            # The groups go on the skip chain by the same rules as
+            # `store_state_group`. Most are a plain delta from the group before
+            # them at the next position, which needs nothing from the database,
+            # so they are inserted together. The first group, and a group at a
+            # multiple of 32, go through `_choose_delta_base_txn`. That reads the
+            # groups before it from the database, so the groups so far are
+            # inserted first. It can insert a skip group, and IDs must increase
+            # along the edges, so the IDs of the groups after it are taken
+            # afterwards.
+            new_groups: list[_NewStateGroup] = []
+            state_group_iter: Iterator[int] = iter(())
+            chain_pos: int | None = None
+            full_copies = 0
             sg_before = prev_group
-            state_group_iter = iter(state_groups)
             for event, context in events_and_context:
                 if not event.is_state():
                     context.state_group_after_event = sg_before
                     context.state_group_before_event = sg_before
                     continue
 
+                delta = {(event.type, event.state_key): event.event_id}
+                rows: StateMap[str] = delta
+                base: _DeltaBase | None
+                if chain_pos is not None and (chain_pos + 1) % SKIP_CHAIN_LEVELS[0]:
+                    base = _DeltaBase(sg_before, chain_pos + 1)
+                else:
+                    self._insert_state_groups_txn(txn, room_id, new_groups)
+                    num_state_groups -= len(new_groups)
+                    new_groups = []
+
+                    base = self._choose_delta_base_txn(
+                        txn, room_id, event.event_id, sg_before
+                    )
+                    if base is None:
+                        assert context.state_map_before_event is not None
+                        rows = {**context.state_map_before_event, **delta}
+                        full_copies += 1
+
+                    state_group_iter = iter(
+                        self._state_group_seq_gen.get_next_mult_txn(
+                            txn, num_state_groups
+                        )
+                    )
+
                 sg_after = next(state_group_iter)
-                context.state_group_after_event = sg_after
-                context.state_group_before_event = sg_before
-                context.state_delta_due_to_event = {
-                    (event.type, event.state_key): event.event_id
-                }
+                chain_pos = base.chain_pos if base is not None else 0
                 new_groups.append(
                     _NewStateGroup(
                         sg_after,
                         event.event_id,
-                        sg_before,
-                        context.state_delta_due_to_event,
+                        base.group if base is not None else None,
+                        rows,
+                        chain_pos,
                     )
                 )
+                context.state_group_after_event = sg_after
+                context.state_group_before_event = sg_before
+                context.state_delta_due_to_event = delta
                 sg_before = sg_after
 
             self._insert_state_groups_txn(txn, room_id, new_groups)
 
-            return events_and_context
+            return events_and_context, full_copies
 
-        return await self.db_pool.runInteraction(
+        amended_events_and_context, full_copies = await self.db_pool.runInteraction(
             "store_state_deltas_for_batched.insert_deltas_group",
             insert_deltas_group_txn,
             events_and_context,
             prev_group,
         )
+        # Counted after `runInteraction` returns, as in `store_state_group`.
+        if full_copies:
+            state_group_full_copies_counter.labels(
+                reason="hop_limit", **{SERVER_NAME_LABEL: self.server_name}
+            ).inc(full_copies)
+        return amended_events_and_context
 
     @trace
     @tag_args
@@ -661,17 +1094,19 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
                     % (prev_group,)
                 )
 
-            # if the chain of state group deltas is going too long, we fall back to
-            # persisting a complete state group.
-            potential_hops = self._count_state_group_hops_txn(txn, prev_group)
-            if potential_hops >= MAX_STATE_DELTA_HOPS:
+            base = self._choose_delta_base_txn(txn, room_id, event_id, prev_group)
+            if base is None:
                 return None
 
             state_group = self._state_group_seq_gen.get_next_id_txn(txn)
             self._insert_state_groups_txn(
                 txn,
                 room_id,
-                [_NewStateGroup(state_group, event_id, prev_group, delta_ids)],
+                [
+                    _NewStateGroup(
+                        state_group, event_id, base.group, delta_ids, base.chain_pos
+                    )
+                ],
             )
 
             return state_group
@@ -684,7 +1119,7 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
             self._insert_state_groups_txn(
                 txn,
                 room_id,
-                [_NewStateGroup(state_group, event_id, None, current_state_ids)],
+                [_NewStateGroup(state_group, event_id, None, current_state_ids, 0)],
             )
 
             # Prefill the state group caches with this group.
@@ -745,7 +1180,8 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
         )
         # Counted after `runInteraction` returns. `txn.call_after` callbacks also
         # run for attempts that were retried, so they would count a retried write
-        # twice. A delta is only refused at the hop limit.
+        # twice. A delta is only refused at the hop limit, which includes a full
+        # skip chain.
         state_group_full_copies_counter.labels(
             reason="hop_limit" if prev_group is not None else "no_prev_group",
             **{SERVER_NAME_LABEL: self.server_name},

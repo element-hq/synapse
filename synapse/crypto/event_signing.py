@@ -32,10 +32,9 @@ from unpaddedbase64 import decode_base64, encode_base64
 
 from synapse.api.errors import Codes, SynapseError
 from synapse.api.room_versions import RoomVersion
-from synapse.events import EventBase
+from synapse.events import EventBase, make_event_from_dict
 from synapse.events.utils import prune_event
 from synapse.logging.opentracing import trace
-from synapse.synapse_rust.events import redact_event_dict
 from synapse.types import JsonDict, UserID
 
 logger = logging.getLogger(__name__)
@@ -136,19 +135,14 @@ def compute_event_reference_hash(
 
 
 def compute_event_signature(
-    room_version: RoomVersion,
-    event_dict: JsonDict,
+    event: EventBase,
     signature_name: str,
     signing_key: SigningKey,
 ) -> dict[str, dict[str, str]]:
     """Compute the signature of the event for the given name and key.
 
     Args:
-        room_version: the version of the room that this event is in.
-            (the room version determines the redaction algorithm and hence the
-            json to be signed)
-
-        event_dict: The event as a dict
+        event: The event
 
         signature_name: The name of the entity signing the event
             (typically the server's hostname).
@@ -158,7 +152,7 @@ def compute_event_signature(
     Returns:
         a dictionary in the same format of an event's signatures field.
     """
-    redact_json = redact_event_dict(room_version, event_dict)
+    redact_json = prune_event(event).get_pdu_json()
     redact_json.pop("age_ts", None)
     redact_json.pop("unsigned", None)
     if logger.isEnabledFor(logging.DEBUG):
@@ -167,6 +161,17 @@ def compute_event_signature(
     if logger.isEnabledFor(logging.DEBUG):
         logger.debug("Signed event: %s", encode_canonical_json(redact_json))
     return redact_json["signatures"]
+
+
+def add_hashes(event_dict: JsonDict) -> None:
+    """Add the content hash to the event
+
+    Args:
+        event_dict: The event to add hashes to
+    """
+    name, digest = compute_content_hash(event_dict, hash_algorithm=hashlib.sha256)
+
+    event_dict.setdefault("hashes", {})[name] = encode_base64(digest)
 
 
 def add_hashes_and_signatures(
@@ -186,12 +191,11 @@ def add_hashes_and_signatures(
         signing_key: The key to sign with
     """
 
-    name, digest = compute_content_hash(event_dict, hash_algorithm=hashlib.sha256)
+    add_hashes(event_dict)
 
-    event_dict.setdefault("hashes", {})[name] = encode_base64(digest)
-
+    event = make_event_from_dict(event_dict, room_version)
     event_dict["signatures"] = compute_event_signature(
-        room_version, event_dict, signature_name=signature_name, signing_key=signing_key
+        event, signature_name, signing_key
     )
 
 
@@ -210,17 +214,9 @@ def resign_event(
     e.g. from the event_json table in the database.
     """
     event_dict = ev.get_pdu_json(time_now=time_now)
-    event_dict["signatures"].pop(
-        server_name, None
-    )  # remove existing signatures for this server_name
-    event_dict["signatures"].update(
-        compute_event_signature(
-            ev.room_version,
-            event_dict,
-            server_name,
-            signing_key,
-        )
-    )
+    key_id = f"{signing_key.alg}:{signing_key.version}"
+    signatures = compute_event_signature(ev, server_name, signing_key)
+    event_dict["signatures"][server_name] = {key_id: signatures[server_name][key_id]}
     return event_dict
 
 
