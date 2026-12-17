@@ -37,7 +37,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-28383056.js";
+            window.path_to_searchindex_js = "searchindex-dfc245d5.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-a6e4adb1.js"></script>
@@ -310,7 +310,7 @@ v1.61.0.</p>
 <tr><td>v1.85.0 – v1.91.2</td><td>v1.83.0</td></tr>
 <tr><td>v1.92.0 – v1.97.0</td><td>v1.90.0</td></tr>
 <tr><td>v1.98.0 – v1.105.0</td><td>v1.96.0</td></tr>
-<tr><td>v1.105.1 – v1.167.0</td><td>v1.100.0</td></tr>
+<tr><td>v1.105.1 – v1.167.1</td><td>v1.100.0</td></tr>
 </tbody>
 </table>
 </div>
@@ -341,6 +341,19 @@ before any Synapse workers are started on the new version.)</p>
 and it self-heals after the upgrade completes.</p>
 <p>Where it’s easy to do so, we may make a best-effort attempt at keeping replication compatible
 between adjacent Synapse versions, but administrators should not rely on this.</p>
+<h1 id="upgrading-to-v11680"><a class="header" href="#upgrading-to-v11680">Upgrading to v1.168.0</a></h1>
+<h2 id="rolling-back-from-this-version-can-grow-the-state-tables"><a class="header" href="#rolling-back-from-this-version-can-grow-the-state-tables">Rolling back from this version can grow the state tables</a></h2>
+<p>Synapse no longer writes a full copy of the room state after every 100 state
+changes. To do this, it writes a new kind of state group that no event refers
+to.</p>
+<p>Earlier versions of Synapse read these state groups correctly. When they purge
+the history of a room, though, they treat them as unused and delete them, and
+rewrite every state group that was stored on top of one as a full copy of the
+room state. In a large room that can use a lot of disk space.</p>
+<p>If you roll back to an earlier version after running this one, do not use the
+<a href="admin_api/purge_history_api.html">purge history API</a> and disable any
+<a href="message_retention_policies.html">message retention</a> purge jobs until you have
+upgraded again.</p>
 <h1 id="upgrading-to-v11670"><a class="header" href="#upgrading-to-v11670">Upgrading to v1.167.0</a></h1>
 <h2 id="default-matrixrtc-livekit-endpoints-and-orgmatrixmsc4195stable"><a class="header" href="#default-matrixrtc-livekit-endpoints-and-orgmatrixmsc4195stable">Default MatrixRTC LiveKit endpoints and <code>org.matrix.msc4195.stable</code></a></h2>
 <p>Synapse now serves the LiveKit endpoints from
