@@ -174,6 +174,24 @@ class SlidingSyncBase(unittest.HomeserverTestCase):
 
         return channel.json_body, channel.json_body["pos"]
 
+    def _get_list_room_ids(self, response_body: JsonDict, list_key: str) -> list[str]:
+        """Get the IDs of the rooms in the response that match the given list, in the
+        order the client would sort them (most recent `bump_stamp` first).
+
+        Note: rooms are only included in the response if they have updates, so this
+        only includes rooms that match the list *and* have updates.
+        """
+        rooms: dict[str, JsonDict] = response_body.get("rooms", {})
+        return [
+            room_id
+            for room_id, room in sorted(
+                rooms.items(),
+                key=lambda item: item[1].get("bump_stamp", 0),
+                reverse=True,
+            )
+            if list_key in room.get("lists", [])
+        ]
+
     def _assertRequiredStateIncludes(
         self,
         actual_required_state: Any,
@@ -614,15 +632,9 @@ class SlidingSyncTestCase(SlidingSyncBase):
 
         # Make sure the list includes the room we are joined to
         self.assertListEqual(
-            list(response_body["lists"]["foo-list"]["ops"]),
-            [
-                {
-                    "op": "SYNC",
-                    "range": [0, 99],
-                    "room_ids": [room_id],
-                }
-            ],
-            response_body["lists"]["foo-list"],
+            self._get_list_room_ids(response_body, "foo-list"),
+            [room_id],
+            response_body["rooms"].keys(),
         )
 
     def test_wait_for_sync_token(self) -> None:
@@ -815,7 +827,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         }
         response_body, from_token = self.do_sync(sync_body, tok=user1_tok)
         self.assertIncludes(
-            set(response_body["lists"]["foo-list"]["ops"][0]["room_ids"]),
+            set(self._get_list_room_ids(response_body, "foo-list")),
             {room_id},
             exact=True,
         )
@@ -832,7 +844,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         # We should no longer see the forgotten room
         response_body, _ = self.do_sync(sync_body, since=from_token, tok=user1_tok)
         self.assertIncludes(
-            set(response_body["lists"]["foo-list"]["ops"][0]["room_ids"]),
+            set(self._get_list_room_ids(response_body, "foo-list")),
             set(),
             exact=True,
         )
@@ -864,7 +876,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         response_body, from_token = self.do_sync(sync_body, tok=user1_tok)
         # We should see the room (like normal)
         self.assertIncludes(
-            set(response_body["lists"]["foo-list"]["ops"][0]["room_ids"]),
+            set(self._get_list_room_ids(response_body, "foo-list")),
             {room_id},
             exact=True,
         )
@@ -886,7 +898,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         # We should see the room again after re-joining
         response_body, _ = self.do_sync(sync_body, since=from_token, tok=user1_tok)
         self.assertIncludes(
-            set(response_body["lists"]["foo-list"]["ops"][0]["room_ids"]),
+            set(self._get_list_room_ids(response_body, "foo-list")),
             {room_id},
             exact=True,
         )
@@ -915,7 +927,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         response_body, from_token = self.do_sync(sync_body, tok=user1_tok)
         # We should see the room (like normal)
         self.assertIncludes(
-            set(response_body["lists"]["foo-list"]["ops"][0]["room_ids"]),
+            set(self._get_list_room_ids(response_body, "foo-list")),
             {room_id},
             exact=True,
         )
@@ -938,7 +950,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         # We should see the room again after re-joining
         response_body, _ = self.do_sync(sync_body, since=from_token, tok=user1_tok)
         self.assertIncludes(
-            set(response_body["lists"]["foo-list"]["ops"][0]["room_ids"]),
+            set(self._get_list_room_ids(response_body, "foo-list")),
             {room_id},
             exact=True,
         )
@@ -968,7 +980,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         response_body, from_token = self.do_sync(sync_body, tok=user_tok)
         # We should see the room (like normal)
         self.assertIncludes(
-            set(response_body["lists"]["foo-list"]["ops"][0]["room_ids"]),
+            set(self._get_list_room_ids(response_body, "foo-list")),
             {room_id},
             exact=True,
         )
@@ -984,7 +996,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         if self.use_new_tables:
             # We should see the newly_left room
             self.assertIncludes(
-                set(response_body["lists"]["foo-list"]["ops"][0]["room_ids"]),
+                set(self._get_list_room_ids(response_body, "foo-list")),
                 {room_id},
                 exact=True,
             )
@@ -1035,7 +1047,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         response_body, _ = self.do_sync(sync_body, tok=user1_tok)
         # room_id2 shows up because we haven't ignored the user yet
         self.assertIncludes(
-            set(response_body["lists"]["foo-list"]["ops"][0]["room_ids"]),
+            set(self._get_list_room_ids(response_body, "foo-list")),
             {room_id1, room_id2},
             exact=True,
         )
@@ -1053,7 +1065,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         response_body, _ = self.do_sync(sync_body, tok=user1_tok)
         # The invite for room_id2 should no longer show up because user2 is ignored
         self.assertIncludes(
-            set(response_body["lists"]["foo-list"]["ops"][0]["room_ids"]),
+            set(self._get_list_room_ids(response_body, "foo-list")),
             {room_id1},
             exact=True,
         )
@@ -1096,7 +1108,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         response_body, from_token = self.do_sync(sync_body, tok=user1_tok)
         # User1 only has membership in room_id1 at this point
         self.assertIncludes(
-            set(response_body["lists"]["foo-list"]["ops"][0]["room_ids"]),
+            set(self._get_list_room_ids(response_body, "foo-list")),
             {room_id1},
             exact=True,
         )
@@ -1149,15 +1161,9 @@ class SlidingSyncTestCase(SlidingSyncBase):
         # Make sure the list is sorted in the way we expect (we only sort when the range
         # doesn't include all of the room)
         self.assertListEqual(
-            list(response_body["lists"]["foo-list"]["ops"]),
-            [
-                {
-                    "op": "SYNC",
-                    "range": [0, 1],
-                    "room_ids": [room_id2, room_id1],
-                }
-            ],
-            response_body["lists"]["foo-list"],
+            self._get_list_room_ids(response_body, "foo-list"),
+            [room_id2, room_id1],
+            response_body["rooms"].keys(),
         )
 
         # Make the Sliding Sync request where the range includes *all* of the rooms
@@ -1178,18 +1184,12 @@ class SlidingSyncTestCase(SlidingSyncBase):
             {"foo-list"},
         )
         # Since the range includes all of the rooms, we don't sort the list
-        self.assertEqual(
-            len(response_body["lists"]["foo-list"]["ops"]),
-            1,
-            response_body["lists"]["foo-list"],
-        )
-        op = response_body["lists"]["foo-list"]["ops"][0]
-        self.assertEqual(op["op"], "SYNC")
-        self.assertEqual(op["range"], [0, 99])
         # Note that we don't sort the rooms when the range includes all of the rooms, so
         # we just assert that the rooms are included
         self.assertIncludes(
-            set(op["room_ids"]), {room_id1, room_id2, room_id3}, exact=True
+            set(self._get_list_room_ids(response_body, "foo-list")),
+            {room_id1, room_id2, room_id3},
+            exact=True,
         )
 
     def test_sliced_windows(self) -> None:
@@ -1224,15 +1224,9 @@ class SlidingSyncTestCase(SlidingSyncBase):
         )
         # Make sure the list is sorted in the way we expect
         self.assertListEqual(
-            list(response_body["lists"]["foo-list"]["ops"]),
-            [
-                {
-                    "op": "SYNC",
-                    "range": [0, 0],
-                    "room_ids": [room_id3],
-                }
-            ],
-            response_body["lists"]["foo-list"],
+            self._get_list_room_ids(response_body, "foo-list"),
+            [room_id3],
+            response_body["rooms"].keys(),
         )
 
         # Make the Sliding Sync request for the first two rooms
@@ -1255,15 +1249,9 @@ class SlidingSyncTestCase(SlidingSyncBase):
         )
         # Make sure the list is sorted in the way we expect
         self.assertListEqual(
-            list(response_body["lists"]["foo-list"]["ops"]),
-            [
-                {
-                    "op": "SYNC",
-                    "range": [0, 1],
-                    "room_ids": [room_id3, room_id2],
-                }
-            ],
-            response_body["lists"]["foo-list"],
+            self._get_list_room_ids(response_body, "foo-list"),
+            [room_id3, room_id2],
+            response_body["rooms"].keys(),
         )
 
     def test_rooms_with_no_updates_do_not_come_down_incremental_sync(self) -> None:
@@ -1819,7 +1807,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
         # Test that the excluded room is not in the list ops
         # Make sure the list is sorted in the way we expect
         self.assertIncludes(
-            set(response_body["lists"]["foo-list"]["ops"][0]["room_ids"]),
+            set(self._get_list_room_ids(response_body, "foo-list")),
             {room_id_to_include},
             exact=True,
         )
