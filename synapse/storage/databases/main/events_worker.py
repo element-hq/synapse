@@ -1595,7 +1595,7 @@ class EventsWorkerStore(SQLBaseStore):
                     internal_metadata_dict=internal_metadata,
                     rejected_reason=rejected_reason,
                 )
-            except SynapseError as e:
+            except SynapseError:
                 # Fall back to the old decode-then-canonicalise path for legacy
                 # or malformed rows. This preserves previous behaviour for rows
                 # that need Python canonicalisation before Rust can parse them,
@@ -1632,8 +1632,10 @@ class EventsWorkerStore(SQLBaseStore):
                 # if Synapse cannot rely on the consistency of its database.
                 if d is None:
                     d = _parse_event_json(row, event_id)
+                if d is None:
+                    continue
                 raise DatabaseCorruptionError(
-                    d.get("room_id") if d is not None else None,
+                    cast(str, d.get("room_id")),
                     event_id,
                     original_ev.event_id,
                 )
