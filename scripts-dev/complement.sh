@@ -285,6 +285,7 @@ main() {
     ./tests/msc4140
     ./tests/msc4155
     ./tests/msc4306
+    ./tests/msc4319
     ./tests/msc4222
     ./tests/msc4429
     ./tests/msc4242
