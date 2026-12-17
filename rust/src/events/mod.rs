@@ -57,7 +57,7 @@ use pyo3::{
     types::{PyAnyMethods, PyDict, PyDictMethods, PyList, PyMapping, PyModule, PyModuleMethods},
     wrap_pyfunction, Bound, IntoPyObject, PyAny, PyResult, Python,
 };
-use pythonize::{depythonize, pythonize};
+use pythonize::pythonize;
 use serde_json::Value;
 
 use crate::events::{
@@ -117,7 +117,6 @@ pub fn register_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> 
     child_module.add_class::<serialize::SerializeEventFilter>()?;
     child_module.add_function(wrap_pyfunction!(filter::event_visible_to_server_py, m)?)?;
     child_module.add_function(wrap_pyfunction!(redact_event_py, m)?)?;
-    child_module.add_function(wrap_pyfunction!(redact_event_dict, m)?)?;
     child_module.add_function(wrap_pyfunction!(serialize::serialize_events, m)?)?;
     child_module.add_function(wrap_pyfunction!(serialize::serialize_synthetic_event, m)?)?;
     child_module.add_function(wrap_pyfunction!(serialize::format_event_raw, m)?)?;
@@ -359,6 +358,12 @@ impl Event {
 
     #[getter]
     fn membership<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        if self.r#type() != M_ROOM_MEMBER {
+            return Err(PyAttributeError::new_err(format!(
+                "Cannot access 'membership' on event of type '{}'",
+                self.r#type()
+            )));
+        }
         let content = self.content();
         let value = content.get_field(MEMBERSHIP);
         match value {
@@ -534,7 +539,7 @@ impl Event {
     // event to a Python dict and then delegating to the standard dict methods.
     // We can't remove these functions as third-party modules may rely on them.
 
-    fn __contains__<'py>(&self, py: Python<'py>, key: &str) -> PyResult<bool> {
+    fn __contains__<'py>(&self, py: Python<'py>, key: &Bound<'py, PyAny>) -> PyResult<bool> {
         let dict = self.get_dict(py)?;
         dict.contains(key)
     }
@@ -542,12 +547,18 @@ impl Event {
     /// This is deprecated in favor of `get`, but we still need to support it
     /// for backwards compatibility with modules. This is therefore not exposed
     /// in the type stubs.
-    fn __getitem__<'py>(&self, py: Python<'py>, key: &str) -> PyResult<Bound<'py, PyAny>> {
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let dict = self.get_dict(py)?;
         if dict.contains(key)? {
             dict.get_item(key)
         } else {
-            Err(PyKeyError::new_err(key.to_owned()))
+            // Pass the key inside a 1-tuple, so that a tuple or `None` key stays the
+            // single argument of the `KeyError`, as with a dict.
+            Err(PyKeyError::new_err((key.clone().unbind(),)))
         }
     }
 
@@ -555,7 +566,7 @@ impl Event {
     fn get<'py>(
         &self,
         py: Python<'py>,
-        key: &str,
+        key: &Bound<'py, PyAny>,
         default: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let dict = self.get_dict(py)?;
@@ -760,25 +771,6 @@ fn redact_event_py(event: &Event) -> PyResult<Event> {
     redacted_event.internal_metadata.set_redacted(true)?;
 
     Ok(redacted_event)
-}
-
-/// Returns a pruned version of the given event dict, which removes all keys we
-/// don't know about or think could potentially be dodgy.
-///
-/// Returns the redacted event as a dict.
-#[pyfunction(name = "redact_event_dict")]
-fn redact_event_dict<'py>(
-    py: Python<'py>,
-    room_version: &RoomVersion,
-    event_dict: &'py Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let event_value = depythonize(event_dict)?;
-
-    let redacted = redact(&event_value, room_version)?;
-
-    let redacted_py = pythonize(py, &redacted)?;
-
-    Ok(redacted_py)
 }
 
 #[cfg(test)]
@@ -1032,5 +1024,28 @@ mod tests {
             .contains_key("some_unknown_field"));
 
         assert_eq!(event_value, parsed_value);
+    }
+
+    #[test]
+    fn test_mapping_methods_with_non_str_key() {
+        // The key `1` gets the answers of a dict, through the same Python
+        // calls a module makes: `False`, `KeyError` and the default, not
+        // `TypeError`.
+        Python::initialize();
+        Python::attach(|py| {
+            let json = r#"{"auth_events":[],"prev_events":[],"type":"m.room.message","sender":"@user:id","content":{},"depth":0,"room_id":"!room:id","event_id":"$event:id","origin_server_ts":0,"hashes":{},"signatures":{}}"#;
+            let room_version = (&RoomVersion::V1).into_pyobject(py).unwrap();
+            let event = Event::new_from_py(py, json, room_version.as_any(), &PyDict::new(py), None)
+                .unwrap();
+            let event = Bound::new(py, event).unwrap().into_any();
+            let key = 1i64.into_pyobject(py).unwrap();
+
+            assert!(!event.contains(&key).unwrap());
+            assert!(event
+                .get_item(&key)
+                .unwrap_err()
+                .is_instance_of::<PyKeyError>(py));
+            assert!(event.call_method1("get", (&key,)).unwrap().is_none());
+        });
     }
 }

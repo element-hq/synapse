@@ -55,6 +55,7 @@ from synapse.api.errors import (
     SynapseError,
 )
 from synapse.api.ratelimiting import Ratelimiter
+from synapse.handlers.sso import is_allowed_sso_client_redirect_url
 from synapse.handlers.ui_auth import (
     INTERACTIVE_AUTH_CHECKERS,
     UIAuthSessionDataConstants,
@@ -1832,6 +1833,13 @@ class AuthHandler:
                 registered.
             auth_provider_session_id: The session ID from the SSO IdP received during login.
         """
+        if not is_allowed_sso_client_redirect_url(client_redirect_url):
+            logger.info("Invalid client redirect URL %r", client_redirect_url)
+            self.hs.get_sso_handler().render_error(
+                request, "invalid_redirect_url", "Invalid redirectUrl parameter"
+            )
+            return
+
         # If the account has been deactivated, do not proceed with the login.
         #
         # This gets checked again when the token is submitted but this lets us

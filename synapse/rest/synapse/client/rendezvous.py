@@ -17,6 +17,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from synapse.api.errors import UnrecognizedRequestError
+from synapse.api.ratelimiting import Ratelimiter
 from synapse.http.server import DirectServeJsonResource
 from synapse.http.site import SynapseRequest
 
@@ -32,27 +33,35 @@ class MSC4108RendezvousSessionResource(DirectServeJsonResource):
     def __init__(self, hs: "HomeServer") -> None:
         super().__init__(clock=hs.get_clock())
         self._handler = hs.get_rendezvous_handler()
+        # Creating a session is ratelimited separately, by
+        # `MSC4108RendezvousServlet`.
+        self._requests_ratelimiter = Ratelimiter(
+            store=hs.get_datastores().main,
+            clock=hs.get_clock(),
+            cfg=hs.config.experimental.msc4108_rc_requests,
+        )
+
+    async def _prepare(self, request: SynapseRequest) -> str:
+        """Ratelimit the request, and return the session ID from its path."""
+        # The endpoints are unauthenticated, so are ratelimited by client IP
+        # address.
+        await self._requests_ratelimiter.ratelimit(
+            None, request.getClientAddress().host
+        )
+
+        postpath: list[bytes] = request.postpath  # type: ignore
+        if len(postpath) != 1:
+            raise UnrecognizedRequestError()
+        return postpath[0].decode("ascii")
 
     async def _async_render_GET(self, request: SynapseRequest) -> None:
-        postpath: list[bytes] = request.postpath  # type: ignore
-        if len(postpath) != 1:
-            raise UnrecognizedRequestError()
-        session_id = postpath[0].decode("ascii")
-
+        session_id = await self._prepare(request)
         self._handler.handle_get(request, session_id)
 
-    def _async_render_PUT(self, request: SynapseRequest) -> None:
-        postpath: list[bytes] = request.postpath  # type: ignore
-        if len(postpath) != 1:
-            raise UnrecognizedRequestError()
-        session_id = postpath[0].decode("ascii")
-
+    async def _async_render_PUT(self, request: SynapseRequest) -> None:
+        session_id = await self._prepare(request)
         self._handler.handle_put(request, session_id)
 
-    def _async_render_DELETE(self, request: SynapseRequest) -> None:
-        postpath: list[bytes] = request.postpath  # type: ignore
-        if len(postpath) != 1:
-            raise UnrecognizedRequestError()
-        session_id = postpath[0].decode("ascii")
-
+    async def _async_render_DELETE(self, request: SynapseRequest) -> None:
+        session_id = await self._prepare(request)
         self._handler.handle_delete(request, session_id)

@@ -779,7 +779,7 @@ class RelationsWorkerStore(SQLBaseStore):
             "get_threaded_messages_per_user", _get_threaded_messages_per_user_txn
         )
 
-    @cached()
+    @cached(tree=True)
     def get_thread_participated(self, event_id: str, user_id: str) -> bool:
         raise NotImplementedError()
 
