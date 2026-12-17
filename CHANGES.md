@@ -1,3 +1,34 @@
+# Synapse 1.167.1 (2026-12-17)
+
+This security release addresses several vulnerabilities.
+
+Please upgrade when you can, particularly if your homeserver participates in open federation
+and/or has untrusted local users.
+
+
+## Security Fixes
+
+Critical severity:
+
+- Fix [GHSA-8rmq-64fp-85fp](https://github.com/element-hq/synapse/security/advisories/GHSA-8rmq-64fp-85fp): room authorisation rules can be bypassed over federation.
+- Fix [GHSA-gww6-985p-v6q7](https://github.com/element-hq/synapse/security/advisories/GHSA-gww6-985p-v6q7): remote homeservers can forge events from local users in rooms with a third-party invite.
+- Fix [GHSA-x5rg-w87j-96q7](https://github.com/element-hq/synapse/security/advisories/GHSA-x5rg-w87j-96q7): remote homeservers can make Synapse sign arbitrary events as its own users.
+- Fix [GHSA-85qm-j8xp-c5c8](https://github.com/element-hq/synapse/security/advisories/GHSA-85qm-j8xp-c5c8): remote homeservers can forge usable invites into any room.
+- Fix [GHSA-5932-7xvf-gh5q](https://github.com/element-hq/synapse/security/advisories/GHSA-5932-7xvf-gh5q): remote homeservers can enable any local user to join any local room.
+
+Moderate severity:
+
+- Fix [GHSA-g6m5-2jr6-xcjx](https://github.com/element-hq/synapse/security/advisories/GHSA-g6m5-2jr6-xcjx): reflected XSS via `redirectUrl` in legacy SSO login.
+
+Other:
+
+- Bump `serde_json` from v1.0.151 -> v1.0.157 to patch [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650).
+
+## Updates to the Docker image
+
+- Refactor workerized Docker scripts to use named types like `WorkerType`. ([\#20592](https://github.com/element-hq/synapse/pull/20592))
+
+
 # Synapse 1.167.0 (2026-12-08)
 
 Please check [the relevant section in the upgrade notes](https://github.com/element-hq/synapse/blob/develop/docs/upgrade.md#upgrading-to-v11670) as this release includes built-in support for [MSC4195](https://github.com/matrix-org/matrix-spec-proposals/pull/4195) LiveKit endpoints.
