@@ -57,7 +57,7 @@ use pyo3::{
     types::{PyAnyMethods, PyDict, PyDictMethods, PyList, PyMapping, PyModule, PyModuleMethods},
     wrap_pyfunction, Bound, IntoPyObject, PyAny, PyResult, Python,
 };
-use pythonize::{depythonize, pythonize};
+use pythonize::pythonize;
 use serde_json::Value;
 
 use crate::events::{
@@ -117,7 +117,6 @@ pub fn register_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> 
     child_module.add_class::<serialize::SerializeEventFilter>()?;
     child_module.add_function(wrap_pyfunction!(filter::event_visible_to_server_py, m)?)?;
     child_module.add_function(wrap_pyfunction!(redact_event_py, m)?)?;
-    child_module.add_function(wrap_pyfunction!(redact_event_dict, m)?)?;
     child_module.add_function(wrap_pyfunction!(serialize::serialize_events, m)?)?;
     child_module.add_function(wrap_pyfunction!(serialize::serialize_synthetic_event, m)?)?;
     child_module.add_function(wrap_pyfunction!(serialize::format_event_raw, m)?)?;
@@ -359,6 +358,12 @@ impl Event {
 
     #[getter]
     fn membership<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        if self.r#type() != M_ROOM_MEMBER {
+            return Err(PyAttributeError::new_err(format!(
+                "Cannot access 'membership' on event of type '{}'",
+                self.r#type()
+            )));
+        }
         let content = self.content();
         let value = content.get_field(MEMBERSHIP);
         match value {
@@ -766,25 +771,6 @@ fn redact_event_py(event: &Event) -> PyResult<Event> {
     redacted_event.internal_metadata.set_redacted(true)?;
 
     Ok(redacted_event)
-}
-
-/// Returns a pruned version of the given event dict, which removes all keys we
-/// don't know about or think could potentially be dodgy.
-///
-/// Returns the redacted event as a dict.
-#[pyfunction(name = "redact_event_dict")]
-fn redact_event_dict<'py>(
-    py: Python<'py>,
-    room_version: &RoomVersion,
-    event_dict: &'py Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let event_value = depythonize(event_dict)?;
-
-    let redacted = redact(&event_value, room_version)?;
-
-    let redacted_py = pythonize(py, &redacted)?;
-
-    Ok(redacted_py)
 }
 
 #[cfg(test)]
