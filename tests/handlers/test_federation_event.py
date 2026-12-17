@@ -22,6 +22,7 @@ from unittest import mock
 
 from twisted.internet.testing import MemoryReactor
 
+from synapse.api.constants import RejectedReason
 from synapse.api.errors import AuthError, StoreError
 from synapse.api.room_versions import RoomVersion, RoomVersions
 from synapse.event_auth import (
@@ -1183,6 +1184,299 @@ class FederationEventHandlerTests(unittest.FederatingHomeserverTestCase):
                 new_state_map[("m.room.member", bert_user_id)],
                 bert_member_event.event_id,
                 "Rejected kick event unexpectedly became part of room state.",
+            )
+
+    def test_auth_and_persist_outliers_cascades_rejection(self) -> None:
+        """A rejected event in an outlier batch must cause events in the same batch
+        that cite it in `auth_events` (and their descendants) to be rejected too.
+        """
+        eve_user_id = f"@eve:{self.OTHER_SERVER_NAME}"
+        main_store = self.hs.get_datastores().main
+
+        creator_user_id = self.register_user("creator", "test")
+        creator_tok = self.login("creator", "test")
+        room_id = self.helper.create_room_as(
+            room_creator=creator_user_id, tok=creator_tok
+        )
+        room_version = self.get_success(main_store.get_room_version(room_id))
+
+        admin_user_id = self.register_user("admin", "test")
+        admin_tok = self.login("admin", "test")
+        self.helper.join(room_id, user=admin_user_id, tok=admin_tok)
+
+        self.helper.send_state(
+            room_id,
+            "m.room.power_levels",
+            {
+                "users": {admin_user_id: 50},
+                "users_default": 0,
+                "events_default": 0,
+                "state_default": 50,
+                "ban": 50,
+                "kick": 50,
+                "redact": 50,
+            },
+            tok=creator_tok,
+        )
+
+        eve_member_event = self.get_success(
+            event_injection.inject_member_event(self.hs, room_id, eve_user_id, "join")
+        )
+        initial_state_map = self.get_success(
+            main_store.get_partial_current_state_ids(room_id)
+        )
+        legit_pl_id = initial_state_map[("m.room.power_levels", "")]
+        admin_member_id = initial_state_map[("m.room.member", admin_user_id)]
+
+        promoted_pl_content = {
+            "users": {admin_user_id: 50, eve_user_id: 100},
+            "users_default": 0,
+            "events_default": 0,
+            "state_default": 50,
+            "ban": 50,
+            "kick": 50,
+            "redact": 50,
+        }
+
+        base_ts = eve_member_event.origin_server_ts + 100
+        # A: Eve (PL 0) tries to grant herself PL 100 citing the real power_levels.
+        # Fails auth rule 10.
+        event_a = make_test_event(
+            self.add_hashes_and_signatures_from_other_server(
+                {
+                    "type": "m.room.power_levels",
+                    "state_key": "",
+                    "room_id": room_id,
+                    "sender": eve_user_id,
+                    "prev_events": [eve_member_event.event_id],
+                    "auth_events": [legit_pl_id, eve_member_event.event_id],
+                    "origin_server_ts": base_ts,
+                    "depth": 100,
+                    "content": promoted_pl_content,
+                }
+            ),
+            room_version,
+        )
+
+        # B: Same self-promotion, citing A as its power_levels auth event.
+        # Must be rejected by rule 2.3 because A is rejected in the same batch.
+        event_b = make_test_event(
+            self.add_hashes_and_signatures_from_other_server(
+                {
+                    "type": "m.room.power_levels",
+                    "state_key": "",
+                    "room_id": room_id,
+                    "sender": eve_user_id,
+                    "prev_events": [event_a.event_id],
+                    "auth_events": [event_a.event_id, eve_member_event.event_id],
+                    "origin_server_ts": base_ts + 100,
+                    "depth": 101,
+                    "content": promoted_pl_content,
+                }
+            ),
+            room_version,
+        )
+
+        # C: Eve bans the admin, citing B as its power_levels auth event.
+        # Must also be rejected by rule 2.3 because B is rejected in the same batch.
+        event_c = make_test_event(
+            self.add_hashes_and_signatures_from_other_server(
+                {
+                    "type": "m.room.member",
+                    "state_key": admin_user_id,
+                    "room_id": room_id,
+                    "sender": eve_user_id,
+                    "prev_events": [event_b.event_id],
+                    "auth_events": [
+                        event_b.event_id,
+                        eve_member_event.event_id,
+                        admin_member_id,
+                    ],
+                    "origin_server_ts": base_ts + 200,
+                    "depth": 102,
+                    "content": {"membership": "ban"},
+                }
+            ),
+            room_version,
+        )
+
+        # Pass in reverse order to also exercise topological sorting.
+        has_rejected = self.get_success(
+            self.hs.get_federation_event_handler()._auth_and_persist_outliers(
+                room_id, [event_c, event_b, event_a]
+            )
+        )
+        self.assertTrue(has_rejected)
+
+        for ev in (event_a, event_b, event_c):
+            self.assertEqual(
+                self.get_success(main_store.get_rejection_reason(ev.event_id)),
+                RejectedReason.AUTH_ERROR,
+                f"Expected {ev.event_id} to be rejected",
+            )
+
+    def test_auth_and_persist_outliers_invite_only_rejection_cascade(self) -> None:
+        """An invalid invite in an invite-only room followed by chained joins in the
+        same outlier batch must all be rejected so state resolution cannot admit the user.
+        """
+        ghost_user_id = f"@ghost:{self.OTHER_SERVER_NAME}"
+        eve_user_id = f"@eve:{self.OTHER_SERVER_NAME}"
+        main_store = self.hs.get_datastores().main
+
+        alice_user_id = self.register_user("alice", "test")
+        alice_tok = self.login("alice", "test")
+        room_id = self.helper.create_room_as(
+            room_creator=alice_user_id, tok=alice_tok, is_public=False
+        )
+        room_version = self.get_success(main_store.get_room_version(room_id))
+
+        initial_state_map = self.get_success(
+            main_store.get_partial_current_state_ids(room_id)
+        )
+        create_event_id = initial_state_map[("m.room.create", "")]
+        base_ts = int(self.clock.time_msec()) + 100
+
+        # I: ghost (not in the room) invites eve -> fails auth.
+        invite_event = make_test_event(
+            self.add_hashes_and_signatures_from_other_server(
+                {
+                    "type": "m.room.member",
+                    "state_key": eve_user_id,
+                    "room_id": room_id,
+                    "sender": ghost_user_id,
+                    "prev_events": [create_event_id],
+                    "auth_events": [],
+                    "origin_server_ts": base_ts,
+                    "depth": 100,
+                    "content": {"membership": "invite"},
+                }
+            ),
+            room_version,
+        )
+
+        # J1: eve joins citing the rejected invite.
+        j1_event = make_test_event(
+            self.add_hashes_and_signatures_from_other_server(
+                {
+                    "type": "m.room.member",
+                    "state_key": eve_user_id,
+                    "room_id": room_id,
+                    "sender": eve_user_id,
+                    "prev_events": [create_event_id],
+                    "auth_events": [invite_event.event_id],
+                    "origin_server_ts": base_ts + 100,
+                    "depth": 101,
+                    "content": {"membership": "join"},
+                }
+            ),
+            room_version,
+        )
+
+        # J2: eve updates join displayname citing J1.
+        j2_event = make_test_event(
+            self.add_hashes_and_signatures_from_other_server(
+                {
+                    "type": "m.room.member",
+                    "state_key": eve_user_id,
+                    "room_id": room_id,
+                    "sender": eve_user_id,
+                    "prev_events": [create_event_id],
+                    "auth_events": [j1_event.event_id],
+                    "origin_server_ts": base_ts + 200,
+                    "depth": 102,
+                    "content": {"membership": "join", "displayname": "eve"},
+                }
+            ),
+            room_version,
+        )
+
+        has_rejected = self.get_success(
+            self.hs.get_federation_event_handler()._auth_and_persist_outliers(
+                room_id, [j2_event, j1_event, invite_event]
+            )
+        )
+        self.assertTrue(has_rejected)
+
+        for ev in (invite_event, j1_event, j2_event):
+            self.assertEqual(
+                self.get_success(main_store.get_rejection_reason(ev.event_id)),
+                RejectedReason.AUTH_ERROR,
+                f"Expected {ev.event_id} to be rejected",
+            )
+
+    def test_auth_and_persist_outliers_drops_events_with_missing_auth_events(
+        self,
+    ) -> None:
+        """Events whose auth_events cannot be found (and their children in the same
+        batch) are dropped rather than persisted as rejected.
+        """
+        eve_user_id = f"@eve:{self.OTHER_SERVER_NAME}"
+        main_store = self.hs.get_datastores().main
+
+        creator_user_id = self.register_user("creator", "test")
+        creator_tok = self.login("creator", "test")
+        room_id = self.helper.create_room_as(
+            room_creator=creator_user_id, tok=creator_tok
+        )
+        room_version = self.get_success(main_store.get_room_version(room_id))
+
+        initial_state_map = self.get_success(
+            main_store.get_partial_current_state_ids(room_id)
+        )
+        create_event_id = initial_state_map[("m.room.create", "")]
+        base_ts = int(self.clock.time_msec()) + 100
+
+        # Event referencing an unknown auth event -> should be dropped.
+        event_with_missing_auth = make_test_event(
+            self.add_hashes_and_signatures_from_other_server(
+                {
+                    "type": "m.room.member",
+                    "state_key": eve_user_id,
+                    "room_id": room_id,
+                    "sender": eve_user_id,
+                    "prev_events": [create_event_id],
+                    "auth_events": ["$nonexistent_auth_event"],
+                    "origin_server_ts": base_ts,
+                    "depth": 100,
+                    "content": {"membership": "join"},
+                }
+            ),
+            room_version,
+        )
+
+        # Child citing the dropped event -> should also be dropped.
+        child_event = make_test_event(
+            self.add_hashes_and_signatures_from_other_server(
+                {
+                    "type": "m.room.member",
+                    "state_key": eve_user_id,
+                    "room_id": room_id,
+                    "sender": eve_user_id,
+                    "prev_events": [event_with_missing_auth.event_id],
+                    "auth_events": [event_with_missing_auth.event_id],
+                    "origin_server_ts": base_ts + 100,
+                    "depth": 101,
+                    "content": {"membership": "join", "displayname": "eve"},
+                }
+            ),
+            room_version,
+        )
+
+        has_rejected = self.get_success(
+            self.hs.get_federation_event_handler()._auth_and_persist_outliers(
+                room_id, [child_event, event_with_missing_auth]
+            )
+        )
+        self.assertFalse(has_rejected)
+
+        for ev in (event_with_missing_auth, child_event):
+            self.assertIsNone(
+                self.get_success(
+                    main_store.get_event(
+                        ev.event_id, allow_none=True, allow_rejected=True
+                    )
+                ),
+                f"Expected {ev.event_id} to be dropped rather than persisted",
             )
 
 

@@ -28,6 +28,8 @@ from typing import (
     Sequence,
 )
 
+from pydantic import ValidationError
+
 from synapse.api.constants import Direction, EduTypes, StateDag
 from synapse.api.errors import Codes, SynapseError
 from synapse.api.room_versions import RoomVersions
@@ -35,6 +37,11 @@ from synapse.api.urls import FEDERATION_UNSTABLE_PREFIX, FEDERATION_V2_PREFIX
 from synapse.federation.transport.server._base import (
     Authenticator,
     BaseFederationServlet,
+)
+from synapse.handlers.matrixrtc_livekit import (
+    FEDERATION_MSC4195_UNSTABLE_PREFIX,
+    GET_TOKEN_PATH,
+    no_local_sfu_error,
 )
 from synapse.http.servlet import (
     parse_boolean,
@@ -50,6 +57,7 @@ from synapse.media._base import DEFAULT_MAX_TIMEOUT_MS, MAXIMUM_ALLOWED_MAX_TIME
 from synapse.media.thumbnailer import ANIMATED_THUMBNAIL_TYPE, ThumbnailProvider
 from synapse.types import JsonDict
 from synapse.util import SYNAPSE_VERSION
+from synapse.util.events import ThirdPartyInviteSigned
 from synapse.util.ratelimitutils import FederationRateLimiter
 
 if TYPE_CHECKING:
@@ -554,7 +562,9 @@ class FederationThirdPartyInviteExchangeServlet(BaseFederationServerServlet):
         query: dict[bytes, list[bytes]],
         room_id: str,
     ) -> tuple[int, JsonDict]:
-        await self.handler.on_exchange_third_party_invite_request(content)
+        await self.handler.on_exchange_third_party_invite_request(
+            origin, room_id, content
+        )
         return 200, {}
 
 
@@ -670,7 +680,9 @@ class On3pidBindServlet(BaseFederationServerServlet):
             last_exception = None
             for invite in content["invites"]:
                 try:
-                    if "signed" not in invite or "token" not in invite["signed"]:
+                    try:
+                        ThirdPartyInviteSigned.model_validate(invite.get("signed"))
+                    except ValidationError:
                         message = (
                             "Rejecting received notification of third-"
                             "party invite without signed: %s" % (invite,)
@@ -909,6 +921,33 @@ class FederationMediaThumbnailServlet(BaseFederationServerServlet):
         self.media_repo.mark_recently_accessed(None, media_id)
 
 
+class FederationMatrixRtcLiveKitGetTokenServlet(BaseFederationServlet):
+    """Default implementation of `POST /_matrix/federation/v1/rtc/livekit/get_token`
+    from MSC4195. Used when no application service proxies the LiveKit endpoints.
+    By default, a server has no SFU of its own, so every request is rejected.
+    """
+
+    PATH = GET_TOKEN_PATH
+    CATEGORY = "Federation requests"
+
+    async def on_POST(
+        self, origin: str, content: JsonDict, query: dict[bytes, list[bytes]]
+    ) -> tuple[int, JsonDict]:
+        raise no_local_sfu_error()
+
+
+class FederationUnstableMatrixRtcLiveKitGetTokenServlet(
+    FederationMatrixRtcLiveKitGetTokenServlet
+):
+    """The unstable variant of `FederationMatrixRtcLiveKitGetTokenServlet`, retained
+    for servers that don't yet request the stable endpoint.
+
+    Tracked in: https://github.com/element-hq/synapse/issues/20519
+    """
+
+    PREFIX = FEDERATION_MSC4195_UNSTABLE_PREFIX
+
+
 FEDERATION_SERVLET_CLASSES: tuple[type[BaseFederationServlet], ...] = (
     FederationSendServlet,
     FederationEventServlet,
@@ -941,4 +980,6 @@ FEDERATION_SERVLET_CLASSES: tuple[type[BaseFederationServlet], ...] = (
     FederationV1SendKnockServlet,
     FederationMakeKnockServlet,
     FederationAccountStatusServlet,
+    FederationMatrixRtcLiveKitGetTokenServlet,
+    FederationUnstableMatrixRtcLiveKitGetTokenServlet,
 )

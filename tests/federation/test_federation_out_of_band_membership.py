@@ -25,7 +25,7 @@ import time
 import urllib.parse
 from http import HTTPStatus
 from typing import Any, Callable, TypeVar
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import attr
 from parameterized import parameterized
@@ -33,6 +33,7 @@ from parameterized import parameterized
 from twisted.internet.testing import MemoryReactor
 
 from synapse.api.constants import EventContentFields, EventTypes, Membership
+from synapse.api.errors import HttpResponseException
 from synapse.api.room_versions import RoomVersion, RoomVersions
 from synapse.events import EventBase, make_event_from_dict
 from synapse.events.utils import strip_event
@@ -51,6 +52,7 @@ from synapse.types.handlers.sliding_sync import (
 from synapse.util.clock import Clock
 
 from tests import unittest
+from tests.test_utils import event_injection
 from tests.test_utils.event_builders import make_test_event, make_test_pdu_event
 from tests.utils import test_timeout
 
@@ -816,3 +818,432 @@ class OutOfBandMembershipStateAfterTests(unittest.FederatingHomeserverTestCase):
         )
         self.assertEqual(channel.code, HTTPStatus.OK, channel.json_body)
         self.assertNotIn(room_id, channel.json_body.get("rooms", {}).get("leave", {}))
+
+
+class _OutOfBandInviteTestCase(unittest.FederatingHomeserverTestCase):
+    """Helpers for tests of out-of-band invites received over federation `/invite`."""
+
+    servlets = [
+        admin.register_servlets,
+        login.register_servlets,
+        room.register_servlets,
+        sync.register_servlets,
+    ]
+
+    def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
+        super().prepare(reactor, clock, hs)
+        self.store = hs.get_datastores().main
+        self.storage_controllers = hs.get_storage_controllers()
+
+        self.alice = self.register_user("alice", "pass")
+        self.alice_tok = self.login("alice", "pass")
+        # A local user who has never been in the room.
+        self.bob = self.register_user("bob", "pass")
+        self.bob_tok = self.login("bob", "pass")
+
+        # A user on the remote server, who is NOT in the room.
+        self.mallory = f"@mallory:{self.OTHER_SERVER_NAME}"
+        # A user on the remote server who will be joined to the room.
+        self.rita = f"@rita:{self.OTHER_SERVER_NAME}"
+
+        self.ts = self.clock.time_msec()
+
+    def _alice_creates_private_room(
+        self, room_version: RoomVersion, join_rule: str = "invite"
+    ) -> str:
+        self.assertNotEqual(join_rule, "public")  # we're making a private room
+
+        room_id = self.helper.create_room_as(
+            self.alice,
+            is_public=False,
+            room_version=room_version.identifier,
+            tok=self.alice_tok,
+        )
+        if join_rule != "invite":  # e.g. for 'knock'
+            self.helper.send_state(
+                room_id,
+                EventTypes.JoinRules,
+                {"join_rule": join_rule},
+                tok=self.alice_tok,
+            )
+        return room_id
+
+    def _send_remote_invite(
+        self,
+        room_id: str,
+        room_version: RoomVersion,
+        *,
+        sender: str,
+        target: str,
+        auth_events: list[str],
+        prev_events: list[str],
+        depth: int = 10,
+    ) -> str:
+        """Send an invite from `sender` (a remote user) to `target` (a local user)
+        over federation `/invite`."""
+        event_dict: JsonDict = {
+            "room_id": room_id,
+            "sender": sender,
+            "depth": depth,
+            "origin_server_ts": self.ts,
+            "type": EventTypes.Member,
+            "state_key": target,
+            "content": {"membership": Membership.INVITE},
+            "auth_events": auth_events,
+            "prev_events": prev_events,
+        }
+        self.add_hashes_and_signatures_from_other_server(event_dict, room_version)
+        event_id = make_test_event(dict(event_dict), room_version).event_id
+
+        channel = self.make_signed_federation_request(
+            "PUT",
+            f"/_matrix/federation/v2/invite/{room_id}/{event_id}",
+            content={
+                "event": event_dict,
+                "invite_room_state": [],
+                "room_version": room_version.identifier,
+            },
+        )
+        self.assertEqual(channel.code, HTTPStatus.OK, channel.json_body)
+
+        membership, member_event_id = self.get_success(
+            self.store.get_local_current_membership_for_user_in_room(target, room_id)
+        )
+        self.assertEqual(membership, Membership.INVITE)
+        self.assertEqual(member_event_id, event_id)
+        return event_id
+
+    def _send_invite_from_outside_room(
+        self, room_id: str, room_version: RoomVersion, *, target: str
+    ) -> str:
+        """Send an invite to `target` from mallory, who is not in the room."""
+        return self._send_remote_invite(
+            room_id,
+            room_version,
+            sender=self.mallory,
+            target=target,
+            auth_events=[],
+            prev_events=[],
+        )
+
+    def _assert_bob_not_in_room(self, room_id: str) -> None:
+        state = self.get_success(
+            self.storage_controllers.state.get_current_state_ids(room_id)
+        )
+        self.assertNotIn((EventTypes.Member, self.bob), state)
+        self.assertNotIn(
+            self.bob, self.get_success(self.store.get_users_in_room(room_id))
+        )
+        # sanity check: bob can't scrollback
+        channel = self.make_request(
+            "GET",
+            f"/_matrix/client/v3/rooms/{room_id}/messages?dir=b",
+            access_token=self.bob_tok,
+        )
+        self.assertEqual(channel.code, HTTPStatus.FORBIDDEN, channel.json_body)
+
+
+class OutOfBandInviteNotInRoomStateTests(_OutOfBandInviteTestCase):
+    """
+    Tests for out-of-band invites (received over `/invite`) to a room we are
+    participating in, which the room state doesn't allow (e.g. sent by a server that
+    isn't in the room).
+
+    Such an invite must not be used to authorise a local membership change.
+    """
+
+    def make_homeserver(self, reactor: MemoryReactor, clock: Clock) -> HomeServer:
+        # The remote server refuses any request we make to it (e.g. `/make_leave`
+        # when rejecting its invite).
+        self.federation_http_client = Mock()
+        self.federation_http_client.get_json = AsyncMock(
+            side_effect=HttpResponseException(
+                HTTPStatus.FORBIDDEN, "Forbidden", b'{"errcode": "M_FORBIDDEN"}'
+            )
+        )
+        return self.setup_test_homeserver(
+            federation_http_client=self.federation_http_client
+        )
+
+    @parameterized.expand(
+        [
+            (RoomVersions.V10, "invite"),
+            (RoomVersions.V11, "invite"),
+            (RoomVersions.V12, "invite"),
+            (RoomVersions.V12, "knock"),
+        ]
+    )
+    def test_cannot_join_with_invite_from_server_outside_room(
+        self, room_version: RoomVersion, join_rule: str
+    ) -> None:
+        """
+        A local user can't join an invite-only room we are in by using an invite sent
+        over federation by a server that isn't in the room.
+        """
+        room_id = self._alice_creates_private_room(room_version, join_rule)
+
+        # Neither mallory nor bob are in the private room.
+        self._send_invite_from_outside_room(room_id, room_version, target=self.bob)
+
+        # Bob tries to join, and should not be able to.
+        self.helper.join(
+            room_id, self.bob, tok=self.bob_tok, expect_code=HTTPStatus.FORBIDDEN
+        )
+        self._assert_bob_not_in_room(room_id)
+
+    @parameterized.expand([("never_joined",), ("left",), ("banned",)])
+    def test_can_reject_invite_from_server_outside_room(
+        self, previous_membership: str
+    ) -> None:
+        """
+        A local user can still reject an invite that a server outside the room sent
+        them, whatever their membership in the room state. The rejection is an
+        out-of-band leave, and doesn't touch the room state.
+        """
+        room_version = RoomVersions.V12
+        room_id = self._alice_creates_private_room(room_version)
+        if previous_membership == "left":
+            self.helper.invite(room_id, self.alice, self.bob, tok=self.alice_tok)
+            self.helper.join(room_id, self.bob, tok=self.bob_tok)
+            self.helper.leave(room_id, self.bob, tok=self.bob_tok)
+        elif previous_membership == "banned":
+            self.helper.ban(room_id, self.alice, self.bob, tok=self.alice_tok)
+        state_before = self.get_success(
+            self.storage_controllers.state.get_current_state_ids(room_id)
+        )
+
+        # mallory is not in the private room.
+        invite_event_id = self._send_invite_from_outside_room(
+            room_id, room_version, target=self.bob
+        )
+
+        # The remote server refuses `/make_leave`, so we reject the invite with a
+        # local out-of-band leave. (If bob already left, this request is identical to
+        # his previous leave, which must not be returned as a duplicate.)
+        self.helper.leave(room_id, self.bob, tok=self.bob_tok)
+
+        membership, leave_event_id = self.get_success(
+            self.store.get_local_current_membership_for_user_in_room(self.bob, room_id)
+        )
+        self.assertEqual(membership, Membership.LEAVE)
+        assert leave_event_id is not None
+        leave_event = self.get_success(self.store.get_event(leave_event_id))
+        self.assertTrue(leave_event.internal_metadata.is_out_of_band_membership())
+        self.assertEqual(leave_event.prev_event_ids(), [invite_event_id])
+
+        # The room state is untouched.
+        self.assertEqual(
+            self.get_success(
+                self.storage_controllers.state.get_current_state_ids(room_id)
+            ),
+            state_before,
+        )
+        self.assertNotIn(
+            self.bob, self.get_success(self.store.get_users_in_room(room_id))
+        )
+
+        # The invite is no longer shown to bob.
+        channel = self.make_request("GET", "/sync", access_token=self.bob_tok)
+        self.assertEqual(channel.code, HTTPStatus.OK, channel.json_body)
+        self.assertNotIn(room_id, channel.json_body.get("rooms", {}).get("invite", {}))
+
+    def test_joined_user_with_invite_from_server_outside_room_can_leave(self) -> None:
+        """
+        An invite from a server outside the room replaces a joined user's local
+        membership. The user can still leave the room with a real leave event, rather
+        than only rejecting the invite.
+        """
+        room_version = RoomVersions.V12
+        room_id = self._alice_creates_private_room(room_version)
+        self.helper.invite(room_id, self.alice, self.bob, tok=self.alice_tok)
+        self.helper.join(room_id, self.bob, tok=self.bob_tok)
+
+        # mallory is not in the private room.
+        self._send_invite_from_outside_room(room_id, room_version, target=self.bob)
+
+        self.helper.leave(room_id, self.bob, tok=self.bob_tok)
+
+        state = self.get_success(
+            self.storage_controllers.state.get_current_state_ids(room_id)
+        )
+        leave_event = self.get_success(
+            self.store.get_event(state[(EventTypes.Member, self.bob)])
+        )
+        self.assertEqual(leave_event.membership, Membership.LEAVE)
+        self.assertEqual(leave_event.sender, self.bob)
+        self.assertFalse(leave_event.internal_metadata.is_out_of_band_membership())
+        self.assertNotIn(
+            self.bob, self.get_success(self.store.get_users_in_room(room_id))
+        )
+        membership, member_event_id = self.get_success(
+            self.store.get_local_current_membership_for_user_in_room(self.bob, room_id)
+        )
+        self.assertEqual(membership, Membership.LEAVE)
+        self.assertEqual(member_event_id, leave_event.event_id)
+
+    def test_can_join_with_valid_invite_not_yet_received_over_send(self) -> None:
+        """
+        A valid invite from a remote member of the room, which we have received over
+        `/invite` but not yet over `/send`, can still be used to join (#18075).
+        """
+        room_version = RoomVersions.V12
+        room_id = self._alice_creates_private_room(room_version)
+
+        # rita joins from the remote server
+        self.get_success(
+            event_injection.inject_member_event(
+                self.hs, room_id, self.alice, Membership.INVITE, target=self.rita
+            )
+        )
+        rita_join = self.get_success(
+            event_injection.inject_member_event(
+                self.hs, room_id, self.rita, Membership.JOIN
+            )
+        )
+        state = self.get_success(
+            self.storage_controllers.state.get_current_state_ids(room_id)
+        )
+
+        invite_event_id = self._send_remote_invite(
+            room_id,
+            room_version,
+            sender=self.rita,
+            target=self.bob,
+            auth_events=[
+                state[(EventTypes.PowerLevels, "")],
+                state[(EventTypes.JoinRules, "")],
+                rita_join.event_id,
+            ],
+            prev_events=[rita_join.event_id],
+        )
+
+        self.helper.join(room_id, self.bob, tok=self.bob_tok)
+
+        membership, join_event_id = self.get_success(
+            self.store.get_local_current_membership_for_user_in_room(self.bob, room_id)
+        )
+        self.assertEqual(membership, Membership.JOIN)
+        assert join_event_id is not None
+        join_event = self.get_success(self.store.get_event(join_event_id))
+        self.assertIn(invite_event_id, join_event.auth_event_ids())
+        self.assertIn(self.bob, self.get_success(self.store.get_users_in_room(room_id)))
+
+
+class OutOfBandInviteReceivedWhileNotInRoomTests(_OutOfBandInviteTestCase):
+    """
+    An invite received while we weren't in the room (so it couldn't be checked
+    against the room) must not authorise a local join after we rejoin the room.
+    """
+
+    def make_homeserver(self, reactor: MemoryReactor, clock: Clock) -> HomeServer:
+        self.federation_transport_client = Mock(
+            spec=["make_membership_event", "send_join_v2"]
+        )
+        self.federation_transport_client.make_membership_event = AsyncMock()
+        self.federation_transport_client.send_join_v2 = AsyncMock()
+        return self.setup_test_homeserver(
+            federation_transport_client=self.federation_transport_client
+        )
+
+    def _is_host_in_room(self, room_id: str) -> bool:
+        return self.get_success(
+            self.hs.get_event_auth_handler().is_host_in_room(room_id, self.hs.hostname)
+        )
+
+    def test_cannot_join_with_invite_received_while_not_in_room(self) -> None:
+        room_version = RoomVersions.V12
+        room_id = self._alice_creates_private_room(room_version)
+
+        # rita (on the remote server) joins, then alice leaves: the local server is no longer in
+        # the room.
+        self.get_success(
+            event_injection.inject_member_event(
+                self.hs, room_id, self.alice, Membership.INVITE, target=self.rita
+            )
+        )
+        self.get_success(
+            event_injection.inject_member_event(
+                self.hs, room_id, self.rita, Membership.JOIN
+            )
+        )
+        state_before_leave = dict(
+            self.get_success(
+                self.storage_controllers.state.get_current_state_ids(room_id)
+            )
+        )
+        self.helper.leave(room_id, self.alice, tok=self.alice_tok)
+        self.assertFalse(self._is_host_in_room(room_id))
+        _, alice_leave_id = self.get_success(
+            self.store.get_local_current_membership_for_user_in_room(
+                self.alice, room_id
+            )
+        )
+        assert alice_leave_id is not None
+        alice_leave = self.get_success(self.store.get_event(alice_leave_id))
+
+        # While we are outside the room, Mallory (who is not in the room) invites bob.
+        self._send_invite_from_outside_room(room_id, room_version, target=self.bob)
+
+        # rita invites alice back, and alice rejoins through rita's server.
+        state = dict(state_before_leave)
+        state[(EventTypes.Member, self.alice)] = alice_leave_id
+        alice_invite_id = self._send_remote_invite(
+            room_id,
+            room_version,
+            sender=self.rita,
+            target=self.alice,
+            auth_events=[
+                state[(EventTypes.PowerLevels, "")],
+                state[(EventTypes.JoinRules, "")],
+                state[(EventTypes.Member, self.rita)],
+                alice_leave_id,
+            ],
+            prev_events=[alice_leave_id],
+            depth=alice_leave.depth + 1,
+        )
+        self.federation_transport_client.make_membership_event.return_value = {
+            "room_version": room_version.identifier,
+            "event": {
+                "type": EventTypes.Member,
+                "room_id": room_id,
+                "sender": self.alice,
+                "state_key": self.alice,
+                "content": {"membership": Membership.JOIN},
+                "prev_events": [alice_invite_id],
+                "auth_events": [
+                    state[(EventTypes.PowerLevels, "")],
+                    state[(EventTypes.JoinRules, "")],
+                    alice_invite_id,
+                ],
+                "depth": alice_leave.depth + 2,
+                "origin_server_ts": self.ts,
+            },
+        }
+        state[(EventTypes.Member, self.alice)] = alice_invite_id
+        self.federation_transport_client.send_join_v2.return_value = SendJoinResponse(
+            auth_events=[],
+            state=[
+                make_test_pdu_event(
+                    self.get_success(self.store.get_event(event_id)).get_pdu_json(),
+                    room_version,
+                )
+                for event_id in state.values()
+            ],
+            event_dict={},
+            event=None,
+        )
+        self.helper.join(room_id, self.alice, tok=self.alice_tok)
+        self.federation_transport_client.send_join_v2.assert_awaited_once()
+        self.assertTrue(self._is_host_in_room(room_id))
+
+        # bob's invite is still his membership, but it doesn't let him join.
+        membership, _ = self.get_success(
+            self.store.get_local_current_membership_for_user_in_room(self.bob, room_id)
+        )
+        self.assertEqual(membership, Membership.INVITE)
+        self.helper.join(
+            room_id, self.bob, tok=self.bob_tok, expect_code=HTTPStatus.FORBIDDEN
+        )
+        # bob's join was attempted locally, not through another server.
+        self.federation_transport_client.send_join_v2.assert_awaited_once()
+        self._assert_bob_not_in_room(room_id)
