@@ -1019,6 +1019,9 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
                         errcode=Codes.BAD_STATE,
                     )
 
+                if old_membership in ["ban", "leave"] and action == "kick":
+                    raise AuthError(403, "The target user is not in the room")
+
                 if old_state:
                     # The membership (and, for guests, the kind) is added to the
                     # content when the event is created, so include it when
@@ -1043,9 +1046,6 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
                             old_state.event_id,
                             old_state.internal_metadata.stream_ordering,
                         )
-
-                if old_membership in ["ban", "leave"] and action == "kick":
-                    raise AuthError(403, "The target user is not in the room")
 
                 # we don't allow people to reject invites to the server notice
                 # room, but they can leave it once they are joined.

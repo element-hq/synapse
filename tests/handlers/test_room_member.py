@@ -493,6 +493,28 @@ class RoomMemberMasterHandlerTestCase(HomeserverTestCase):
 
         self.assertEqual(initial_count, new_count)
 
+    def test_kick_user_who_has_already_left(self) -> None:
+        """Kicking a user who is no longer in the room is refused, even
+        when the request is identical to the original kick.
+        """
+        self.helper.join(self.room_id, user=self.bob, tok=self.bob_token)
+
+        channel = self.make_request(
+            "POST",
+            f"/_matrix/client/v3/rooms/{self.room_id}/kick",
+            {"user_id": self.bob, "reason": "testing"},
+            access_token=self.alice_token,
+        )
+        self.assertEqual(channel.code, 200, channel.json_body)
+
+        channel = self.make_request(
+            "POST",
+            f"/_matrix/client/v3/rooms/{self.room_id}/kick",
+            {"user_id": self.bob, "reason": "testing"},
+            access_token=self.alice_token,
+        )
+        self.assertEqual(channel.code, 403, channel.json_body)
+
     def _receive_invite_from_remote_server(self) -> str:
         """
         Has a remote server invite bob to a room our server is not in.
