@@ -178,7 +178,7 @@ class PostgresSequenceGenerator(SequenceGenerator):
             sql = f"""
                 SELECT setval('{self._sequence_name}', GREATEST(
                     (SELECT last_value FROM pg_sequences WHERE sequencename = '{self._sequence_name}'),
-                    ({table_sql})
+                    ({max_stream_id})
                 ));
             """
             txn.execute(sql)
