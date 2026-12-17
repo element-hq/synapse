@@ -2443,6 +2443,8 @@ class RoomShutdownHandler:
         # to send formatted (HTML) messages. Use `.get` because older scheduled
         # tasks (and the v1 API) do not have this key.
         new_room_message_content = params.get("new_room_message_content")
+        # Copy the content dict so that the event content does not share mutable
+        # state with the stored shutdown parameters (which can be reused).
         message_content: JsonDict = (
             dict(new_room_message_content)
             if new_room_message_content is not None

@@ -31,6 +31,7 @@ from synapse.api.filtering import Filter
 from synapse.events.utils import (
     FilteredEvent,
     SerializeEventConfig,
+    validate_canonicaljson,
 )
 from synapse.handlers.pagination import (
     PURGE_ROOM_ACTION_NAME,
@@ -177,14 +178,17 @@ class RoomRestV2Servlet(RestServlet):
             )
 
         new_room_message_content = content.get("new_room_message_content")
-        if new_room_message_content is not None and not isinstance(
-            new_room_message_content, dict
-        ):
-            raise SynapseError(
-                HTTPStatus.BAD_REQUEST,
-                "Param 'new_room_message_content' must be an object, if given",
-                Codes.BAD_JSON,
-            )
+        if new_room_message_content is not None:
+            if not isinstance(new_room_message_content, dict):
+                raise SynapseError(
+                    HTTPStatus.BAD_REQUEST,
+                    "Param 'new_room_message_content' must be an object, if given",
+                    Codes.BAD_JSON,
+                )
+            # Reject values that cannot be sent in an event (e.g. floats or
+            # out-of-range integers) now, rather than failing partway through
+            # the background room shutdown.
+            validate_canonicaljson(new_room_message_content)
 
         if not RoomID.is_valid(room_id):
             raise SynapseError(

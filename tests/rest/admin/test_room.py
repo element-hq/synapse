@@ -1241,6 +1241,22 @@ class DeleteRoomV2TestCase(unittest.HomeserverTestCase):
         self.assertEqual(400, channel.code, msg=channel.json_body)
         self.assertEqual(Codes.BAD_JSON, channel.json_body["errcode"])
 
+    def test_delete_room_new_room_message_content_not_canonical_json(self) -> None:
+        """Values that cannot be sent in an event are rejected up front."""
+        for value in ({"body": "hi", "custom": 1.5}, {"body": "hi", "custom": 2**53}):
+            with self.subTest(value=value):
+                channel = self.make_request(
+                    "DELETE",
+                    self.url.encode("ascii"),
+                    content={
+                        "new_room_user_id": self.admin_user,
+                        "new_room_message_content": value,
+                    },
+                    access_token=self.admin_user_tok,
+                )
+                self.assertEqual(400, channel.code, msg=channel.json_body)
+                self.assertEqual(Codes.BAD_JSON, channel.json_body["errcode"])
+
     def test_delete_same_room_twice(self) -> None:
         """Test that the call for delete a room at second time gives an exception."""
 

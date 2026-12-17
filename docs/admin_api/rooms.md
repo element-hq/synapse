@@ -769,15 +769,7 @@ The following JSON body parameters are available:
 * `new_room_message_content` - Optional. An object containing the full content of the first
               message sent into the new room, for example a formatted (HTML) `m.text` message.
               When set, it overrides `message`. This parameter is only available with
-              [Version 2](#version-2-new-version) of the API. Example:
-              ```json
-              {
-                  "body": "Hello, world!",
-                  "formatted_body": "<h1>Hello, world!</h1>",
-                  "msgtype": "m.text",
-                  "format": "org.matrix.custom.html"
-              }
-              ```
+              [Version 2](#version-2-new-version) of the API.
 * `block` - Optional. If set to `true`, this room will be added to a blocking list,
             preventing future attempts to join the room. Rooms can be blocked
             even if they're not yet known to the homeserver (only with
