@@ -38,10 +38,10 @@ use futures::{
     stream::{FusedStream, Peekable},
     FutureExt, StreamExt, TryStreamExt,
 };
-use pyo3::{exceptions::PyRuntimeError, marker::Ungil, PyErr, PyResult};
+use pyo3::{marker::Ungil, PyErr, PyResult};
 use tokio_postgres::RowStream;
 
-use crate::database::postgres::pg_err_to_py;
+use crate::database::postgres::errors::{pg_err_to_py, InterfaceError};
 
 /// What the cursor state machine needs from the row stream beyond
 /// [`futures::Stream`] itself.
@@ -102,9 +102,6 @@ pub enum CursorQueryState<S = PgRowStream> {
         /// Live row stream for the current query.
         stream: S,
         /// Column names of the result set, empty if it has no rows.
-        ///
-        /// TODO: not read yet. Kept for a PEP-249 `Cursor.description`
-        /// accessor.
         description: Vec<String>,
     },
     /// The result set has been fully consumed and its end reported. A fetch
@@ -113,11 +110,7 @@ pub enum CursorQueryState<S = PgRowStream> {
     /// `fetch_*` is an error. `rowcount` still returns the count.
     Closed {
         /// Column names of the result set, carried over from
-        /// [`CursorQueryState::Active`]. See the TODO there.
-        #[expect(
-            dead_code,
-            reason = "for PEP-249's `Cursor.description`, which isn't exposed yet"
-        )]
+        /// [`CursorQueryState::Active`].
         description: Vec<String>,
         /// The affected-row count for PEP-249's `rowcount`, if Postgres
         /// reported one.
@@ -137,7 +130,7 @@ impl<S: CursorRowStream> CursorQueryState<S> {
     /// the driver's column type, so the tests need no driver.
     pub fn on_query_start(&mut self, stream: S, description: Vec<String>) -> PyResult<()> {
         if let Self::Active { .. } = self {
-            return Err(PyRuntimeError::new_err(
+            return Err(InterfaceError::new_err(
                 "on_query_start called with an active stream: call finish first",
             ));
         }
@@ -145,6 +138,26 @@ impl<S: CursorRowStream> CursorQueryState<S> {
         *self = Self::Active {
             stream,
             description,
+        };
+        Ok(())
+    }
+
+    /// Record a finished statement that has no rows to fetch, such as a
+    /// script, and the rows it affected if known.
+    ///
+    /// This moves the cursor to [`Self::Closed`], so a fetch is an error and
+    /// [`Self::rowcount`] returns `rowcount`. The cursor must not have an
+    /// active query, as in [`Self::on_query_start`].
+    pub fn on_command_complete(&mut self, rowcount: Option<u64>) -> PyResult<()> {
+        if let Self::Active { .. } = self {
+            return Err(InterfaceError::new_err(
+                "on_command_complete called with an active stream: call close first",
+            ));
+        }
+
+        *self = Self::Closed {
+            description: Vec::new(),
+            rowcount,
         };
         Ok(())
     }
@@ -258,6 +271,21 @@ impl<S: CursorRowStream> CursorQueryState<S> {
         .await
     }
 
+    /// The column names of the result set, or [`None`] if there are none.
+    ///
+    /// The names stay available once the rows have been read. There are none
+    /// before a query, after an error, or for a result set with no rows.
+    pub fn description(&self) -> Option<&[String]> {
+        match self {
+            Self::Active { description, .. } | Self::Closed { description, .. }
+                if !description.is_empty() =>
+            {
+                Some(description)
+            }
+            _ => None,
+        }
+    }
+
     /// Helper method to reset an active cursor to the idle state if an error
     /// occurs within the function.
     ///
@@ -287,10 +315,10 @@ impl<S: CursorRowStream> CursorQueryState<S> {
     ) -> PyResult<T> {
         self.with_reset_on_err(async |slf| match slf {
             Self::Active { stream, .. } => f(stream).await,
-            Self::Closed { .. } => Err(PyRuntimeError::new_err(
+            Self::Closed { .. } => Err(InterfaceError::new_err(
                 "the result stream is already exhausted",
             )),
-            Self::Idle => Err(PyRuntimeError::new_err("no active query")),
+            Self::Idle => Err(InterfaceError::new_err("no active query")),
         })
         .await
     }
@@ -353,7 +381,7 @@ mod tests {
     };
 
     use futures::executor::block_on;
-    use pyo3::Python;
+    use pyo3::{exceptions::PyRuntimeError, Python};
 
     use super::*;
 
@@ -635,6 +663,51 @@ mod tests {
         assert_err(block_on(state.close()), "late");
         assert!(matches!(state, CursorQueryState::Idle));
         assert_err(block_on(state.fetch_one()), "no active query");
+    }
+
+    /// After [`CursorQueryState::on_command_complete`] there is nothing to
+    /// fetch, but `rowcount` returns the count.
+    #[test]
+    fn command_complete_keeps_only_the_rowcount() {
+        let mut state = CursorQueryState::<FakeStream>::default();
+        state.on_command_complete(Some(5)).unwrap();
+        assert_err(block_on(state.fetch_one()), "exhausted");
+        assert_eq!(block_on(state.rowcount()).unwrap(), 5);
+
+        state.on_command_complete(None).unwrap();
+        assert_eq!(block_on(state.rowcount()).unwrap(), -1);
+
+        // It refuses to replace an active stream, which needs draining first.
+        let mut state = active_with(&[&[1]], Some(1));
+        assert_err(state.on_command_complete(Some(5)), "active stream");
+    }
+
+    /// [`CursorQueryState::description`] keeps the column names once the rows
+    /// have been read, and has none before a query, for a result set with no
+    /// rows, or after an error.
+    #[test]
+    fn description_outlives_the_rows() {
+        let col = ["col".to_string()];
+
+        let mut state = CursorQueryState::<FakeStream>::default();
+        assert_eq!(state.description(), None);
+
+        state = active_with(&[&[1]], Some(1));
+        assert_eq!(state.description(), Some(&col[..]));
+        block_on(state.fetch_all()).unwrap();
+        assert_eq!(state.description(), Some(&col[..]));
+
+        let mut empty = CursorQueryState::<FakeStream>::default();
+        let stream = FakeStream {
+            steps: VecDeque::new(),
+            rows_affected: Some(0),
+        };
+        empty.on_query_start(stream, Vec::new()).unwrap();
+        assert_eq!(empty.description(), None);
+
+        state = active_with_steps(&[Step::Err("boom")], None);
+        assert_err(block_on(state.fetch_one()), "boom");
+        assert_eq!(state.description(), None);
     }
 
     // ------------------------------------------------------------------
