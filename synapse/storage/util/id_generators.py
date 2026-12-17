@@ -567,7 +567,9 @@ class MultiWriterIdGenerator(AbstractStreamIdGenerator):
                         # Strip out and replace the values that are unusable to try
                         # again.
                         stream_ids = stream_ids[count:]
-                        new_stream_ids = self._sequence_gen.get_next_mult_txn(txn, count)
+                        new_stream_ids = self._sequence_gen.get_next_mult_txn(
+                            txn, count
+                        )
                         stream_ids.extend(new_stream_ids)
 
                     else:
