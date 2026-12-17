@@ -1119,11 +1119,8 @@ class SlidingSyncTestCase(SlidingSyncBase):
         # Sync again (incremental sync)
         response_body, _ = self.do_sync(sync_body, since=from_token, tok=user1_tok)
         # The invite for room_id2 doesn't show up because user2 is ignored
-        self.assertIncludes(
-            set(response_body["lists"]["foo-list"]["ops"][0]["room_ids"]),
-            {room_id1},
-            exact=True,
-        )
+        self.assertEqual(response_body["lists"]["foo-list"]["count"], 1)
+        self.assertNotIn(room_id2, response_body["rooms"])
 
     def test_sort_list(self) -> None:
         """

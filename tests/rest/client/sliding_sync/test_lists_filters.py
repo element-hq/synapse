@@ -281,13 +281,11 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         )
 
         # Make sure the lists have the correct rooms even though we `newly_left`
+        # (only the rooms with updates are included in the response)
+        self.assertEqual(response_body["lists"]["all-list"]["count"], 2)
+        self.assertEqual(response_body["lists"]["foo-list"]["count"], 1)
         self.assertIncludes(
-            set(response_body["lists"]["all-list"]["ops"][0]["room_ids"]),
-            {space_room_id, room_id},
-            exact=True,
-        )
-        self.assertIncludes(
-            set(response_body["lists"]["foo-list"]["ops"][0]["room_ids"]),
+            set(self._get_list_room_ids(response_body, "foo-list")),
             {space_room_id},
             exact=True,
         )

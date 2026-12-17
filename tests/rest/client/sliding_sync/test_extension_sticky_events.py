@@ -1967,9 +1967,7 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
         response_body, from_token = self.do_sync(
             sync_body, since=from_token, tok=user1_tok
         )
-        self.assertEqual(
-            response_body["lists"]["main"]["ops"][0]["room_ids"], [room_id]
-        )
+        self.assertEqual(response_body["lists"]["main"]["count"], 1)
         self._assert_sticky_events_response(response_body, None)
 
         # Nor on a fresh connection
