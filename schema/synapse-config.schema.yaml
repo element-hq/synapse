@@ -1418,6 +1418,14 @@ properties:
           Default message retention policy. If set, Synapse will apply it to
           rooms that lack the `m.room.retention` state event.
         properties:
+          min_lifetime:
+            oneOf:
+              - $ref: "#/$defs/duration"
+              - type: "null"
+            description: >-
+              Minimum message retention time of the default message retention policy.
+              Cannot be greater than `max_lifetime` if both are set.
+            default: null
           max_lifetime:
             oneOf:
               - $ref: "#/$defs/duration"

@@ -71,7 +71,9 @@ default_policy:
 Here, `max_lifetime` has the same meaning as previously described. It
 can be expressed either as a duration (using the units `s` (seconds),
 `m` (minutes), `h` (hours), `d` (days), `w` (weeks) and `y` (years)) or
-as a number of milliseconds.
+as a number of milliseconds. An optional `min_lifetime` can also be set
+using the same format to specify the minimum message retention time
+(cannot be greater than `max_lifetime` if both are set).
 
 
 ### Purge jobs
