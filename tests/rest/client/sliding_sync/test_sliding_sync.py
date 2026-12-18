@@ -12,7 +12,6 @@
 # <https://www.gnu.org/licenses/agpl-3.0.html>.
 #
 import logging
-import urllib.parse
 from typing import Any, Iterable, Literal
 from unittest.mock import AsyncMock
 
@@ -104,21 +103,15 @@ class SlidingSyncBase(unittest.HomeserverTestCase):
             A tuple of the response body and the `pos` field.
         """
 
-        sync_path = self.sync_endpoint
-
-        query_params: dict[str, Any] = {}
+        sync_body = dict(sync_body)
         if since:
-            query_params["pos"] = since
+            sync_body["pos"] = since
         if timeout is not None:
-            query_params["timeout"] = timeout.as_millis()
-
-        if query_params:
-            query_str = urllib.parse.urlencode(query_params)
-            sync_path += f"?{query_str}"
+            sync_body["timeout"] = timeout.as_millis()
 
         channel = self.make_request(
             method="POST",
-            path=sync_path,
+            path=self.sync_endpoint,
             content=sync_body,
             access_token=tok,
             await_result=await_result,
@@ -555,11 +548,10 @@ class SlidingSyncTestCase(SlidingSyncBase):
                 }
             }
         }
-        channel = self.make_request(
-            "POST",
-            self.sync_endpoint + f"?pos={future_position_token_serialized}",
-            content=sync_body,
-            access_token=user1_tok,
+        channel = self.make_sync_request(
+            sync_body,
+            since=future_position_token_serialized,
+            tok=user1_tok,
             await_result=False,
         )
         # Block for 10 seconds to make `notifier.wait_for_stream_token(from_token)`
@@ -606,11 +598,11 @@ class SlidingSyncTestCase(SlidingSyncBase):
         _, from_token = self.do_sync(sync_body, tok=user1_tok)
 
         # Make the Sliding Sync request
-        channel = self.make_request(
-            "POST",
-            self.sync_endpoint + f"?timeout=10000&pos={from_token}",
-            content=sync_body,
-            access_token=user1_tok,
+        channel = self.make_sync_request(
+            sync_body,
+            since=from_token,
+            tok=user1_tok,
+            timeout=Duration(seconds=10),
             await_result=False,
         )
         # Block for 5 seconds to make sure we are `notifier.wait_for_events(...)`
@@ -662,11 +654,11 @@ class SlidingSyncTestCase(SlidingSyncBase):
         _, from_token = self.do_sync(sync_body, tok=user1_tok)
 
         # Make the Sliding Sync request
-        channel = self.make_request(
-            "POST",
-            self.sync_endpoint + f"?timeout=10000&pos={from_token}",
-            content=sync_body,
-            access_token=user1_tok,
+        channel = self.make_sync_request(
+            sync_body,
+            since=from_token,
+            tok=user1_tok,
+            timeout=Duration(seconds=10),
             await_result=False,
         )
         # Block for 5 seconds to make sure we are `notifier.wait_for_events(...)`

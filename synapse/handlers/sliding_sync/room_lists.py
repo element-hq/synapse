@@ -2097,21 +2097,6 @@ class SlidingSyncRoomLists:
                         filtered_room_id_set.remove(room_id)
                         continue
 
-        if filters.room_name_like is not Absent:
-            with start_active_span("filters.room_name_like"):
-                # TODO: The room name is a bit more sensitive to leak than the
-                # create/encryption event. Maybe we should consider a better way to fetch
-                # historical state before implementing this.
-                #
-                # room_id_to_create_content = await self._bulk_get_partial_current_state_content_for_rooms(
-                #     content_type="room_name",
-                #     room_ids=filtered_room_id_set,
-                #     to_token=to_token,
-                #     sync_room_map=sync_room_map,
-                #     room_id_to_stripped_state_map=room_id_to_stripped_state_map,
-                # )
-                raise NotImplementedError()
-
         # Filter by room tags according to the users account data
         if filters.tags is not Absent or filters.not_tags is not Absent:
             with start_active_span("filters.tags"):
@@ -2264,21 +2249,6 @@ class SlidingSyncRoomLists:
                     ):
                         filtered_room_id_set.remove(room_id)
                         continue
-
-        if filters.room_name_like is not Absent:
-            with start_active_span("filters.room_name_like"):
-                # TODO: The room name is a bit more sensitive to leak than the
-                # create/encryption event. Maybe we should consider a better way to fetch
-                # historical state before implementing this.
-                #
-                # room_id_to_create_content = await self._bulk_get_partial_current_state_content_for_rooms(
-                #     content_type="room_name",
-                #     room_ids=filtered_room_id_set,
-                #     to_token=to_token,
-                #     sync_room_map=sync_room_map,
-                #     room_id_to_stripped_state_map=room_id_to_stripped_state_map,
-                # )
-                raise NotImplementedError()
 
         # Filter by room tags according to the users account data
         if filters.tags is not Absent or filters.not_tags is not Absent:

@@ -195,8 +195,6 @@ class SlidingSyncBody(RequestBodyModel):
             ranges: Sliding window ranges. If this field is missing, no sliding window
                 is used and all rooms are returned in this list. Integers are
                 *inclusive*.
-            slow_get_all_rooms: Just get all rooms (for clients that don't want to deal with
-                sliding windows). When true, the `ranges` field is ignored.
             required_state: Required state for each room returned. An array of event
                 type and state key tuples. Elements in this array are ORd together to
                 produce the final set of state events to return.
@@ -267,9 +265,6 @@ class SlidingSyncBody(RequestBodyModel):
                     filter out spaces from the room list. If a type is in both `room_types`
                     and `not_room_types`, then `not_room_types` wins and they are not included
                     in the result.
-                room_name_like: Filter the room name. Case-insensitive partial matching
-                    e.g 'foo' matches 'abFooab'. The term 'like' is inspired by SQL 'LIKE',
-                    and the text here is similar to '%foo%'.
                 tags: Filter the room based on its room tags. If multiple tags are
                     present, a room can have any one of the listed tags (OR'd).
                 not_tags: Filter the room based on its room tags. Takes priority over
@@ -285,7 +280,6 @@ class SlidingSyncBody(RequestBodyModel):
             is_invite: StrictBool | AbsentType = Absent
             room_types: list[StrictStr | None] | AbsentType = Absent
             not_room_types: list[StrictStr | None] | AbsentType = Absent
-            room_name_like: StrictStr | AbsentType = Absent
             tags: list[StrictStr] | AbsentType = Absent
             not_tags: list[StrictStr] | AbsentType = Absent
 
@@ -301,7 +295,6 @@ class SlidingSyncBody(RequestBodyModel):
             ]
             | AbsentType
         ) = Absent
-        slow_get_all_rooms: StrictBool = False
         filters: Filters | AbsentType = Absent
 
     class RoomSubscription(CommonRoomParameters):
@@ -467,6 +460,16 @@ class SlidingSyncBody(RequestBodyModel):
             Absent, alias="org.matrix.msc4262.profiles"
         )
 
+    pos: StrictStr | AbsentType = Absent
+    """
+    Omitted if this is the first request of a connection (initial sync). Otherwise, the `pos` token from the previous call to `/sync`
+    """
+
+    timeout: StrictInt = 0
+    """
+    How long to wait for new events in milliseconds. If omitted (or set to 0) the response is always returned immediately, even if there are no changes. Ignored when no `pos` is set.
+    """
+
     # This defaulting to empty string is slightly out of spec (or rather: spec is ambiguous about
     # whether empty string and absent field should be distinguished),
     # but it's what Synapse has always done and it probably won't cause any problems.
@@ -512,8 +515,10 @@ class LegacySlidingSyncBody(RequestBodyModel):
         extensions: Extensions API. A map of extension key to extension config.
     """
 
-    def convert(self) -> SlidingSyncBody:
+    def convert(self, *, pos: str | AbsentType, timeout: int) -> SlidingSyncBody:
         return SlidingSyncBody.model_construct(
+            pos=pos,
+            timeout=timeout,
             conn_id=self.conn_id or "",
             lists={
                 list_key: sliding_sync_list.convert()
@@ -605,7 +610,6 @@ class LegacySlidingSyncBody(RequestBodyModel):
                 required_state=self.required_state,
                 timeline_limit=self.timeline_limit,
                 ranges=_none_to_absent(self.ranges),
-                slow_get_all_rooms=bool(self.slow_get_all_rooms),
                 filters=(
                     self.filters.convert() if self.filters is not None else Absent
                 ),
@@ -647,9 +651,8 @@ class LegacySlidingSyncBody(RequestBodyModel):
                     filter out spaces from the room list. If a type is in both `room_types`
                     and `not_room_types`, then `not_room_types` wins and they are not included
                     in the result.
-                room_name_like: Filter the room name. Case-insensitive partial matching
-                    e.g 'foo' matches 'abFooab'. The term 'like' is inspired by SQL 'LIKE',
-                    and the text here is similar to '%foo%'.
+                room_name_like: Synapse never implemented this filter.
+                    It is ignored.
                 tags: Filter the room based on its room tags. If multiple tags are
                     present, a room can have any one of the listed tags (OR'd).
                 not_tags: Filter the room based on its room tags. Takes priority over
@@ -667,7 +670,6 @@ class LegacySlidingSyncBody(RequestBodyModel):
                     is_invite=_none_to_absent(self.is_invite),
                     room_types=_none_to_absent(self.room_types),
                     not_room_types=_none_to_absent(self.not_room_types),
-                    room_name_like=_none_to_absent(self.room_name_like),
                     tags=_none_to_absent(self.tags),
                     not_tags=_none_to_absent(self.not_tags),
                 )
