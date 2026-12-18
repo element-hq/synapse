@@ -886,7 +886,7 @@ class SlidingSyncRestServlet(RestServlet):
         set_tag(
             "sliding_sync.sync_type", "initial" if from_token is None else "incremental"
         )
-        set_tag("sliding_sync.conn_id", body.conn_id or "")
+        set_tag("sliding_sync.conn_id", body.conn_id)
         log_kv(
             {
                 "sliding_sync.lists": {
@@ -894,16 +894,16 @@ class SlidingSyncRestServlet(RestServlet):
                         "ranges": list_config.ranges,
                         "timeline_limit": list_config.timeline_limit,
                     }
-                    for list_name, list_config in (body.lists or {}).items()
+                    for list_name, list_config in body.lists.items()
                 },
                 "sliding_sync.room_subscriptions": list(
-                    (body.room_subscriptions or {}).keys()
+                    body.room_subscriptions.keys()
                 ),
                 # We also include the number of room subscriptions because logs are
                 # limited to 1024 characters and the large room ID list above can be cut
                 # off.
                 "sliding_sync.num_room_subscriptions": len(
-                    (body.room_subscriptions or {}).keys()
+                    body.room_subscriptions.keys()
                 ),
             }
         )
@@ -1476,7 +1476,7 @@ class LegacySlidingSyncRestServlet(RestServlet):
         set_tag(
             "sliding_sync.sync_type", "initial" if from_token is None else "incremental"
         )
-        set_tag("sliding_sync.conn_id", body.conn_id or "")
+        set_tag("sliding_sync.conn_id", body.conn_id)
         log_kv(
             {
                 "sliding_sync.lists": {
@@ -1484,16 +1484,16 @@ class LegacySlidingSyncRestServlet(RestServlet):
                         "ranges": list_config.ranges,
                         "timeline_limit": list_config.timeline_limit,
                     }
-                    for list_name, list_config in (body.lists or {}).items()
+                    for list_name, list_config in body.lists.items()
                 },
                 "sliding_sync.room_subscriptions": list(
-                    (body.room_subscriptions or {}).keys()
+                    body.room_subscriptions.keys()
                 ),
                 # We also include the number of room subscriptions because logs are
                 # limited to 1024 characters and the large room ID list above can be cut
                 # off.
                 "sliding_sync.num_room_subscriptions": len(
-                    (body.room_subscriptions or {}).keys()
+                    body.room_subscriptions.keys()
                 ),
             }
         )

@@ -756,7 +756,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=now_token,
@@ -796,7 +795,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=before_room_token,
@@ -853,7 +851,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=after_room_token,
@@ -945,7 +942,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=before_room_token,
@@ -1042,7 +1038,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=after_kick_token,
@@ -1155,7 +1150,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=before_room_forgets,
@@ -1198,7 +1192,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=after_room1_token,
@@ -1269,7 +1262,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=before_room1_token,
@@ -1327,7 +1319,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=before_room1_token,
@@ -1392,7 +1383,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=after_room1_token,
@@ -1474,7 +1464,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=after_kick_token,
@@ -1550,7 +1539,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=before_room1_token,
@@ -1623,7 +1611,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=before_room1_token,
@@ -1700,7 +1687,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=None,
@@ -1788,7 +1774,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=from_token,
@@ -1876,7 +1861,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=after_room1_token,
@@ -1922,7 +1906,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=after_room1_token,
@@ -1975,7 +1958,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=before_room1_token,
@@ -2055,7 +2037,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=after_room1_token,
@@ -2132,7 +2113,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=after_room1_token,
@@ -2224,7 +2204,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=before_room1_token,
@@ -2307,7 +2286,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=after_room1_token,
@@ -2389,7 +2367,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=after_room_join_token,
@@ -2459,7 +2436,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=after_room1_token,
@@ -2561,7 +2537,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=before_room1_token,
@@ -2664,7 +2639,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=after_join_token,
@@ -2751,7 +2725,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=before_room1_token,
@@ -2800,7 +2773,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=after_room1_token,
@@ -2883,7 +2855,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=before_room1_token,
@@ -2977,7 +2948,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=before_room3_token,
@@ -3097,7 +3067,6 @@ class ComputeInterestedRoomsTestCase(SlidingSyncBase):
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=before_reset_token,
@@ -3338,7 +3307,6 @@ class ComputeInterestedRoomsShardTestCase(
                             timeline_limit=1,
                         )
                     },
-                    conn_id=None,
                 ),
                 PerConnectionState(),
                 from_token=before_stuck_activity_token,
