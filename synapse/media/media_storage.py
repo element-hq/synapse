@@ -467,6 +467,27 @@ class MediaStorage:
             )
         return self.filepaths.local_media_filepath_rel(file_info.file_id)
 
+    async def remove_file(self, file_info: FileInfo) -> None:
+        """Removes the file described by file_info from the configured storage providers.
+
+        Args:
+            file_info: Metadata about the media file
+        """
+        paths = [self._file_info_to_path(file_info)]
+        if file_info.thumbnail and file_info.server_name:
+            paths.append(
+                self.filepaths.remote_media_thumbnail_rel_legacy(
+                    server_name=file_info.server_name,
+                    file_id=file_info.file_id,
+                    width=file_info.thumbnail.width,
+                    height=file_info.thumbnail.height,
+                    content_type=file_info.thumbnail.type,
+                )
+            )
+        for provider in filter(None, [self.local_provider, *self.storage_providers]):
+            for path in paths:
+                await provider.delete(path, file_info)
+
 
 @trace
 def _write_file_synchronously(source: IO, dest: IO) -> None:
