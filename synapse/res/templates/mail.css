@@ -63,28 +63,10 @@ pre, code {
     font-size: 20px;
 }
 
-.room_avatar {
-    width: 56px;
-    line-height: 0px;
-    text-align: center;
-    vertical-align: middle;
-}
-
-.room_avatar img {
-    width: 48px;
-    height: 48px;
-    object-fit: cover;
-    border-radius: 24px;
-}
-
 .notif {
     border-bottom: 1px solid #e5e5e5;
     margin-top: 16px;
     padding-bottom: 16px;
-}
-
-.historical_message .sender_avatar {
-    opacity: 0.3;
 }
 
 /* spell out opacity and historical_message class names for Outlook aka Word */
@@ -103,19 +85,6 @@ pre, code {
 .historical_message td,
 .message td {
     padding-top: 10px;
-}
-
-.sender_avatar {
-    width: 56px;
-    text-align: center;
-    vertical-align: top;
-}
-
-.sender_avatar img {
-    margin-top: -2px;
-    width: 32px;
-    height: 32px;
-    border-radius: 16px;
 }
 
 .sender_name  {
