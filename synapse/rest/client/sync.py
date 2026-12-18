@@ -1017,7 +1017,7 @@ class SlidingSyncRestServlet(RestServlet):
             if room_result.name is not Absent:
                 serialized_rooms[room_id]["name"] = room_result.name
 
-            if room_result.avatar:
+            if room_result.avatar is not Absent:
                 serialized_rooms[room_id]["avatar"] = room_result.avatar
 
             if room_result.heroes is not None and len(room_result.heroes) > 0:

@@ -1351,13 +1351,17 @@ class SlidingSyncHandler:
                 ).keys()
             )
 
-        room_avatar: str | None = None
+        room_avatar: str | None | AbsentType = Absent
         avatar_event = room_state.get((EventTypes.RoomAvatar, ""))
         if avatar_event is not None:
             room_avatar_content: StrictJsonMapping = avatar_event.content
             unchecked_room_avatar = room_avatar_content.get("url")
-            if isinstance(unchecked_room_avatar, str):
+            if isinstance(unchecked_room_avatar, str) and unchecked_room_avatar:
                 room_avatar = unchecked_room_avatar
+
+        if room_avatar is Absent and avatar_changed and not initial:
+            # The room avatar has been removed: tell the client with a `null`
+            room_avatar = None
 
         # Assemble heroes: extract the info from the state we just fetched
         heroes: list[SlidingSyncResult.RoomResult.StrippedHero] = []

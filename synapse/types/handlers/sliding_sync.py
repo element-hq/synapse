@@ -138,7 +138,8 @@ class SlidingSyncResult:
         Attributes:
             name: Room name. `None` if the room name has been removed, or `Absent` if
                 it hasn't changed (or isn't set, in an initial response).
-            avatar: Room avatar
+            avatar: Room avatar. `None` if the room avatar has been removed, or
+                `Absent` if it hasn't changed (or isn't set, in an initial response).
             heroes: List of stripped membership events (containing `user_id` and optionally
                 `avatar_url` and `displayname`) for the users used to calculate the room name.
             is_dm: Flag to specify whether the room is a direct-message room (most likely
@@ -198,7 +199,7 @@ class SlidingSyncResult:
             avatar_url: str | None
 
         name: str | None | AbsentType
-        avatar: str | None
+        avatar: str | None | AbsentType
         heroes: list[StrippedHero] | None
         is_dm: bool
         initial: bool
@@ -240,7 +241,7 @@ class SlidingSyncResult:
                 self.initial
                 # We need to let the client know if any of the info has changed
                 or self.name is not Absent
-                or self.avatar is not None
+                or self.avatar is not Absent
                 or bool(self.heroes)
                 or self.joined_count is not None
                 or self.invited_count is not None

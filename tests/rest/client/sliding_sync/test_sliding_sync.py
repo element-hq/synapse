@@ -550,6 +550,44 @@ class SlidingSyncTestCase(SlidingSyncBase):
             channel.json_body["errcode"], Codes.INVALID_PARAM, channel.json_body
         )
 
+    @parameterized.expand(
+        [
+            ("simple", "foo-list", True),
+            ("all_allowed_characters", "aZ09-._~", True),
+            ("max_length", "a" * 255, True),
+            ("empty", "", False),
+            ("too_long", "a" * 256, False),
+            ("space", "foo list", False),
+            ("slash", "foo/list", False),
+            ("non_ascii", "føø", False),
+        ]
+    )
+    def test_list_key_grammar(self, _name: str, list_key: str, valid: bool) -> None:
+        """
+        Test that list keys must follow the opaque identifier grammar.
+        """
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+
+        sync_body = {
+            "lists": {
+                list_key: {
+                    "range": [0, 0],
+                    "required_state": {},
+                    "timeline_limit": 1,
+                }
+            },
+        }
+
+        channel = self.make_sync_request(sync_body, tok=user1_tok)
+        if valid:
+            self.assertEqual(channel.code, HTTPStatus.OK, channel.json_body)
+        else:
+            self.assertEqual(channel.code, HTTPStatus.BAD_REQUEST, channel.json_body)
+            self.assertEqual(
+                channel.json_body["errcode"], Codes.INVALID_PARAM, channel.json_body
+            )
+
     def test_negative_timeline_limit(self) -> None:
         """
         Test that requests with a negative `timeline_limit` are rejected.
