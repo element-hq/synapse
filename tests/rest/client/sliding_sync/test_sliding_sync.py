@@ -532,6 +532,58 @@ class SlidingSyncTestCase(SlidingSyncBase):
             channel.json_body["errcode"], Codes.INVALID_PARAM, channel.json_body
         )
 
+    def test_negative_timeline_limit(self) -> None:
+        """
+        Test that requests with a negative `timeline_limit` are rejected.
+        """
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+
+        room_id = self.helper.create_room_as(user1_id, tok=user1_tok)
+
+        # A zero `timeline_limit` is allowed
+        self.do_sync(
+            {
+                "lists": {
+                    "foo-list": {
+                        "range": [0, 0],
+                        "required_state": {},
+                        "timeline_limit": 0,
+                    }
+                },
+            },
+            tok=user1_tok,
+        )
+
+        # but a negative one is not, in a list...
+        channel = self.make_sync_request(
+            {
+                "lists": {
+                    "foo-list": {
+                        "range": [0, 0],
+                        "required_state": {},
+                        "timeline_limit": -1,
+                    }
+                },
+            },
+            tok=user1_tok,
+        )
+        self.assertEqual(channel.code, HTTPStatus.BAD_REQUEST, channel.json_body)
+
+        # ... or in a room subscription
+        channel = self.make_sync_request(
+            {
+                "room_subscriptions": {
+                    room_id: {
+                        "required_state": {},
+                        "timeline_limit": -1,
+                    }
+                },
+            },
+            tok=user1_tok,
+        )
+        self.assertEqual(channel.code, HTTPStatus.BAD_REQUEST, channel.json_body)
+
     def test_sync_list(self) -> None:
         """
         Test that room IDs show up in the Sliding Sync `lists`
