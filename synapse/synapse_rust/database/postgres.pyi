@@ -44,7 +44,9 @@ class Connection:
     def cursor(self) -> Cursor: ...
     def commit(self) -> None: ...
     def rollback(self) -> None: ...
-    def close(self) -> None: ...
+    def close(self) -> None:
+        """Hand the connection back to its pool. Inside a transaction it is
+        closed instead, and the server rolls the transaction back."""
     def set_autocommit(self, autocommit: bool) -> None: ...
     def __enter__(self) -> Connection: ...
     def __exit__(
@@ -74,6 +76,17 @@ class Cursor:
         """A PEP-249 7-tuple per column, with only the name set. `None` if
         there is no result set, or if it has no rows."""
     def close(self) -> None: ...
+
+class ConnectionPool:
+    """A pool of Postgres connections, shared with Rust code."""
+
+    def __init__(self, runtime: RustRuntime, dsn: str, max_size: int) -> None:
+        """Build a pool of at most `max_size` connections. Connections open
+        when a checkout needs one."""
+    def acquire(self) -> Connection:
+        """Check a connection out, waiting for one if all are in use."""
+    def close_idle(self) -> None:
+        """Close the idle connections. The pool stays open."""
 
 def connect(runtime: RustRuntime, dsn: str) -> Connection:
     """Open a Postgres connection from a libpq-style DSN, blocking until done."""
