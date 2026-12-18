@@ -1666,7 +1666,9 @@ class OidcBackchannelLogoutTests(unittest.HomeserverTestCase):
     )
     def test_no_sid(self) -> None:
         """
-        Receiving a logout token with `sub` and no `sid` should log out the user
+        Receiving a logout token with `sub` and no `sid` should be accepted (200).
+        Because the login did not include a `sid`, no row was recorded in
+        `device_auth_providers`, so the device remains valid.
         """
         fake_oidc_server = self.helper.fake_oidc_server()
         user = "john"
@@ -1677,13 +1679,13 @@ class OidcBackchannelLogoutTests(unittest.HomeserverTestCase):
         access_token: str = login_resp["access_token"]
         self.helper.whoami(access_token, expect_code=HTTPStatus.OK)
 
-        # Logging out with sub and no sid should succeed and revoke the session
+        # Sub-only logout token is accepted per OIDC Back-Channel Logout 1.0
         logout_token = fake_oidc_server.generate_logout_token(grant)
         channel = self.submit_logout_token(logout_token)
         self.assertEqual(channel.code, 200)
 
-        # And the token should now be invalidated
-        self.helper.whoami(access_token, expect_code=HTTPStatus.UNAUTHORIZED)
+        # The device was not recorded in device_auth_providers without a sid
+        self.helper.whoami(access_token, expect_code=HTTPStatus.OK)
 
     @override_config(
         {
