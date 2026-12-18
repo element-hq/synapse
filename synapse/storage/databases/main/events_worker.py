@@ -49,7 +49,7 @@ from synapse.api.room_versions import (
     RoomVersion,
     RoomVersions,
 )
-from synapse.events import EventBase, make_event_from_dict
+from synapse.events import EventBase, make_event_from_dict, make_event_from_json
 from synapse.events.snapshot import EventContext
 from synapse.events.utils import prune_event, strip_event
 from synapse.logging.context import (
@@ -1472,6 +1472,13 @@ class EventsWorkerStore(SQLBaseStore):
                     )
                 )
 
+        def _parse_event_json(row: _EventRow, event_id: str) -> JsonDict | None:
+            try:
+                return db_to_json(row.json)
+            except ValueError:
+                logger.error("Unable to parse json from event: %s", event_id)
+                return None
+
         # build a map from event_id to EventBase
         event_map: dict[str, EventBase] = {}
         i = 0
@@ -1490,11 +1497,6 @@ class EventsWorkerStore(SQLBaseStore):
             # If the event or metadata cannot be parsed, log the error and act
             # as if the event is unknown.
             try:
-                d = db_to_json(row.json)
-            except ValueError:
-                logger.error("Unable to parse json from event: %s", event_id)
-                continue
-            try:
                 internal_metadata = db_to_json(row.internal_metadata)
             except ValueError:
                 logger.error(
@@ -1510,6 +1512,11 @@ class EventsWorkerStore(SQLBaseStore):
 
             room_version_id = row.room_version_id
 
+            # The event JSON is normally parsed directly by the Rust Event
+            # constructor below, avoiding a decode/re-encode round trip. We only
+            # need the decoded dict for legacy/error paths, so decode it lazily.
+            d: JsonDict | None = None
+
             room_version: RoomVersion | None
             if not room_version_id:
                 # this should only happen for out-of-band membership events which
@@ -1520,6 +1527,9 @@ class EventsWorkerStore(SQLBaseStore):
                 # However, the 'out_of_band_membership' flag is unreliable for older
                 # invites, so just accept it for all membership events.
                 #
+                d = _parse_event_json(row, event_id)
+                if d is None:
+                    continue
                 if d["type"] != EventTypes.Member:
                     raise InvalidEventError(
                         "Room %s for event %s is unknown" % (d.get("room_id"), event_id)
@@ -1550,6 +1560,9 @@ class EventsWorkerStore(SQLBaseStore):
             else:
                 room_version = KNOWN_ROOM_VERSIONS.get(room_version_id)
                 if not room_version:
+                    d = _parse_event_json(row, event_id)
+                    if d is None:
+                        continue
                     logger.warning(
                         "Event %s in room %s has unknown room version %s",
                         event_id,
@@ -1559,6 +1572,9 @@ class EventsWorkerStore(SQLBaseStore):
                     continue
 
                 if room_version.event_format != format_version:
+                    d = _parse_event_json(row, event_id)
+                    if d is None:
+                        continue
                     logger.error(
                         "Event %s in room %s with version %s has wrong format: "
                         "expected %s, was %s",
@@ -1571,15 +1587,37 @@ class EventsWorkerStore(SQLBaseStore):
                     continue
 
             try:
-                original_ev = make_event_from_dict(
-                    event_dict=d,
+                # Parse the stored JSON directly, avoiding a decode and
+                # canonical re-encode in Python.
+                original_ev = make_event_from_json(
+                    event_json=row.json,
                     room_version=room_version,
                     internal_metadata_dict=internal_metadata,
                     rejected_reason=rejected_reason,
                 )
-            except SynapseError as e:
-                logger.error("Unable to parse event from database %s: %s", event_id, e)
-                continue
+            except SynapseError:
+                # Fall back to the old decode-then-canonicalise path for legacy
+                # or malformed rows. This preserves previous behaviour for rows
+                # that need Python canonicalisation before Rust can parse them,
+                # and logs the same error for invalid JSON.
+                if d is None:
+                    d = _parse_event_json(row, event_id)
+                if d is None:
+                    continue
+                try:
+                    original_ev = make_event_from_dict(
+                        event_dict=d,
+                        room_version=room_version,
+                        internal_metadata_dict=internal_metadata,
+                        rejected_reason=rejected_reason,
+                    )
+                except SynapseError as fallback_e:
+                    logger.error(
+                        "Unable to parse event from database %s: %s",
+                        event_id,
+                        fallback_e,
+                    )
+                    continue
 
             original_ev.internal_metadata.stream_ordering = row.stream_ordering
             original_ev.internal_metadata.received_ts = row.received_ts
@@ -1592,8 +1630,14 @@ class EventsWorkerStore(SQLBaseStore):
             if original_ev.event_id != event_id:
                 # it's difficult to see what to do here. Pretty much all bets are off
                 # if Synapse cannot rely on the consistency of its database.
+                if d is None:
+                    d = _parse_event_json(row, event_id)
+                if d is None:
+                    continue
                 raise DatabaseCorruptionError(
-                    d.get("room_id"), event_id, original_ev.event_id
+                    cast(str, d.get("room_id")),
+                    event_id,
+                    original_ev.event_id,
                 )
 
             event_map[event_id] = original_ev
@@ -1677,7 +1721,9 @@ class EventsWorkerStore(SQLBaseStore):
                   ej.format_version,
                   r.room_version,
                   rej.reason,
-                  e.outlier
+                  e.outlier,
+                  e.room_id,
+                  e.sender
                 FROM events AS e
                   JOIN event_json AS ej USING (event_id)
                   LEFT JOIN rooms r ON r.room_id = e.room_id
@@ -1690,8 +1736,10 @@ class EventsWorkerStore(SQLBaseStore):
 
             txn.execute(sql + clause, args)
 
+            event_room_users: dict[str, tuple[str | None, str | None]] = {}
             for row in txn:
                 event_id = row[0]
+                event_room_users[event_id] = (row[10], row[11])
                 event_dict[event_id] = _EventRow(
                     event_id=event_id,
                     stream_ordering=row[1],
@@ -1732,12 +1780,18 @@ class EventsWorkerStore(SQLBaseStore):
                     if not event:
                         continue
                     events.append(event)
-                    event_json = json.loads(event.json)
-                    room_id = event_json.get("room_id")
-                    user_id = event_json.get("sender")
+                    room_id, user_id = event_room_users[e]
+                    if not room_id or not user_id:
+                        # Some rows may have no room_id/sender columns populated
+                        # (e.g. a legacy NULL sender); fall back to parsing the
+                        # event JSON to find them.
+                        event_json = json.loads(event.json)
+                        room_id = event_json.get("room_id")
+                        user_id = event_json.get("sender")
+                        event_room_users[e] = (room_id, user_id)
                     to_check.append((room_id, user_id))
                 except Exception as exc:
-                    raise InvalidEventError(f"Invalid event {event_id}") from exc
+                    raise InvalidEventError(f"Invalid event {e}") from exc
 
             # likely that some of these events may be for the same room/user combo, in
             # which case we don't need to do redundant queries
@@ -1756,13 +1810,10 @@ class EventsWorkerStore(SQLBaseStore):
                 redacting_event_id,
                 redact_end_ordering,
             ) in txn:
+                room_and_user = (returned_room_id, returned_user_id)
                 for e_row in events:
-                    e_json = json.loads(e_row.json)
-                    room_id = e_json.get("room_id")
-                    user_id = e_json.get("sender")
-                    room_and_user = (returned_room_id, returned_user_id)
                     # check if we have a redaction match for this room, user combination
-                    if room_and_user != (room_id, user_id):
+                    if room_and_user != event_room_users[e_row.event_id]:
                         continue
                     if redact_end_ordering:
                         # Avoid redacting any events arriving *after* the membership event which
