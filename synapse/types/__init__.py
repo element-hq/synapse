@@ -68,7 +68,7 @@ from twisted.internet.interfaces import (
     IReactorUNIX,
 )
 
-from synapse.api.errors import Codes, SynapseError
+from synapse.api.errors import Codes, InvalidStreamTokenError, SynapseError
 from synapse.synapse_rust.types import Requester
 from synapse.util.cancellation import cancellable
 from synapse.util.stringutils import parse_and_validate_server_name
@@ -1626,8 +1626,8 @@ class SlidingSyncStreamToken:
             )
         except CancelledError:
             raise
-        except Exception:
-            raise SynapseError(400, "Invalid stream token")
+        except (ValueError, SynapseError) as e:
+            raise InvalidStreamTokenError() from e
 
     async def to_string(self, store: "DataStore") -> str:
         """Serializes the token to a string"""

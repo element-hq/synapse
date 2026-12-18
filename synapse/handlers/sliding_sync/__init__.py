@@ -21,6 +21,7 @@ from prometheus_client import Histogram
 from typing_extensions import assert_never
 
 from synapse.api.constants import Direction, EventTypes, Membership, StickyEvent
+from synapse.api.errors import SlidingSyncUnknownPosition
 from synapse.events import EventBase
 from synapse.events.utils import FilteredEvent, strip_event
 from synapse.handlers.relations import BundledAggregations
@@ -164,17 +165,21 @@ class SlidingSyncHandler:
             # acts as sanitization/validation.
             #
             # If the token has positions ahead of our persisted positions in the
-            # database (invalid), then we simply use our max persisted position (recover
-            # gracefully); instead of waiting for a position that may never come around.
-            #
-            # FIXME: For Sliding Sync, instead of bounding the token, we should detect
-            # the invalid future position and raise a `M_UNKNOWN_POS` error.
-            from_token = SlidingSyncStreamToken(
-                stream_token=await self.event_sources.bound_future_token(
-                    from_token.stream_token
-                ),
-                connection_position=from_token.connection_position,
+            # database (invalid), then we would never catch up to it.
+            bounded_stream_token = await self.event_sources.bound_future_token(
+                from_token.stream_token
             )
+            if bounded_stream_token != from_token.stream_token:
+                if not sync_config.is_legacy:
+                    # Tell the client to start a new connection
+                    raise SlidingSyncUnknownPosition()
+
+                # For legacy connections, we simply use our max persisted position
+                # (recover gracefully)
+                from_token = SlidingSyncStreamToken(
+                    stream_token=bounded_stream_token,
+                    connection_position=from_token.connection_position,
+                )
             # We need to make sure this worker has caught up with the token. If
             # this returns false, it means we timed out waiting, and we should
             # just return an empty response.
@@ -404,9 +409,21 @@ class SlidingSyncHandler:
             )
         elif from_token:
             connection_position = from_token.connection_position
-        else:
+        elif sync_config.is_legacy:
             # Initial sync without a `from_token` starts at `0`
             connection_position = 0
+        else:
+            # On v4 Sync, we always persist the connection on an initial sync, so
+            # that the `pos` we hand out can be checked against the user and device
+            # it was issued to.
+            # This is nothing to do with security, but prevents users fiddling with
+            # the sync token and follows the letter of the MSC, which requires us
+            # to check that a `pos` is owned by the current user.
+            connection_position = await self.connection_store.record_new_state(
+                sync_config=sync_config,
+                from_token=from_token,
+                new_connection_state=new_connection_state,
+            )
 
         sliding_sync_result = SlidingSyncResult(
             next_pos=SlidingSyncStreamToken(to_token, connection_position),

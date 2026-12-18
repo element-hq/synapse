@@ -31,7 +31,13 @@ from synapse.api.constants import (
     Membership,
     PresenceState,
 )
-from synapse.api.errors import Codes, StoreError, SynapseError
+from synapse.api.errors import (
+    Codes,
+    InvalidStreamTokenError,
+    SlidingSyncUnknownPosition,
+    StoreError,
+    SynapseError,
+)
 from synapse.api.filtering import FilterCollection
 from synapse.api.presence import UserPresenceState
 from synapse.api.ratelimiting import Ratelimiter
@@ -866,7 +872,13 @@ class SlidingSyncRestServlet(RestServlet):
 
         from_token = None
         if body.pos is not Absent:
-            from_token = await SlidingSyncStreamToken.from_string(self.store, body.pos)
+            try:
+                from_token = await SlidingSyncStreamToken.from_string(
+                    self.store, body.pos
+                )
+            except InvalidStreamTokenError:
+                # Tell the client to start a new connection
+                raise SlidingSyncUnknownPosition()
 
         # Tag and log useful data to differentiate requests.
         set_tag(
