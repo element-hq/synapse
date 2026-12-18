@@ -19,7 +19,7 @@
 #
 #
 import logging
-from typing import TYPE_CHECKING, Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping
 
 from twisted.internet.defer import CancelledError
 
@@ -256,6 +256,7 @@ class ThirdPartyEventRulesModuleApiCallbacks:
         self,
         event: EventBase,
         context: UnpersistedEventContextBase,
+        batched_events: Mapping[str, EventBase] | None = None,
     ) -> tuple[bool, dict | None]:
         """Check if a provided event should be allowed in the given context.
 
@@ -269,6 +270,9 @@ class ThirdPartyEventRulesModuleApiCallbacks:
         Args:
             event: The event to be checked.
             context: The context of the event.
+            batched_events: If the event is being created as part of a batch, the
+                events created before it for the same batch, by event ID. They are
+                not in the database yet.
 
         Returns:
             The result from the ThirdPartyRules module, as above.
@@ -282,6 +286,12 @@ class ThirdPartyEventRulesModuleApiCallbacks:
         # Retrieve the state events from the database.
         events = await self.store.get_events(prev_state_ids.values())
         state_events = {(ev.type, ev.state_key): ev for ev in events.values()}
+
+        # Events from the same batch as `event` are not in the database yet.
+        if batched_events:
+            for key, event_id in prev_state_ids.items():
+                if event_id in batched_events:
+                    state_events[key] = batched_events[event_id]
 
         for callback in self._check_event_allowed_callbacks:
             try:
