@@ -710,7 +710,34 @@ class EventsWorkerStore(SQLBaseStore):
             set(event_ids), allow_rejected=allow_rejected
         )
 
+        # Fetch the events that are targets of redactions in one batch, rather
+        # than doing a separate lookup for each redaction event below.
+        redacted_event_entries: dict[str, EventCacheEntry] = {}
+        if not allow_rejected:
+            redacted_event_ids: set[str] = set()
+            for event_id in event_ids:
+                entry = event_entry_map.get(event_id)
+                if not entry:
+                    continue
+
+                if check_room_id is not None and entry.event.room_id != check_room_id:
+                    continue
+
+                if (
+                    entry.event.type == EventTypes.Redaction
+                    and entry.event.redacts is not None
+                ):
+                    redacted_event_ids.add(entry.event.redacts)
+
+            if redacted_event_ids:
+                redacted_event_entries = (
+                    await self.get_unredacted_events_from_cache_or_db(
+                        redacted_event_ids
+                    )
+                )
+
         events = []
+        events_needing_prev_content: list[EventBase] = []
         for event_id in event_ids:
             entry = event_entry_map.get(event_id, None)
             if not entry:
@@ -744,10 +771,7 @@ class EventsWorkerStore(SQLBaseStore):
                     continue
 
                 redacted_event_id = entry.event.redacts
-                event_map = await self.get_unredacted_events_from_cache_or_db(
-                    [redacted_event_id]
-                )
-                original_event_entry = event_map.get(redacted_event_id)
+                original_event_entry = redacted_event_entries.get(redacted_event_id)
                 if not original_event_entry:
                     # we don't have the redacted event (or it was rejected).
                     #
@@ -830,17 +854,27 @@ class EventsWorkerStore(SQLBaseStore):
                     "prev_content" in event.unsigned and "prev_sender" in event.unsigned
                 )
                 if replaces_state and not has_prev:
-                    prev = await self.get_event(
-                        event.unsigned["replaces_state"],
-                        get_prev_content=False,
-                        allow_none=True,
-                    )
-                    if prev:
-                        # This mutates the cached event, but that's fine as the
-                        # previous content/sender will be the same for all
-                        # requests for this event.
-                        event.unsigned["prev_content"] = prev.content
-                        event.unsigned["prev_sender"] = prev.sender
+                    events_needing_prev_content.append(event)
+
+        if events_needing_prev_content:
+            prev_event_ids = {
+                event.unsigned["replaces_state"]
+                for event in events_needing_prev_content
+            }
+            prev_events = await self.get_events(
+                prev_event_ids,
+                redact_behaviour=EventRedactBehaviour.redact,
+                get_prev_content=False,
+                allow_rejected=False,
+            )
+            for event in events_needing_prev_content:
+                prev = prev_events.get(event.unsigned["replaces_state"])
+                if prev:
+                    # This mutates the cached event, but that's fine as the
+                    # previous content/sender will be the same for all
+                    # requests for this event.
+                    event.unsigned["prev_content"] = prev.content
+                    event.unsigned["prev_sender"] = prev.sender
 
         return events
 
