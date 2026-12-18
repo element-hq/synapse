@@ -36,6 +36,13 @@ disposal. For instance, `/data/media` could be stored on a large but low
 performance hdd storage while other files could be stored on high performance
 endpoints.
 
+> **Note:** Media IDs are case-sensitive. While Synapse works normally on a
+> case-insensitive filesystem (such as default macOS bind mounts), migrating
+> the `/data/media` directory later to a case-sensitive filesystem (such as
+> Linux) can cause `404 M_NOT_FOUND` errors for media whose ID prefixes differ
+> only in case. If you may migrate the media store later, use a
+> case-sensitive filesystem from the start.
+
 In order to setup an application service, simply create an `appservices`
 directory in the data volume and write the application service Yaml
 configuration file there. Multiple application services are supported.
