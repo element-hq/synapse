@@ -4229,8 +4229,9 @@ class RequiredStateChangesTestCase(unittest.TestCase):
             (
                 "type_wildcards_remove",
                 """
-                Test removing a wildcard type: we keep remembering that we've sent
-                down the state (that hasn't changed since), and request nothing.
+                Test removing a wildcard type: the wildcard isn't sticky, so we only
+                keep remembering the concrete state we've sent down (that hasn't
+                changed since), and request nothing.
                 """,
                 RequiredStateChangesTestParameters(
                     previous_required_state=_required_state(
@@ -4241,22 +4242,22 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                     state_deltas={
                         ("other_type", "state_key"): "$event_id",
                     },
-                    # We've removed a type wildcard and the state has changed for one
-                    # type, so we persist the change but don't request anything
+                    # We've removed a type wildcard, so we persist the change but don't
+                    # request anything
                     expected_with_state_deltas=_RequiredStateChangesReturn(
                         _required_state(
                             ("type1", "state_key2"),
-                            (None, "state_key"),
-                            exclude=[("other_type", None)],
+                            ("type1", "state_key"),
                         ),
                         # We don't need to request anything more if they are requesting
                         # less state now
                         StateSet.NONE,
                     ),
-                    # We've removed a type wildcard but there have been no matching
-                    # state changes, so no changes needed.
                     expected_without_state_deltas=_RequiredStateChangesReturn(
-                        None,
+                        _required_state(
+                            ("type1", "state_key2"),
+                            ("type1", "state_key"),
+                        ),
                         # We don't need to request anything more if they are requesting
                         # less state now
                         StateSet.NONE,
@@ -4301,24 +4302,16 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                     ),
                     request_required_state=_required_state(("type1", "state_key")),
                     state_deltas={("type2", "state_key"): "$event_id"},
-                    # We've removed a state_key wildcard and the state has changed, so
-                    # we persist the change (remembering the unchanged state) and
-                    # request nothing
+                    # We've removed a state_key wildcard, which isn't sticky, so we
+                    # persist the request and request nothing
                     expected_with_state_deltas=_RequiredStateChangesReturn(
-                        _required_state(
-                            ("type1", "state_key"),
-                            ("type2", None),
-                            exclude=[("type2", "state_key")],
-                        ),
+                        _required_state(("type1", "state_key")),
                         # We don't need to request anything more if they are requesting
                         # less state now
                         StateSet.NONE,
                     ),
-                    # We've removed a state_key wildcard but there have been no matching
-                    # state changes, so no changes needed, just persist the
-                    # `request_required_state` as-is.
                     expected_without_state_deltas=_RequiredStateChangesReturn(
-                        None,
+                        _required_state(("type1", "state_key")),
                         # We don't need to request anything more if they are requesting
                         # less state now
                         StateSet.NONE,
@@ -4796,17 +4789,24 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         (None, "state_key3"),
                     ),
                     state_deltas={("type1", "state_key1"): "$event_id"},
-                    # We were previously fetching everything and the only changed
-                    # state is still requested, so we keep remembering that we've
-                    # sent everything down. And since we were previously already
+                    # We were previously fetching everything, which isn't sticky, so
+                    # we persist the request. And since we were previously already
                     # fetching everything, we don't have to fetch anything now that
                     # they've narrowed.
                     expected_with_state_deltas=_RequiredStateChangesReturn(
-                        None,
+                        _required_state(
+                            (None, "state_key1"),
+                            (None, "state_key2"),
+                            (None, "state_key3"),
+                        ),
                         StateSet.NONE,
                     ),
                     expected_without_state_deltas=_RequiredStateChangesReturn(
-                        None,
+                        _required_state(
+                            (None, "state_key1"),
+                            (None, "state_key2"),
+                            (None, "state_key3"),
+                        ),
                         StateSet.NONE,
                     ),
                 ),
@@ -4861,17 +4861,24 @@ class RequiredStateChangesTestCase(unittest.TestCase):
                         ("type1", "state_key3"),
                     ),
                     state_deltas={("type1", "state_key1"): "$event_id"},
-                    # We were previously fetching everything and the only changed
-                    # state is still requested, so we keep remembering that we've
-                    # sent everything down. And since we were previously already
-                    # fetching everything, we don't have to fetch anything now that
-                    # they've narrowed.
+                    # We were previously fetching everything for the type, which
+                    # isn't sticky, so we persist the request. And since we were
+                    # previously already fetching everything, we don't have to fetch
+                    # anything now that they've narrowed.
                     expected_with_state_deltas=_RequiredStateChangesReturn(
-                        None,
+                        _required_state(
+                            ("type1", "state_key1"),
+                            ("type1", "state_key2"),
+                            ("type1", "state_key3"),
+                        ),
                         StateSet.NONE,
                     ),
                     expected_without_state_deltas=_RequiredStateChangesReturn(
-                        None,
+                        _required_state(
+                            ("type1", "state_key1"),
+                            ("type1", "state_key2"),
+                            ("type1", "state_key3"),
+                        ),
                         StateSet.NONE,
                     ),
                 ),
