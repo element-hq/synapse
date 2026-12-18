@@ -56,6 +56,13 @@ reverse proxy is using.
 
 **NOTE**: You only need one of these.
 
+**NOTE**: Any valid Matrix request rejected by a reverse proxy (for example,
+due to exceeding maximum upload size) must return a
+[standard Matrix error response](https://spec.matrix.org/latest/client-server-api/#standard-error-response)
+in JSON format rather than the proxy's default HTML error page. Ensure your
+reverse proxy is configured to return an appropriate Matrix `errcode` (such as
+`M_TOO_LARGE` for HTTP 413 responses) on `/_matrix` and `/_synapse/client` routes.
+
 ### nginx
 
 ```nginx
@@ -83,9 +90,17 @@ server {
         # Nginx by default only allows file uploads up to 1M in size
         # Increase client_max_body_size to match max_upload_size defined in homeserver.yaml
         client_max_body_size 50M;
-	
-	# Synapse responses may be chunked, which is an HTTP/1.1 feature.
-	proxy_http_version 1.1;
+
+        # Return a standard Matrix JSON error instead of nginx's default HTML 413 page
+        error_page 413 = @matrix_too_large;
+    
+    # Synapse responses may be chunked, which is an HTTP/1.1 feature.
+    proxy_http_version 1.1;
+    }
+
+    location @matrix_too_large {
+        default_type application/json;
+        return 413 '{"errcode":"M_TOO_LARGE","error":"Upload exceeds maximum allowed size"}';
     }
 }
 ```
