@@ -384,6 +384,64 @@ class ApplicationServiceSchedulerQueuerTestCase(unittest.HomeserverTestCase):
         )
         self.assertEqual(2, self.txn_ctrl.send.call_count)
 
+    def test_wait_for_events_stored_without_events(self) -> None:
+        service = Mock(id=4)
+        self.get_success(self.scheduler.wait_for_events_stored([service]))
+
+    def test_wait_for_events_stored_waits_for_in_flight_and_queued_events(self) -> None:
+        d: TxnCtrlArgs = defer.Deferred()
+        self.txn_ctrl.send = Mock(return_value=make_deferred_yieldable(d))
+        service = Mock(id=4)
+        self.scheduler.enqueue_for_appservice(service, events=[Mock()])
+        self.scheduler.enqueue_for_appservice(service, events=[Mock()])
+
+        waiting = defer.ensureDeferred(self.scheduler.wait_for_events_stored([service]))
+        # The first transaction is in flight, the second event is still in memory.
+        self.assertNoResult(waiting)
+        d.callback(True)
+        self.assertEqual(2, self.txn_ctrl.send.call_count)
+        self.successResultOf(waiting)
+
+    def test_wait_for_events_stored_resolves_after_the_last_transaction(self) -> None:
+        first: TxnCtrlArgs = defer.Deferred()
+        second: TxnCtrlArgs = defer.Deferred()
+        results = [first, second]
+        self.txn_ctrl.send = Mock(
+            side_effect=lambda *a, **k: make_deferred_yieldable(results.pop(0))
+        )
+        service = Mock(id=4)
+        self.scheduler.enqueue_for_appservice(service, events=[Mock()])
+        self.scheduler.enqueue_for_appservice(service, events=[Mock()])
+
+        waiting = defer.ensureDeferred(self.scheduler.wait_for_events_stored([service]))
+        first.callback(True)
+        self.assertNoResult(waiting)
+        second.callback(True)
+        self.successResultOf(waiting)
+
+    def test_wait_for_events_stored_fails_if_a_transaction_is_not_stored(self) -> None:
+        service = Mock(id=4)
+        d: TxnCtrlArgs = defer.Deferred()
+        self.txn_ctrl.send = Mock(return_value=make_deferred_yieldable(d))
+        self.scheduler.enqueue_for_appservice(service, events=[Mock()])
+
+        waiting = defer.ensureDeferred(self.scheduler.wait_for_events_stored([service]))
+        d.callback(False)
+        self.failureResultOf(waiting, RuntimeError)
+
+        # Only the caller that missed the events is told.
+        self.get_success(self.scheduler.wait_for_events_stored([service]))
+
+    def test_wait_for_events_stored_does_not_wait_for_ephemeral_events(self) -> None:
+        d: TxnCtrlArgs = defer.Deferred()
+        self.txn_ctrl.send = Mock(return_value=make_deferred_yieldable(d))
+        service = Mock(id=4)
+        self.scheduler.enqueue_for_appservice(service, ephemeral=[{"a": 1}])
+        self.scheduler.enqueue_for_appservice(service, ephemeral=[{"b": 2}])
+
+        # The sender is busy with ephemeral events only.
+        self.get_success(self.scheduler.wait_for_events_stored([service]))
+
     def test_multiple_service_queues(self) -> None:
         # Tests that each service has its own queue, and that they don't block
         # on each other.
