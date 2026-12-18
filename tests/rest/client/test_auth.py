@@ -1665,7 +1665,7 @@ class OidcBackchannelLogoutTests(unittest.HomeserverTestCase):
     )
     def test_no_sid(self) -> None:
         """
-        Receiving a logout token without `sid` during the login should do nothing
+        Receiving a logout token with `sub` and no `sid` should log out the user
         """
         fake_oidc_server = self.helper.fake_oidc_server()
         user = "john"
@@ -1676,13 +1676,13 @@ class OidcBackchannelLogoutTests(unittest.HomeserverTestCase):
         access_token: str = login_resp["access_token"]
         self.helper.whoami(access_token, expect_code=HTTPStatus.OK)
 
-        # Logging out shouldn't work
+        # Logging out with sub and no sid should succeed and revoke the session
         logout_token = fake_oidc_server.generate_logout_token(grant)
         channel = self.submit_logout_token(logout_token)
-        self.assertEqual(channel.code, 400)
+        self.assertEqual(channel.code, 200)
 
-        # And the token should still be valid
-        self.helper.whoami(access_token, expect_code=HTTPStatus.OK)
+        # And the token should now be invalidated
+        self.helper.whoami(access_token, expect_code=HTTPStatus.UNAUTHORIZED)
 
     @override_config(
         {
