@@ -45,6 +45,7 @@ from synapse.types import (
     Requester,
     RoomStreamToken,
     SlidingSyncStreamToken,
+    StateKey,
     StrCollection,
     StreamToken,
     ThreadSubscriptionsToken,
@@ -141,6 +142,8 @@ class SlidingSyncResult:
                 events due to the timeline limit having increased. See "XXX: Odd behavior"
                 comment in `synapse.handlers.sliding_sync`.
             required_state: The current state of the room
+            deleted_required_state: The `(type, state_key)` of `required_state` that
+                has been deleted (e.g. by a state reset)
             timeline: Latest events in the room. The last event is the most recent.
             bundled_aggregations: A mapping of event ID to the bundled aggregations for
                 the timeline events above. This allows clients to show accurate reaction
@@ -192,6 +195,7 @@ class SlidingSyncResult:
         expanded_timeline: bool
         # Should be empty for invite/knock rooms with `stripped_state`
         required_state: list[EventBase]
+        deleted_required_state: list[StateKey]
         # Should be empty for invite/knock rooms with `stripped_state`
         timeline_events: list[FilteredEvent]
         bundled_aggregations: dict[str, "BundledAggregations"] | None
@@ -231,6 +235,7 @@ class SlidingSyncResult:
                 or self.invited_count is not None
                 # We need to let the client know if there are any new events
                 or bool(self.required_state)
+                or bool(self.deleted_required_state)
                 or bool(self.timeline_events)
                 or bool(self.stripped_state)
             )

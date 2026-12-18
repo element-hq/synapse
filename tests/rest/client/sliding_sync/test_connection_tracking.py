@@ -81,7 +81,7 @@ class SlidingSyncConnectionTrackingTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [
                         [EventTypes.Create, ""],
                         [EventTypes.RoomHistoryVisibility, ""],
@@ -151,7 +151,7 @@ class SlidingSyncConnectionTrackingTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 0]],
+                    "range": [0, 0],
                     "required_state": [],
                     "timeline_limit": timeline_limit,
                 }
@@ -224,7 +224,7 @@ class SlidingSyncConnectionTrackingTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 0]],
+                    "range": [0, 0],
                     "required_state": [
                         [EventTypes.Create, ""],
                         [EventTypes.RoomHistoryVisibility, ""],
@@ -297,7 +297,7 @@ class SlidingSyncConnectionTrackingTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 0]],
+                    "range": [0, 0],
                     "required_state": [
                         [EventTypes.Create, ""],
                         [EventTypes.RoomHistoryVisibility, ""],
@@ -360,7 +360,7 @@ class SlidingSyncConnectionTrackingTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 0]],
+                    "range": [0, 0],
                     "required_state": [],
                     "timeline_limit": 5,
                 }
@@ -430,7 +430,7 @@ class SlidingSyncConnectionTrackingTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1000]],
+                    "range": [0, 1000],
                     "required_state": [],
                     "timeline_limit": 1,
                 }
@@ -480,7 +480,7 @@ class SlidingSyncConnectionTrackingTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1000]],
+                    "range": [0, 1000],
                     "required_state": [],
                     "timeline_limit": 1,
                 }

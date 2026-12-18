@@ -159,7 +159,7 @@ class SlidingSyncRoomsTimelineTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [],
                     "timeline_limit": 3,
                 }
@@ -237,7 +237,7 @@ class SlidingSyncRoomsTimelineTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [],
                     "timeline_limit": timeline_limit,
                 }
@@ -287,7 +287,7 @@ class SlidingSyncRoomsTimelineTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [],
                     "timeline_limit": 3,
                 }
@@ -356,7 +356,7 @@ class SlidingSyncRoomsTimelineTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [],
                     "timeline_limit": timeline_limit,
                 }
@@ -440,7 +440,7 @@ class SlidingSyncRoomsTimelineTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [],
                     "timeline_limit": 3,
                 }
@@ -494,7 +494,7 @@ class SlidingSyncRoomsTimelineTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [],
                     "timeline_limit": 4,
                 }
@@ -566,7 +566,7 @@ class SlidingSyncRoomsTimelineTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [],
                     "timeline_limit": 4,
                 }
@@ -596,7 +596,7 @@ class SlidingSyncRoomsTimelineTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [[EventTypes.Create, ""]],
                     "timeline_limit": 1,
                 }

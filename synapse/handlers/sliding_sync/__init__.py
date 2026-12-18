@@ -55,6 +55,7 @@ from synapse.types import (
     Requester,
     RoomStreamToken,
     SlidingSyncStreamToken,
+    StateKey,
     StateMap,
     StrCollection,
     StreamKeyType,
@@ -908,6 +909,10 @@ class SlidingSyncHandler:
         # For incremental syncs, we can do this first to determine if something relevant
         # has changed and strategically avoid fetching other costly things.
         room_state_delta_id_map: MutableStateMap[str] = {}
+        # The state that has been deleted (e.g. by a state reset)
+        # TODO: It is probably worth merging this in to `room_state_delta_id_map` as `None`
+        # values, to make sure we treat deletions in all code that handles state deltas.
+        deleted_state_keys: set[tuple[str, str]] = set()
         # The members of a room are only all known once its partial state is
         # resolved, which adds no state delta: count them again then.
         membership_changed = un_partial_stated
@@ -946,11 +951,18 @@ class SlidingSyncHandler:
                 to_token=to_token.room_key,
             )
             for delta in deltas:
-                # TODO: Handle state resets where event_id is None
+                state_key_tuple = (delta.event_type, delta.state_key)
                 if delta.event_id is not None:
-                    room_state_delta_id_map[(delta.event_type, delta.state_key)] = (
-                        delta.event_id
-                    )
+                    room_state_delta_id_map[state_key_tuple] = delta.event_id
+                    deleted_state_keys.discard(state_key_tuple)
+                elif room_membership_for_user_at_to_token.membership == Membership.JOIN:
+                    # The state has been deleted, e.g. by a state reset.
+                    #
+                    # We only handle this for joined rooms: when the last local
+                    # user leaves a room, we delete its current state, which
+                    # isn't something the client needs to hear about.
+                    room_state_delta_id_map.pop(state_key_tuple, None)
+                    deleted_state_keys.add(state_key_tuple)
 
                 if delta.event_type == EventTypes.Member:
                     membership_changed = True
@@ -1391,8 +1403,14 @@ class SlidingSyncHandler:
                 )
 
         required_room_state: StateMap[EventBase] = {}
+        deleted_required_state: list[StateKey] = []
         if required_state_filter != StateFilter.none():
             required_room_state = required_state_filter.filter_state(room_state)
+            deleted_required_state = list(
+                required_state_filter.filter_state(
+                    dict.fromkeys(deleted_state_keys)
+                ).keys()
+            )
 
         room_avatar: str | None = None
         avatar_event = room_state.get((EventTypes.RoomAvatar, ""))
@@ -1544,6 +1562,7 @@ class SlidingSyncHandler:
             initial=initial,
             membership=room_membership_for_user_at_to_token.membership,
             required_state=list(required_room_state.values()),
+            deleted_required_state=deleted_required_state,
             timeline_events=timeline_events,
             bundled_aggregations=bundled_aggregations,
             sticky_events=sticky_events,

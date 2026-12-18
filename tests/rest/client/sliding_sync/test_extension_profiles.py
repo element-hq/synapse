@@ -846,7 +846,7 @@ class SlidingSyncProfilesTestCase(SlidingSyncBase):
         else:
             sync_body["lists"] = {
                 "foo-list": {
-                    "ranges": [[0, 0]],
+                    "range": [0, 0],
                     "required_state": [],
                     "timeline_limit": 10,
                 }
@@ -1044,7 +1044,7 @@ class SlidingSyncProfilesTestCase(SlidingSyncBase):
         else:
             sync_body["lists"] = {
                 "foo-list": {
-                    "ranges": [[0, 0]],
+                    "range": [0, 0],
                     "required_state": [
                         ["m.room.member", "$LAZY"],
                         # Don't request any events for this room
@@ -1136,7 +1136,7 @@ class SlidingSyncProfilesTestCase(SlidingSyncBase):
         else:
             sync_body["lists"] = {
                 "foo-list": {
-                    "ranges": [[0, 0]],
+                    "range": [0, 0],
                     "required_state": [
                         ["m.room.member", "$LAZY"],
                         ["*", "*"],
@@ -1221,7 +1221,7 @@ class SlidingSyncProfilesTestCase(SlidingSyncBase):
         else:
             sync_body["lists"] = {
                 "foo-list": {
-                    "ranges": [[0, 0]],
+                    "range": [0, 0],
                     "required_state": [
                         ["m.room.member", "$LAZY"],
                         # Don't request any events for this room

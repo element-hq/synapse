@@ -134,7 +134,7 @@ class SlidingSyncExtensionsTestCase(SlidingSyncBase):
             "lists": {
                 # We expect this list range to include room5 and room4
                 "foo-list": {
-                    "ranges": [[0, 1]],
+                    "range": [0, 1],
                     "required_state": [],
                     # We set this to `1` because we're testing `receipts` which
                     # interact with the `timeline`. With receipts, when a room
@@ -147,7 +147,7 @@ class SlidingSyncExtensionsTestCase(SlidingSyncBase):
                 },
                 # We expect this list range to include room5, room4, room3
                 "bar-list": {
-                    "ranges": [[0, 2]],
+                    "range": [0, 2],
                     "required_state": [],
                     "timeline_limit": 1,
                 },

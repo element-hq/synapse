@@ -727,7 +727,7 @@ class SlidingSyncReceiptsExtensionTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "main": {
-                    "ranges": [[0, 0]],
+                    "range": [0, 0],
                     "required_state": [],
                     "timeline_limit": 5,
                 }
@@ -831,7 +831,7 @@ class SlidingSyncReceiptsExtensionTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "main": {
-                    "ranges": [[0, 0]],
+                    "range": [0, 0],
                     "required_state": [],
                     "timeline_limit": 1,
                 }
@@ -884,7 +884,7 @@ class SlidingSyncReceiptsExtensionTestCase(SlidingSyncBase):
         sync_body = {
             "lists": {
                 "main": {
-                    "ranges": [[0, 0]],
+                    "range": [0, 0],
                     "required_state": [],
                     "timeline_limit": 1,
                 }
@@ -1032,7 +1032,7 @@ class SlidingSyncReceiptsExtensionServerAnnouncementsTestCase(SlidingSyncBase):
         return {
             "lists": {
                 "main": {
-                    "ranges": [[0, 9]],
+                    "range": [0, 9],
                     "required_state": [],
                     "timeline_limit": 10,
                 }

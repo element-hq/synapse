@@ -25,6 +25,7 @@ from pydantic import (
     ConfigDict,
     Field,
     GetPydanticSchema,
+    PrivateAttr,
     StrictBool,
     StrictInt,
     StrictStr,
@@ -193,7 +194,7 @@ class SlidingSyncBody(RequestBodyModel):
     class SlidingSyncList(CommonRoomParameters):
         """
         Attributes:
-            ranges: Sliding window ranges. If this field is missing, no sliding window
+            range: Sliding window range. If this field is missing, no sliding window
                 is used and all rooms are returned in this list. Integers are
                 *inclusive*.
             required_state: Required state for each room returned. An array of event
@@ -284,19 +285,48 @@ class SlidingSyncBody(RequestBodyModel):
             tags: list[StrictStr] | AbsentType = Absent
             not_tags: list[StrictStr] | AbsentType = Absent
 
-        ranges: (
-            list[
-                Annotated[
-                    tuple[
-                        Annotated[int, Field(ge=0, strict=True)],
-                        Annotated[int, Field(ge=0, strict=True)],
-                    ],
-                    Field(strict=False),
-                ]
+        range: (
+            Annotated[
+                tuple[
+                    Annotated[int, Field(ge=0, strict=True)],
+                    Annotated[int, Field(ge=0, strict=True)],
+                ],
+                Field(strict=False),
             ]
             | AbsentType
         ) = Absent
+        """
+        Only present in v4 Sync. Old-draft MSC4186 supported multiple ranges
+
+        In handlers, use `ranges()` instead!
+        """
+
         filters: Filters | AbsentType = Absent
+
+        # Only set when converted from the legacy API, which allows multiple ranges.
+        _legacy_ranges: list[tuple[int, int]] | AbsentType | None = PrivateAttr(
+            default=None
+        )
+        """
+        Compatibility shim, only set when converted from the legacy API.
+        Private field (not usable through the API)
+        """
+
+        def ranges(self) -> list[tuple[int, int]] | AbsentType:
+            """
+            Compatibility shim: remove when old-draft MSC4186 support is dropped.
+            (See https://github.com/element-hq/synapse/issues/20605)
+
+            Returns the list of sliding window ranges.
+            Needed because the legacy API allows multiple ranges but the stable API
+            simplified this to only one range.
+            """
+
+            if self._legacy_ranges is not None:
+                return self._legacy_ranges
+            if self.range is Absent:
+                return Absent
+            return [self.range]
 
     class RoomSubscription(CommonRoomParameters):
         pass
@@ -503,7 +533,8 @@ class SlidingSyncBody(RequestBodyModel):
     def lists_length_check(
         cls, value: dict[str, SlidingSyncList]
     ) -> dict[str, SlidingSyncList]:
-        assert len(value) <= 100, f"Max lists: 100 but saw {len(value)}"
+        if len(value) > 100:
+            raise ValueError(f"Maximum number of lists exceeded: {len(value)} > 100")
         return value
 
     @field_validator("room_subscriptions")
@@ -637,14 +668,15 @@ class LegacySlidingSyncBody(RequestBodyModel):
         """
 
         def convert(self) -> SlidingSyncBody.SlidingSyncList:
-            return SlidingSyncBody.SlidingSyncList.model_construct(
+            converted = SlidingSyncBody.SlidingSyncList.model_construct(
                 required_state=self.required_state,
                 timeline_limit=self.timeline_limit,
-                ranges=_none_to_absent(self.ranges),
                 filters=(
                     self.filters.convert() if self.filters is not None else Absent
                 ),
             )
+            converted._legacy_ranges = _none_to_absent(self.ranges)
+            return converted
 
         class Filters(RequestBodyModel):
             """
