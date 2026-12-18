@@ -777,15 +777,7 @@ class SlidingSyncRestServlet(RestServlet):
             "pos": "s58_224_0_13_10_1_1_16_0_1",
             "lists": {
                 "foo-list": {
-                    "count": 1337,
-                    "ops": [{
-                        "op": "SYNC",
-                        "range": [0, 99],
-                        "room_ids": [
-                            "!foo:bar",
-                            // ... 99 more room IDs
-                        ]
-                    }]
+                    "count": 1337
                 }
             },
             // Aggregated rooms from lists and room subscriptions
@@ -976,23 +968,12 @@ class SlidingSyncRestServlet(RestServlet):
     def encode_lists(
         self, lists: Mapping[str, SlidingSyncResult.SlidingWindowList]
     ) -> JsonDict:
-        def encode_operation(
-            operation: SlidingSyncResult.SlidingWindowList.Operation,
-        ) -> JsonDict:
-            return {
-                "op": operation.op.value,
-                "range": operation.range,
-                "room_ids": operation.room_ids,
-            }
-
-        serialized_lists = {}
-        for list_key, list_result in lists.items():
-            serialized_lists[list_key] = {
-                "count": list_result.count,
-                "ops": [encode_operation(op) for op in list_result.ops],
-            }
-
-        return serialized_lists
+        # The rooms in each list are conveyed by the `lists` field of each room
+        # instead.
+        return {
+            list_key: {"count": list_result.count}
+            for list_key, list_result in lists.items()
+        }
 
     @trace_with_opname("sliding_sync.encode_rooms")
     async def encode_rooms(

@@ -1160,9 +1160,7 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
             "extensions": {STICKY_EVENTS_EXT: {"enabled": True}},
         }
         response_body, from_token = self.do_sync(sync_body, tok=user1_tok)
-        self.assertEqual(
-            response_body["lists"]["main"]["ops"][0]["room_ids"], [room_id_a]
-        )
+        self.assertEqual(self._get_list_room_ids(response_body, "main"), [room_id_a])
         # Room B is out of range, so its sticky event is not returned
         self._assert_sticky_events_response(response_body, None)
 
@@ -1171,9 +1169,7 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
         response_body, from_token = self.do_sync(
             sync_body, since=from_token, tok=user1_tok
         )
-        self.assertEqual(
-            response_body["lists"]["main"]["ops"][0]["room_ids"], [room_id_b]
-        )
+        self.assertEqual(self._get_list_room_ids(response_body, "main"), [room_id_b])
         self._assert_sticky_events_response(
             response_body, {room_id_b: [sticky_event_id]}
         )
@@ -1971,16 +1967,12 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
         response_body, from_token = self.do_sync(
             sync_body, since=from_token, tok=user1_tok
         )
-        self.assertEqual(
-            response_body["lists"]["main"]["ops"][0]["room_ids"], [room_id]
-        )
+        self.assertEqual(response_body["lists"]["main"]["count"], 1)
         self._assert_sticky_events_response(response_body, None)
 
         # Nor on a fresh connection
         response_body, _ = self.do_sync(sync_body, tok=user1_tok)
-        self.assertEqual(
-            response_body["lists"]["main"]["ops"][0]["room_ids"], [room_id]
-        )
+        self.assertEqual(self._get_list_room_ids(response_body, "main"), [room_id])
         self._assert_sticky_events_response(response_body, None)
 
     def test_no_sticky_events_while_invited(self) -> None:
@@ -2005,9 +1997,7 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
 
         # The invite is in the list, but the sticky event isn't sent
         response_body, from_token = self.do_sync(sync_body, tok=user1_tok)
-        self.assertEqual(
-            response_body["lists"]["main"]["ops"][0]["room_ids"], [room_id]
-        )
+        self.assertEqual(self._get_list_room_ids(response_body, "main"), [room_id])
         self._assert_sticky_events_response(response_body, None)
 
         # Another sticky event is sent while user1 is still only invited
@@ -2069,10 +2059,10 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
         }
         response_body, _ = self.do_sync(sync_body, tok=user1_tok)
         self.assertEqual(
-            response_body["lists"]["in-scope"]["ops"][0]["room_ids"], [room_id_1]
+            self._get_list_room_ids(response_body, "in-scope"), [room_id_1]
         )
         self.assertEqual(
-            response_body["lists"]["out-of-scope"]["ops"][0]["room_ids"],
+            self._get_list_room_ids(response_body, "out-of-scope"),
             [room_id_1, room_id_2],
         )
         self._assert_sticky_events_response(
