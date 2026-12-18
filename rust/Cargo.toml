@@ -92,4 +92,4 @@ rustc_version = "0.4.1"
 [dev-dependencies]
 futures-test = "0.3.34"
 rcgen = { version = "0.14.7", default-features = false, features = ["aws_lc_rs", "pem"] }
-tokio = { version = "1.44.2", features = ["io-util"] }
+tokio = { version = "1.48.0", features = ["io-util"] }
