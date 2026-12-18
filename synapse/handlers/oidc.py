@@ -1494,11 +1494,11 @@ class OidcProvider:
         #       http://schemas.openid.net/event/backchannel-logout.
         #    6. Verify that the Logout Token does not contain a nonce Claim.
         # This is all verified by the LogoutToken claims class, so at this
-        # point the `sid` claim exists and is a string.
-        sid: str = claims.get("sid")
+        # point at least one of `sub` or `sid` exists and is a string.
+        sid: str | None = claims.get("sid")
 
-        # If the `sub` claim was included in the logout token, we check that it matches
-        # that it matches the right user. We can have cases where the `sub` claim is not
+        # If the `sub` claim was included in the logout token, we check that it
+        # matches the right user. We can have cases where the `sub` claim is not
         # the ID saved in database, so we let admins disable this check in config.
         sub: str | None = claims.get("sub")
         expected_user_id: str | None = None
@@ -1507,13 +1507,29 @@ class OidcProvider:
                 self.idp_id, sub
             )
 
-        # Invalidate any running user-mapping sessions, in-flight login tokens and
-        # active devices
-        await self._sso_handler.revoke_sessions_for_provider_session_id(
-            auth_provider_id=self.idp_id,
-            auth_provider_session_id=sid,
-            expected_user_id=expected_user_id,
-        )
+        if sid is not None:
+            # Invalidate any running user-mapping sessions, in-flight login tokens and
+            # active devices for this specific provider session.
+            await self._sso_handler.revoke_sessions_for_provider_session_id(
+                auth_provider_id=self.idp_id,
+                auth_provider_session_id=sid,
+                expected_user_id=expected_user_id,
+            )
+        else:
+            # A sub-only logout token requires mapping `sub` to a Matrix user ID.
+            if self._config.backchannel_logout_ignore_sub:
+                logger.warning(
+                    "Received a sub-only OIDC Back-Channel Logout token from issuer %r "
+                    "while backchannel_logout_ignore_sub is enabled",
+                    self.issuer,
+                )
+                raise SynapseError(400, "Invalid logout_token")
+
+            if expected_user_id is not None:
+                await self._sso_handler.revoke_sessions_for_provider_user(
+                    auth_provider_id=self.idp_id,
+                    user_id=expected_user_id,
+                )
 
         request.setResponseCode(200)
         request.setHeader(b"Cache-Control", b"no-cache, no-store")
@@ -1532,17 +1548,23 @@ class LogoutToken(JWTClaims):  # type: ignore[misc]
     def validate(self, now: int | None = None, leeway: int = 0) -> None:
         """Validate everything in claims payload."""
         super().validate(now, leeway)
+        self.validate_sub()
         self.validate_sid()
+        if not self.get("sub") and not self.get("sid"):
+            raise MissingClaimError("sub or sid")
         self.validate_events()
         self.validate_nonce()
 
-    def validate_sid(self) -> None:
-        """Ensure the sid claim is present"""
-        sid = self.get("sid")
-        if not sid:
-            raise MissingClaimError("sid")
+    def validate_sub(self) -> None:
+        """Ensure the sub claim, if present, is a string"""
+        sub = self.get("sub")
+        if sub is not None and not isinstance(sub, str):
+            raise InvalidClaimError("sub")
 
-        if not isinstance(sid, str):
+    def validate_sid(self) -> None:
+        """Ensure the sid claim, if present, is a string"""
+        sid = self.get("sid")
+        if sid is not None and not isinstance(sid, str):
             raise InvalidClaimError("sid")
 
     def validate_nonce(self) -> None:

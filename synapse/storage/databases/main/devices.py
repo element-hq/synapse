@@ -563,6 +563,27 @@ class DeviceWorkerStore(RoomMemberWorkerStore, EndToEndKeyWorkerStore):
             ),
         )
 
+    async def get_devices_by_auth_provider_and_user(
+        self, auth_provider_id: str, user_id: str
+    ) -> list[str]:
+        """Retrieve the list of device IDs for a user associated with an SSO IdP.
+
+        Args:
+            auth_provider_id: The SSO IdP ID as defined in the server config
+            user_id: The Matrix user ID whose devices should be retrieved
+        Returns:
+            A list of device IDs associated with the user and provider
+        """
+        return await self.db_pool.simple_select_onecol(
+            table="device_auth_providers",
+            keyvalues={
+                "auth_provider_id": auth_provider_id,
+                "user_id": user_id,
+            },
+            retcol="device_id",
+            desc="get_devices_by_auth_provider_and_user",
+        )
+
     @trace
     async def get_device_updates_by_remote(
         self, destination: str, from_stream_id: int, limit: int
