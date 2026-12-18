@@ -38,7 +38,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-dfc245d5.js";
+            window.path_to_searchindex_js = "searchindex-b2fe7ec0.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-a6e4adb1.js"></script>
@@ -18597,6 +18597,9 @@ or <code>maturin develop</code> (if installed) to rebuild the Rust code.</p>
 <p>Using <a href="https://github.com/PyO3/maturin"><code>maturin</code></a>
 is quicker than <code>poetry install</code>, so is recommended when making frequent
 changes to the Rust code.</p>
+<p>To run the Rust unit tests, use <code>poetry run cargo test</code> from the <code>rust/</code>
+directory. Some tests import Synapse’s Python dependencies (e.g. Twisted), which
+<code>poetry run</code> makes available.</p>
 <h1 id="8-test-test-test"><a class="header" href="#8-test-test-test">8. Test, test, test!</a></h1>
 <p><a name="test-test-test" id="test-test-test"></a></p>
 <p>While you’re developing and before submitting a patch, you’ll
