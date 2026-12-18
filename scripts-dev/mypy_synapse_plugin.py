@@ -30,6 +30,7 @@ import attr
 import mypy.types
 from mypy.erasetype import remove_instance_last_known_values
 from mypy.errorcodes import ErrorCode
+from mypy.expandtype import expand_type_by_instance
 from mypy.nodes import ARG_NAMED_OPT, ListExpr, NameExpr, TempNode, TupleExpr, Var
 from mypy.plugin import (
     ClassDefContext,
@@ -853,7 +854,10 @@ def is_cacheable(
                     symbol_node = rt.type.names[attribute_name].node
                     assert isinstance(symbol_node, Var)
                     assert symbol_node.type is not None
-                    ok, note = is_cacheable(symbol_node.type, signature, verbose)
+                    # Substitute the instance's type arguments into the attribute's
+                    # declared type, e.g. `frozenset[T]` -> `frozenset[str]`.
+                    attribute_type = expand_type_by_instance(symbol_node.type, rt)
+                    ok, note = is_cacheable(attribute_type, signature, verbose)
                     if not ok:
                         return False, f"non-frozen attrs property: {attribute_name}"
                 # All attributes were frozen.
