@@ -1684,6 +1684,68 @@ class EndToEndKeyWorkerStore(EndToEndKeyBackgroundStore, CacheInvalidationWorker
             impl,
         )
 
+    async def record_secret_storage_change(self, user_id: str, changed_ts: int) -> None:
+        """Records when secret storage was changed while it held the master signing key.
+
+        Args:
+            user_id: the user whose secret storage changed
+            changed_ts: when it changed, in milliseconds since the epoch
+        """
+        await self.db_pool.simple_upsert(
+            table="e2e_secret_storage_changes",
+            keyvalues={"user_id": user_id},
+            values={"changed_ts": changed_ts},
+            desc="record_secret_storage_change",
+        )
+
+    async def get_last_secret_storage_change_ts(self, user_id: str) -> int | None:
+        """Gets when the user last changed secret storage while it held their master
+        signing key, in milliseconds since the epoch.
+
+        See `record_secret_storage_change`.
+        """
+        return await self.db_pool.simple_select_one_onecol(
+            table="e2e_secret_storage_changes",
+            keyvalues={"user_id": user_id},
+            retcol="changed_ts",
+            allow_none=True,
+            desc="get_last_secret_storage_change_ts",
+        )
+
+    async def has_device_signed_by_key(self, user_id: str, key_id: str) -> bool:
+        """Checks whether any of the user's non-hidden devices is signed by the given key.
+
+        Args:
+            user_id: the user whose devices to check, and who made the signature
+            key_id: the ID of the signing key, e.g. "ed25519:<public key>"
+
+        Returns:
+            True if at least one existing, non-hidden device has a signature from
+            the key.
+        """
+
+        def impl(txn: LoggingTransaction) -> bool:
+            # Signatures can outlive the devices they were made on, so only count
+            # those of devices that still exist.
+            txn.execute(
+                """
+                SELECT 1
+                FROM e2e_cross_signing_signatures AS s
+                INNER JOIN devices AS d
+                    ON d.user_id = s.target_user_id
+                    AND d.device_id = s.target_device_id
+                WHERE s.user_id = ?
+                    AND s.target_user_id = ?
+                    AND s.key_id = ?
+                    AND NOT d.hidden
+                LIMIT 1
+                """,
+                (user_id, user_id, key_id),
+            )
+            return txn.fetchone() is not None
+
+        return await self.db_pool.runInteraction("has_device_signed_by_key", impl)
+
     async def delete_e2e_keys_by_device(self, user_id: str, device_id: str) -> None:
         def delete_e2e_keys_by_device_txn(txn: LoggingTransaction) -> None:
             log_kv(
