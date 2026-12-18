@@ -1,7 +1,7 @@
 from immutabledict import immutabledict
 
 from synapse.api.constants import EventTypes
-from synapse.types.state import StateFilter
+from synapse.types.state import StateFilter, StateMapWithDelta
 
 from tests.unittest import TestCase
 
@@ -625,3 +625,22 @@ class StateFilterTestCase(TestCase):
             ).return_expanded(),
             StateFilter.freeze({EventTypes.Member: set()}, include_others=True),
         )
+
+
+class StateMapWithDeltaTestCase(TestCase):
+    def test_reads(self) -> None:
+        """The delta replaces, adds and removes keys of the base. Removing a key
+        the base lacks changes nothing."""
+        a, b, c, d = (("m.test", key) for key in "abcd")
+        state = StateMapWithDelta(
+            {a: "$a1", b: "$b1"}, {a: "$a2", b: None, c: "$c2", d: None}
+        )
+
+        expected = {a: "$a2", c: "$c2"}
+        self.assertEqual(dict(state), expected)
+        self.assertEqual(len(state), len(expected))
+        for key in (a, b, c, d):
+            self.assertEqual(key in state, key in expected, key)
+            self.assertEqual(state.get(key), expected.get(key), key)
+        with self.assertRaises(KeyError):
+            state[b]

@@ -22,11 +22,10 @@ from synapse.rest import admin
 from synapse.rest.client import login, room
 from synapse.server import HomeServer
 from synapse.storage.databases.state.store import SKIP_CHAIN_LEVELS, _skip_target
-from synapse.types import MutableStateMap, StateMap
+from synapse.types import MutableStateMap, StateMap, StateMapDelta
 from synapse.types.state import StateFilter
 from synapse.util.clock import Clock
 
-from tests.storage import test_state_tombstones
 from tests.unittest import HomeserverTestCase, TestCase
 
 # Small levels, so that a few dozen groups fold at every level and fill a chain.
@@ -140,7 +139,7 @@ class StateSkipChainTestCase(HomeserverTestCase):
         same_state_as = {group: of for group, _, of in rows if of is not None}
         return positions, same_state_as
 
-    def _delta(self, group: int) -> tuple[int | None, StateMap[str] | None]:
+    def _delta(self, group: int) -> tuple[int | None, StateMapDelta | None]:
         """Return what `get_state_group_delta` reads from the database."""
         self.state_store.get_state_group_delta.invalidate((group,))
         delta = self.get_success(self.state_store.get_state_group_delta(group))
@@ -359,18 +358,11 @@ class StateSkipChainTestCase(HomeserverTestCase):
     def test_fold_keeps_tombstones(self) -> None:
         """A skip group keeps a tombstone that one of the groups it folds holds,
         so the key stays absent although the group it is stored against has it."""
-        # Positions 0 to 3. Nothing writes tombstones yet, so give position 2
-        # one for the create event, which position 0 holds.
+        # Positions 0 to 3. Give position 2 a tombstone for the create event,
+        # which position 0 holds.
         groups, states = self._store_chain(3)
-        db_pool = self.state_store.db_pool
         self.get_success(
-            db_pool.runInteraction(
-                "make_event_id_nullable",
-                test_state_tombstones.StateTombstoneReadTestCase._make_event_id_nullable_txn,
-            )
-        )
-        self.get_success(
-            db_pool.simple_insert(
+            self.state_store.db_pool.simple_insert(
                 table="state_groups_state",
                 values={
                     "state_group": groups[2],
