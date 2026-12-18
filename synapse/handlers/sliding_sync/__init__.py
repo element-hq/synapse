@@ -71,8 +71,8 @@ from synapse.types.handlers.sliding_sync import (
     RoomSyncConfig,
     SlidingSyncConfig,
     SlidingSyncResult,
-    StateValues,
 )
+from synapse.types.rest.client import StateValues
 from synapse.types.state import StateFilter
 from synapse.util.async_helpers import concurrently_execute
 from synapse.visibility import filter_and_transform_events_for_client

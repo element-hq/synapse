@@ -24,7 +24,7 @@ from synapse.api.errors import Codes
 from synapse.rest.client import account_data, login, register, room, sync
 from synapse.server import HomeServer
 from synapse.types import JsonDict, StreamKeyType, UserID, create_requester
-from synapse.types.handlers.sliding_sync import StateValues
+from synapse.types.rest.client import StateValues
 from synapse.util.clock import Clock
 from synapse.util.duration import Duration
 

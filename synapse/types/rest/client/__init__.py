@@ -18,7 +18,7 @@
 # [This file includes modifications made by New Vector Limited]
 #
 #
-from typing import TypeVar
+from typing import Final, TypeVar
 
 import pydantic_core.core_schema
 from pydantic import (
@@ -141,6 +141,22 @@ ISO3166_1_Alpha_2 = Annotated[
 class MsisdnRequestTokenBody(ThreepidRequestTokenBody):
     country: ISO3166_1_Alpha_2
     phone_number: StrictStr
+
+
+class StateValues:
+    """
+    Understood values of the (type, state_key) tuple in `required_state`.
+    """
+
+    # Include all state events of the given type
+    WILDCARD: Final = "*"
+    # Lazy-load room membership events (include room membership events for any event
+    # `sender` or membership change target in the timeline). We only give special
+    # meaning to this value when it's a `state_key`.
+    LAZY: Final = "$LAZY"
+    # Subsitute with the requester's user ID. Typically used by clients to get
+    # the user's membership.
+    ME: Final = "$ME"
 
 
 class SlidingSyncBody(RequestBodyModel):

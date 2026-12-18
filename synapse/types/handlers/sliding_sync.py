@@ -51,7 +51,7 @@ from synapse.types import (
     ThreadSubscriptionsToken,
     UserID,
 )
-from synapse.types.rest.client import SlidingSyncBody
+from synapse.types.rest.client import SlidingSyncBody, StateValues
 from synapse.util.clock import Clock
 from synapse.util.duration import Duration
 
@@ -525,22 +525,6 @@ class SlidingSyncResult:
             rooms={},
             extensions=SlidingSyncResult.Extensions(),
         )
-
-
-class StateValues:
-    """
-    Understood values of the (type, state_key) tuple in `required_state`.
-    """
-
-    # Include all state events of the given type
-    WILDCARD: Final = "*"
-    # Lazy-load room membership events (include room membership events for any event
-    # `sender` or membership change target in the timeline). We only give special
-    # meaning to this value when it's a `state_key`.
-    LAZY: Final = "$LAZY"
-    # Subsitute with the requester's user ID. Typically used by clients to get
-    # the user's membership.
-    ME: Final = "$ME"
 
 
 # We can't freeze this class because we want to update it in place with the

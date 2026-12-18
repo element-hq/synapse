@@ -40,8 +40,8 @@ from synapse.storage.databases.main.events_bg_updates import (
 from synapse.types import SlidingSyncStreamToken, create_requester
 from synapse.types.handlers.sliding_sync import (
     LAZY_MEMBERS_UPDATE_INTERVAL,
-    StateValues,
 )
+from synapse.types.rest.client import StateValues
 from synapse.types.storage import _BackgroundUpdates
 from synapse.util.clock import Clock
 

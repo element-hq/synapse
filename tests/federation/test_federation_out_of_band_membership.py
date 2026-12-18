@@ -47,9 +47,7 @@ from synapse.rest import admin
 from synapse.rest.client import login, room, sync
 from synapse.server import HomeServer
 from synapse.types import JsonDict, MutableStateMap, StateMap, create_requester
-from synapse.types.handlers.sliding_sync import (
-    StateValues,
-)
+from synapse.types.rest.client import StateValues
 from synapse.util.clock import Clock
 
 from tests import unittest
