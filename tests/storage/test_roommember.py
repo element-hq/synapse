@@ -79,6 +79,31 @@ class RoomMemberStoreTestCase(unittest.HomeserverTestCase):
 
         self.assertEqual([self.room], [m.room_id for m in rooms_for_user])
 
+    def test_forgotten_flag_ignored_on_join(self) -> None:
+        """A flagged join row still counts as joined.
+
+        This happens when a state reset makes a join current again after the user
+        forgot the room (`forget` flags every membership row for the room).
+        """
+        self.room = self.helper.create_room_as(self.u_alice, tok=self.t_alice)
+
+        self.get_success(
+            self.store.db_pool.simple_update(
+                table="room_memberships",
+                keyvalues={"user_id": self.u_alice, "room_id": self.room},
+                updatevalues={"forgotten": 1},
+                desc="test_forgotten_flag_ignored_on_join",
+            )
+        )
+
+        rooms_for_user = self.get_success(
+            self.store.get_rooms_for_local_user_where_membership_is(
+                self.u_alice, Membership.LIST
+            )
+        )
+
+        self.assertEqual([self.room], [m.room_id for m in rooms_for_user])
+
     def test_count_known_servers(self) -> None:
         """
         _count_known_servers will calculate how many servers are in a room.
