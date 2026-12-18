@@ -135,11 +135,21 @@ between adjacent Synapse versions, but administrators should not rely on this.
 
 # Upgrading to v1.168.0
 
-## Packagers: the Rust extension now uses aws-lc-rs
+## Rolling back from this version can grow the state tables
 
-Synapse's Rust extension now uses rustls with its aws-lc-rs crypto provider.
-This needs the `aws-lc-rs` and `aws-lc-sys` crates, and rustls's `aws_lc_rs`
-feature.
+Synapse no longer writes a full copy of the room state after every 100 state
+changes. To do this, it writes a new kind of state group that no event refers
+to.
+
+Earlier versions of Synapse read these state groups correctly. When they purge
+the history of a room, though, they treat them as unused and delete them, and
+rewrite every state group that was stored on top of one as a full copy of the
+room state. In a large room that can use a lot of disk space.
+
+If you roll back to an earlier version after running this one, do not use the
+[purge history API](admin_api/purge_history_api.md) and disable any
+[message retention](message_retention_policies.md) purge jobs until you have
+upgraded again.
 
 # Upgrading to v1.167.0
 

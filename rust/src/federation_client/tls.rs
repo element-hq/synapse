@@ -49,8 +49,12 @@ pub struct TlsConfig {
     pub minimum_version: ProtocolVersion,
 }
 
+/// Runs the TLS handshake for outbound federation, verifying the server's
+/// certificate unless verification is off for that destination.
 pub struct TlsPolicy {
-    /// `None` when there are no trusted roots, so verified handshakes fail.
+    /// `None` when there are no trusted roots. With no roots, `handshake()`
+    /// fails at once for any destination that needs verification; whitelisted
+    /// or unverified destinations still connect.
     verify: Option<TlsConnector>,
     no_verify: TlsConnector,
     should_verify: bool,
@@ -90,7 +94,11 @@ impl TlsPolicy {
                 }
             }
             None => {
-                roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+                let native = rustls_native_certs::load_native_certs();
+                for error in &native.errors {
+                    log::warn!("Failed to load system CA certificates: {error}");
+                }
+                roots.add_parsable_certificates(native.certs);
             }
         }
         if config.verify && roots.is_empty() {
