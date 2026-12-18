@@ -192,6 +192,7 @@ Changes in SCHEMA_VERSION = 96
 
 Changes in SCHEMA_VERSION = 97
     - Add nullable `chain_pos` and `same_state_as` columns to `state_groups`.
+    - Add `required_state_v4` column to `sliding_sync_connection_required_state`.
 """
 
 

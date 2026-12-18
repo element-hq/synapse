@@ -85,6 +85,7 @@ class SlidingSyncConnectionStore:
             device_id,
             conn_id,
             from_token.connection_position,
+            sync_config.is_legacy,
         )
 
     @trace
@@ -123,4 +124,5 @@ class SlidingSyncConnectionStore:
             conn_id,
             previous_connection_position,
             new_connection_state,
+            is_legacy=sync_config.is_legacy,
         )

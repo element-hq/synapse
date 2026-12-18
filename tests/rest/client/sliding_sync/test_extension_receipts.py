@@ -213,7 +213,7 @@ class SlidingSyncReceiptsExtensionTestCase(SlidingSyncBase):
             "lists": {},
             "room_subscriptions": {
                 room_id1: {
-                    "required_state": [],
+                    "required_state": {},
                     # On initial sync, we only have receipts for events in the timeline
                     "timeline_limit": 1,
                 }
@@ -349,15 +349,15 @@ class SlidingSyncReceiptsExtensionTestCase(SlidingSyncBase):
             "lists": {},
             "room_subscriptions": {
                 room_id1: {
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 },
                 room_id3: {
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 },
                 room_id4: {
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 },
             },
@@ -487,7 +487,7 @@ class SlidingSyncReceiptsExtensionTestCase(SlidingSyncBase):
             "lists": {},
             "room_subscriptions": {
                 room_id1: {
-                    "required_state": [],
+                    "required_state": {},
                     # The timeline will only include event2
                     "timeline_limit": 1,
                 },
@@ -585,7 +585,7 @@ class SlidingSyncReceiptsExtensionTestCase(SlidingSyncBase):
             "lists": {},
             "room_subscriptions": {
                 room_id: {
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 },
             },
@@ -728,7 +728,7 @@ class SlidingSyncReceiptsExtensionTestCase(SlidingSyncBase):
             "lists": {
                 "main": {
                     "range": [0, 0],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 5,
                 }
             },
@@ -832,7 +832,7 @@ class SlidingSyncReceiptsExtensionTestCase(SlidingSyncBase):
             "lists": {
                 "main": {
                     "range": [0, 0],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                 }
             },
@@ -885,7 +885,7 @@ class SlidingSyncReceiptsExtensionTestCase(SlidingSyncBase):
             "lists": {
                 "main": {
                     "range": [0, 0],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                 }
             },
@@ -907,7 +907,7 @@ class SlidingSyncReceiptsExtensionTestCase(SlidingSyncBase):
         # Now do another request with a room subscription with an increased timeline limit
         sync_body["room_subscriptions"] = {
             room_id1: {
-                "required_state": [],
+                "required_state": {},
                 "timeline_limit": 2,
             }
         }
@@ -1033,7 +1033,7 @@ class SlidingSyncReceiptsExtensionServerAnnouncementsTestCase(SlidingSyncBase):
             "lists": {
                 "main": {
                     "range": [0, 9],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 10,
                 }
             },

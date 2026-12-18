@@ -27,7 +27,10 @@ from synapse.server import HomeServer
 from synapse.storage.databases.main.sliding_sync import CONNECTION_EXPIRY
 from synapse.util.clock import Clock
 
-from tests.rest.client.sliding_sync.test_sliding_sync import SlidingSyncBase
+from tests.rest.client.sliding_sync.test_sliding_sync import (
+    SlidingSyncBase,
+    required_state_request,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -82,12 +85,12 @@ class SlidingSyncConnectionTrackingTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                        [EventTypes.RoomHistoryVisibility, ""],
+                    "required_state": required_state_request(
+                        (EventTypes.Create, ""),
+                        (EventTypes.RoomHistoryVisibility, ""),
                         # This one doesn't exist in the room
-                        [EventTypes.Name, ""],
-                    ],
+                        (EventTypes.Name, ""),
+                    ),
                     "timeline_limit": 0,
                 }
             }
@@ -152,7 +155,7 @@ class SlidingSyncConnectionTrackingTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 0],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": timeline_limit,
                 }
             },
@@ -225,12 +228,12 @@ class SlidingSyncConnectionTrackingTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 0],
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                        [EventTypes.RoomHistoryVisibility, ""],
+                    "required_state": required_state_request(
+                        (EventTypes.Create, ""),
+                        (EventTypes.RoomHistoryVisibility, ""),
                         # This one doesn't exist in the room
-                        [EventTypes.Name, ""],
-                    ],
+                        (EventTypes.Name, ""),
+                    ),
                     "timeline_limit": 0,
                 }
             },
@@ -298,12 +301,12 @@ class SlidingSyncConnectionTrackingTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 0],
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                        [EventTypes.RoomHistoryVisibility, ""],
+                    "required_state": required_state_request(
+                        (EventTypes.Create, ""),
+                        (EventTypes.RoomHistoryVisibility, ""),
                         # This one doesn't exist in the room
-                        [EventTypes.Name, ""],
-                    ],
+                        (EventTypes.Name, ""),
+                    ),
                     "timeline_limit": 1,
                 }
             },
@@ -361,7 +364,7 @@ class SlidingSyncConnectionTrackingTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 0],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 5,
                 }
             },
@@ -431,7 +434,7 @@ class SlidingSyncConnectionTrackingTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1000],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                 }
             }
@@ -481,7 +484,7 @@ class SlidingSyncConnectionTrackingTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1000],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                 }
             }

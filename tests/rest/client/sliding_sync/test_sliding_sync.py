@@ -43,7 +43,6 @@ from synapse.types import (
     StreamKeyType,
     StreamToken,
 )
-from synapse.types.rest.client import StateValues
 from synapse.util.clock import Clock
 from synapse.util.duration import Duration
 from synapse.util.stringutils import random_string
@@ -54,6 +53,33 @@ from tests.test_utils.event_builders import make_test_event
 from tests.test_utils.event_injection import create_event
 
 logger = logging.getLogger(__name__)
+
+
+def required_state_request(
+    *include: tuple[str | None, str | None],
+    exclude: Iterable[tuple[str | None, str | None]] = (),
+    lazy_members: bool = False,
+) -> JsonDict:
+    """
+    Build a v4 Sync `required_state` request body from `(event_type, state_key)`
+    pairs. `None` in either position matches anything.
+    """
+
+    def element(pair: tuple[str | None, str | None]) -> JsonDict:
+        event_type, state_key = pair
+        result: JsonDict = {}
+        if event_type is not None:
+            result["type"] = event_type
+        if state_key is not None:
+            result["state_key"] = state_key
+        return result
+
+    body: JsonDict = {"include": [element(pair) for pair in include]}
+    if exclude:
+        body["exclude"] = [element(pair) for pair in exclude]
+    if lazy_members:
+        body["lazy_members"] = True
+    return body
 
 
 class SlidingSyncBase(unittest.HomeserverTestCase):
@@ -489,7 +515,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
                 "lists": {
                     f"list{i}": {
                         "range": [0, 0],
-                        "required_state": [],
+                        "required_state": {},
                         "timeline_limit": 1,
                     }
                     for i in range(num_lists)
@@ -520,7 +546,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                 }
             }
@@ -574,7 +600,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                 }
             }
@@ -621,7 +647,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 0],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                 }
             }
@@ -677,7 +703,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 0],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                 }
             }
@@ -729,7 +755,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                     "filters": {},
                 },
@@ -778,7 +804,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             }
@@ -829,7 +855,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             }
@@ -880,7 +906,9 @@ class SlidingSyncTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [(EventTypes.Member, StateValues.ME)],
+                    "required_state": required_state_request(
+                        (EventTypes.Member, user_id)
+                    ),
                     "timeline_limit": 3,
                 }
             }
@@ -947,7 +975,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 },
             }
@@ -1008,7 +1036,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 },
             }
@@ -1054,7 +1082,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                 }
             }
@@ -1085,7 +1113,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                 }
             }
@@ -1129,7 +1157,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 0],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                 }
             }
@@ -1160,7 +1188,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                 }
             }
@@ -1201,7 +1229,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             }
@@ -1231,7 +1259,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             }
@@ -1269,11 +1297,11 @@ class SlidingSyncTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
+                    "required_state": required_state_request(
                         # Request all state just to see what we get back when we are
                         # state reset out of the room
-                        [StateValues.WILDCARD, StateValues.WILDCARD]
-                    ],
+                        (None, None)
+                    ),
                     "timeline_limit": 1,
                 }
             }
@@ -1409,11 +1437,11 @@ class SlidingSyncTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
+                    "required_state": required_state_request(
                         # Request all state just to see what we get back when we are
                         # state reset out of the room
-                        [StateValues.WILDCARD, StateValues.WILDCARD]
-                    ],
+                        (None, None)
+                    ),
                     "timeline_limit": 1,
                     "filters": {
                         "room_types": [RoomTypes.SPACE],
@@ -1584,11 +1612,11 @@ class SlidingSyncTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 0],
-                    "required_state": [
+                    "required_state": required_state_request(
                         # Request all state just to see what we get back when we are
                         # state reset out of the room
-                        [StateValues.WILDCARD, StateValues.WILDCARD]
-                    ],
+                        (None, None)
+                    ),
                     "timeline_limit": 1,
                     "filters": {
                         "room_types": [RoomTypes.SPACE],
@@ -1651,11 +1679,11 @@ class SlidingSyncTestCase(SlidingSyncBase):
                 "foo-list": {
                     # Expand the range to include all rooms
                     "range": [0, 1],
-                    "required_state": [
+                    "required_state": required_state_request(
                         # Request all state just to see what we get back when we are
                         # state reset out of the room
-                        [StateValues.WILDCARD, StateValues.WILDCARD]
-                    ],
+                        (None, None)
+                    ),
                     "timeline_limit": 1,
                     "filters": {
                         "room_types": [RoomTypes.SPACE],
@@ -1722,7 +1750,7 @@ class SlidingSyncTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 99],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 },
             }

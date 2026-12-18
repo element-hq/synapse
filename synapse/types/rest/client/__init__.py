@@ -18,7 +18,7 @@
 # [This file includes modifications made by New Vector Limited]
 #
 #
-from typing import Final, TypeVar
+from typing import Collection, Final, TypeVar
 
 import pydantic_core.core_schema
 from pydantic import (
@@ -35,11 +35,12 @@ from pydantic import (
 )
 from typing_extensions import Annotated, Self
 
-from synapse.api.constants import PresenceState, SlidingSync, StickyEvent
+from synapse.api.constants import EventTypes, PresenceState, SlidingSync, StickyEvent
 from synapse.types import (
     Absent,
     AbsentType,
     PositiveStrictInt,
+    UserID,
 )
 from synapse.types.rest import RequestBodyModel
 from synapse.util.threepids import validate_email
@@ -146,6 +147,8 @@ class MsisdnRequestTokenBody(ThreepidRequestTokenBody):
 class StateValues:
     """
     Understood values of the (type, state_key) tuple in `required_state`.
+
+    Old-draft MSC4186 only: will be removed after https://github.com/element-hq/synapse/issues/20605
     """
 
     # Include all state events of the given type
@@ -186,25 +189,126 @@ class SlidingSyncBody(RequestBodyModel):
         Common parameters shared between the sliding window and room subscription APIs.
 
         Attributes:
-            required_state: Required state for each room returned. An array of event
-                type and state key tuples. Elements in this array are ORd together to
-                produce the final set of state events to return. One unique exception is
-                when you request all state events via `["*", "*"]`. When used, all state
-                events are returned by default, and additional entries FILTER OUT the
-                returned set of state events. These additional entries cannot use `*`
-                themselves. For example, `["*", "*"], ["m.room.member",
-                "@alice:example.com"]` will *exclude* every `m.room.member` event
-                *except* for `@alice:example.com`, and include every other state event.
-                In addition, `["*", "*"], ["m.space.child", "*"]` is an error, the
-                `m.space.child` filter is not required as it would have been returned
-                anyway.
+            required_state: Required state for each room returned.
             timeline_limit: The maximum number of timeline events to return per response.
                 (Max 1000 messages)
         """
 
-        required_state: list[
-            Annotated[tuple[StrictStr, StrictStr], Field(strict=False)]
-        ]
+        class RequiredStateRequest(RequestBodyModel):
+            """
+            `RequiredStateRequest` from v4 Sync
+            """
+
+            class Element(RequestBodyModel):
+                """
+                `RequiredStateElement` from v4 Sync
+                """
+
+                type: str | AbsentType = Absent
+                """
+                The event type to match. If omitted then matches all types.
+                """
+
+                state_key: str | AbsentType = Absent
+                """
+                The event state key to match. If omitted then matches all state keys.
+
+                Note: it is possible to match a specific state key, for all event types, by specifying `state_key` but leaving `type` unset.
+                """
+
+            include: list[Element] = []
+            """
+            The set of state to return (unless filtered out by `exclude`), if any.
+            """
+
+            exclude: list[Element] = []
+            """
+            The set of state to filter out before returning, if any.
+            """
+
+            lazy_members: bool = False
+            """
+            Whether to enable lazy loaded membership behaviour. Defaults to `false`.
+            """
+
+            @staticmethod
+            def from_legacy_pairs(
+                required_state: Collection[tuple[str, str]], requester_user_id: UserID
+            ) -> "SlidingSyncBody.CommonRoomParameters.RequiredStateRequest":
+                """
+                Convert from legacy-style (old-draft MSC4186) `required_state` pairs.
+
+                Each item is a pair of `(event_type, state_key)`, with the `$LAZY`, `$ME` and `*` (wildcard)
+                special markers being accepted.
+                """
+
+                lazy_members = False
+
+                if (StateValues.WILDCARD, StateValues.WILDCARD) in required_state:
+                    # As per old-draft MSC4186:
+                    # > There is a special case when ["*", "*"] is used with additional entries:
+                    # > the additional entries are FILTERED OUT the of the returned set of state events.
+                    # > These additional entries cannot use * themselves. For example, ["*", "*"], ["m.room.member", "@alice:example.com"]
+                    # > will exclude every m.room.member event except for @alice:example.com, and include every other state event.
+                    # > In addition, ["*", "*"], ["m.space.child", "*"] is an error, the m.space.child filter is not
+                    # > required as it would have been returned anyway.
+                    # >
+                    # > Synapse doesn't currently support filtering out state, and simply returns all state.
+                    #
+                    # So we can continue to cheat and just make this ALL state
+                    return SlidingSyncBody.CommonRoomParameters.RequiredStateRequest(
+                        include=[
+                            SlidingSyncBody.CommonRoomParameters.RequiredStateRequest.Element(
+                                type=Absent,
+                                state_key=Absent,
+                            )
+                        ],
+                        lazy_members=lazy_members,
+                    )
+
+                include = []
+
+                for event_type_or_special, state_key_or_special in required_state:
+                    if state_key_or_special == StateValues.ME:
+                        # Pre-transform $ME into the correct value
+                        state_key_or_special = requester_user_id.to_string()
+
+                    if (
+                        event_type_or_special == EventTypes.Member
+                        and state_key_or_special == StateValues.LAZY
+                    ):
+                        lazy_members = True
+
+                    elif event_type_or_special == StateValues.WILDCARD:
+                        include.append(
+                            SlidingSyncBody.CommonRoomParameters.RequiredStateRequest.Element(
+                                type=Absent,
+                                state_key=state_key_or_special,
+                            )
+                        )
+
+                    elif state_key_or_special == StateValues.WILDCARD:
+                        include.append(
+                            SlidingSyncBody.CommonRoomParameters.RequiredStateRequest.Element(
+                                type=event_type_or_special,
+                                state_key=Absent,
+                            )
+                        )
+
+                    else:
+                        include.append(
+                            SlidingSyncBody.CommonRoomParameters.RequiredStateRequest.Element(
+                                type=event_type_or_special,
+                                state_key=state_key_or_special,
+                            )
+                        )
+
+                return SlidingSyncBody.CommonRoomParameters.RequiredStateRequest(
+                    include=include,
+                    lazy_members=lazy_members,
+                )
+
+        required_state: RequiredStateRequest
         timeline_limit: Annotated[int, Field(le=1000, strict=True)]
 
     class SlidingSyncList(CommonRoomParameters):
@@ -590,7 +694,9 @@ class LegacySlidingSyncBody(RequestBodyModel):
         extensions: Extensions API. A map of extension key to extension config.
     """
 
-    def convert(self, *, pos: str | AbsentType, timeout: int) -> SlidingSyncBody:
+    def convert(
+        self, *, pos: str | AbsentType, timeout: int, requester_user_id: UserID
+    ) -> SlidingSyncBody:
         # Use `model_construct` to skip validation: the legacy API shouldn't be
         # subject to constraints added to the v4 API (e.g. the limit on the
         # number of room subscriptions).
@@ -599,11 +705,11 @@ class LegacySlidingSyncBody(RequestBodyModel):
             timeout=timeout,
             conn_id=self.conn_id or "",
             lists={
-                list_key: sliding_sync_list.convert()
+                list_key: sliding_sync_list.convert(requester_user_id)
                 for list_key, sliding_sync_list in (self.lists or {}).items()
             },
             room_subscriptions={
-                room_id: room_subscription.convert()
+                room_id: room_subscription.convert(requester_user_id)
                 for room_id, room_subscription in (
                     self.room_subscriptions or {}
                 ).items()
@@ -683,9 +789,11 @@ class LegacySlidingSyncBody(RequestBodyModel):
             filters: Filters to apply to the list before sorting.
         """
 
-        def convert(self) -> SlidingSyncBody.SlidingSyncList:
+        def convert(self, requester_user_id: UserID) -> SlidingSyncBody.SlidingSyncList:
             converted = SlidingSyncBody.SlidingSyncList.model_construct(
-                required_state=self.required_state,
+                required_state=SlidingSyncBody.SlidingSyncList.RequiredStateRequest.from_legacy_pairs(
+                    self.required_state, requester_user_id
+                ),
                 timeline_limit=self.timeline_limit,
                 filters=(
                     self.filters.convert() if self.filters is not None else Absent
@@ -779,9 +887,13 @@ class LegacySlidingSyncBody(RequestBodyModel):
         filters: Filters | None = None
 
     class RoomSubscription(CommonRoomParameters):
-        def convert(self) -> SlidingSyncBody.RoomSubscription:
+        def convert(
+            self, requester_user_id: UserID
+        ) -> SlidingSyncBody.RoomSubscription:
             return SlidingSyncBody.RoomSubscription.model_construct(
-                required_state=self.required_state,
+                required_state=SlidingSyncBody.SlidingSyncList.RequiredStateRequest.from_legacy_pairs(
+                    self.required_state, requester_user_id
+                ),
                 timeline_limit=self.timeline_limit,
             )
 

@@ -23,11 +23,13 @@ from synapse.api.constants import EventContentFields, EventTypes, JoinRules, Mem
 from synapse.rest.client import knock, login, room, sync
 from synapse.server import HomeServer
 from synapse.storage.databases.main.events import DeltaState, SlidingSyncTableChanges
-from synapse.types.rest.client import StateValues
 from synapse.util.clock import Clock
 from synapse.util.duration import Duration
 
-from tests.rest.client.sliding_sync.test_sliding_sync import SlidingSyncBase
+from tests.rest.client.sliding_sync.test_sliding_sync import (
+    SlidingSyncBase,
+    required_state_request,
+)
 from tests.server import TimedOutException
 from tests.test_utils.event_injection import mark_event_as_partial_state
 
@@ -96,7 +98,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
                 "foo-list": {
                     "range": [0, 1],
                     # Empty `required_state`
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             }
@@ -127,12 +129,12 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                        [EventTypes.RoomHistoryVisibility, ""],
+                    "required_state": required_state_request(
+                        (EventTypes.Create, ""),
+                        (EventTypes.RoomHistoryVisibility, ""),
                         # This one doesn't exist in the room
-                        [EventTypes.Tombstone, ""],
-                    ],
+                        (EventTypes.Tombstone, ""),
+                    ),
                     "timeline_limit": 0,
                 }
             }
@@ -170,12 +172,12 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                        [EventTypes.RoomHistoryVisibility, ""],
+                    "required_state": required_state_request(
+                        (EventTypes.Create, ""),
+                        (EventTypes.RoomHistoryVisibility, ""),
                         # This one doesn't exist in the room
-                        [EventTypes.Tombstone, ""],
-                    ],
+                        (EventTypes.Tombstone, ""),
+                    ),
                     "timeline_limit": 1,
                 }
             }
@@ -211,12 +213,12 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                        [EventTypes.RoomHistoryVisibility, ""],
+                    "required_state": required_state_request(
+                        (EventTypes.Create, ""),
+                        (EventTypes.RoomHistoryVisibility, ""),
                         # This one doesn't exist in the room
-                        [EventTypes.Tombstone, ""],
-                    ],
+                        (EventTypes.Tombstone, ""),
+                    ),
                     "timeline_limit": 1,
                 }
             }
@@ -245,7 +247,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
 
     def test_rooms_required_state_wildcard(self) -> None:
         """
-        Test `rooms.required_state` returns all state events when using wildcard `["*", "*"]`.
+        Test `rooms.required_state` returns all state events when using wildcard `{}` element.
         """
         user1_id = self.register_user("user1", "pass")
         user1_tok = self.login(user1_id, "pass")
@@ -275,9 +277,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [StateValues.WILDCARD, StateValues.WILDCARD],
-                    ],
+                    "required_state": required_state_request((None, None)),
                     "timeline_limit": 0,
                 }
             }
@@ -299,7 +299,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
     def test_rooms_required_state_wildcard_event_type(self) -> None:
         """
         Test `rooms.required_state` returns relevant state events when using wildcard in
-        the event_type `["*", "foobarbaz"]`.
+        the event_type `{"state_key": "foobarbaz"}`.
         """
         user1_id = self.register_user("user1", "pass")
         user1_tok = self.login(user1_id, "pass")
@@ -329,9 +329,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [StateValues.WILDCARD, user2_id],
-                    ],
+                    "required_state": required_state_request((None, user2_id)),
                     "timeline_limit": 0,
                 }
             }
@@ -373,9 +371,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Member, StateValues.WILDCARD],
-                    ],
+                    "required_state": required_state_request((EventTypes.Member, None)),
                     "timeline_limit": 0,
                 }
             }
@@ -399,7 +395,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
     def test_rooms_required_state_lazy_loading_room_members_initial_sync(self) -> None:
         """
         On initial sync, test `rooms.required_state` returns people relevant to the
-        timeline when lazy-loading room members, `["m.room.member","$LAZY"]`.
+        timeline when lazy-loading room members, `lazy_members: true`.
         """
         user1_id = self.register_user("user1", "pass")
         user1_tok = self.login(user1_id, "pass")
@@ -421,10 +417,9 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                        [EventTypes.Member, StateValues.LAZY],
-                    ],
+                    "required_state": required_state_request(
+                        (EventTypes.Create, ""), lazy_members=True
+                    ),
                     "timeline_limit": 3,
                 }
             }
@@ -452,7 +447,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
     ) -> None:
         """
         On incremental sync, test `rooms.required_state` returns people relevant to the
-        timeline when lazy-loading room members, `["m.room.member","$LAZY"]`.
+        timeline when lazy-loading room members, `lazy_members: true`.
         """
         user1_id = self.register_user("user1", "pass")
         user1_tok = self.login(user1_id, "pass")
@@ -477,10 +472,9 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                        [EventTypes.Member, StateValues.LAZY],
-                    ],
+                    "required_state": required_state_request(
+                        (EventTypes.Create, ""), lazy_members=True
+                    ),
                     "timeline_limit": 3,
                 }
             }
@@ -527,7 +521,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
     ) -> None:
         """
         On incremental sync, test `rooms.required_state` returns people relevant to the
-        timeline when lazy-loading room members, `["m.room.member","$LAZY"]` **including
+        timeline when lazy-loading room members, `lazy_members: true` **including
         changes to membership**.
         """
         user1_id = self.register_user("user1", "pass")
@@ -576,10 +570,9 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                        [EventTypes.Member, StateValues.LAZY],
-                    ],
+                    "required_state": required_state_request(
+                        (EventTypes.Create, ""), lazy_members=True
+                    ),
                     "timeline_limit": 3,
                 }
             }
@@ -683,9 +676,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                    ],
+                    "required_state": required_state_request((EventTypes.Create, "")),
                     "timeline_limit": 3,
                 }
             }
@@ -699,10 +690,9 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
 
         # Expand `required_state` and make an incremental Sliding Sync request *with*
         # lazy-loading room members
-        sync_body["lists"]["foo-list"]["required_state"] = [
-            [EventTypes.Create, ""],
-            [EventTypes.Member, StateValues.LAZY],
-        ]
+        sync_body["lists"]["foo-list"]["required_state"] = required_state_request(
+            (EventTypes.Create, ""), lazy_members=True
+        )
         response_body, from_token = self.do_sync(
             sync_body, since=from_token, tok=user1_tok
         )
@@ -772,9 +762,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                    ],
+                    "required_state": required_state_request((EventTypes.Create, "")),
                     "timeline_limit": 3,
                 }
             }
@@ -788,10 +776,9 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
 
         # Expand `required_state` and make an incremental Sliding Sync request *with*
         # lazy-loading room members
-        sync_body["lists"]["foo-list"]["required_state"] = [
-            [EventTypes.Create, ""],
-            [EventTypes.Member, StateValues.LAZY],
-        ]
+        sync_body["lists"]["foo-list"]["required_state"] = required_state_request(
+            (EventTypes.Create, ""), lazy_members=True
+        )
         response_body, from_token = self.do_sync(
             sync_body, since=from_token, tok=user1_tok
         )
@@ -817,11 +804,11 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
 
         # Retract `required_state` and make an incremental Sliding Sync request
         # requesting a few memberships
-        sync_body["lists"]["foo-list"]["required_state"] = [
-            [EventTypes.Create, ""],
-            [EventTypes.Member, StateValues.ME],
-            [EventTypes.Member, user2_id],
-        ]
+        sync_body["lists"]["foo-list"]["required_state"] = required_state_request(
+            (EventTypes.Create, ""),
+            (EventTypes.Member, user1_id),
+            (EventTypes.Member, user2_id),
+        )
         response_body, _ = self.do_sync(sync_body, since=from_token, tok=user1_tok)
 
         state_map = self.get_success(
@@ -862,9 +849,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Member, StateValues.LAZY],
-                    ],
+                    "required_state": required_state_request(lazy_members=True),
                     "timeline_limit": 2,
                 }
             }
@@ -957,9 +942,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Member, StateValues.LAZY],
-                    ],
+                    "required_state": required_state_request(lazy_members=True),
                     "timeline_limit": 1,
                 }
             }
@@ -1042,9 +1025,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Member, StateValues.LAZY],
-                    ],
+                    "required_state": required_state_request(lazy_members=True),
                     "timeline_limit": 1,
                 }
             },
@@ -1069,9 +1050,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Member, StateValues.LAZY],
-                    ],
+                    "required_state": required_state_request(lazy_members=True),
                     "timeline_limit": 1,
                 }
             },
@@ -1137,9 +1116,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Member, StateValues.LAZY],
-                    ],
+                    "required_state": required_state_request(lazy_members=True),
                     "timeline_limit": 1,
                 }
             }
@@ -1209,9 +1186,9 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Member, StateValues.ME],
-                    ],
+                    "required_state": required_state_request(
+                        (EventTypes.Member, user1_id)
+                    ),
                     "timeline_limit": 1,
                 }
             }
@@ -1231,9 +1208,9 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         )
 
         # Now change to lazy loading...
-        sync_body["lists"]["foo-list"]["required_state"] = [
-            [EventTypes.Member, StateValues.LAZY],
-        ]
+        sync_body["lists"]["foo-list"]["required_state"] = required_state_request(
+            lazy_members=True
+        )
 
         # Send a message in room1 from user2
         self.helper.send(room_id1, "2", tok=user2_tok)
@@ -1269,75 +1246,6 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             exact=True,
         )
 
-    def test_rooms_required_state_me(self) -> None:
-        """
-        Test `rooms.required_state` correctly handles $ME.
-        """
-        user1_id = self.register_user("user1", "pass")
-        user1_tok = self.login(user1_id, "pass")
-        user2_id = self.register_user("user2", "pass")
-        user2_tok = self.login(user2_id, "pass")
-
-        room_id1 = self.helper.create_room_as(user2_id, tok=user2_tok)
-        self.helper.join(room_id1, user1_id, tok=user1_tok)
-
-        self.helper.send(room_id1, "1", tok=user2_tok)
-
-        # Also send normal state events with state keys of the users, first
-        # change the power levels to allow this.
-        self.helper.send_state(
-            room_id1,
-            event_type=EventTypes.PowerLevels,
-            body={"users": {user1_id: 50}},
-            tok=user2_tok,
-        )
-        self.helper.send_state(
-            room_id1,
-            event_type="org.matrix.foo",
-            state_key=user1_id,
-            body={},
-            tok=user1_tok,
-        )
-        self.helper.send_state(
-            room_id1,
-            event_type="org.matrix.foo",
-            state_key=user2_id,
-            body={},
-            tok=user2_tok,
-        )
-
-        # Make the Sliding Sync request with a request for '$ME'.
-        sync_body = {
-            "lists": {
-                "foo-list": {
-                    "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                        [EventTypes.Member, StateValues.ME],
-                        ["org.matrix.foo", StateValues.ME],
-                    ],
-                    "timeline_limit": 3,
-                }
-            }
-        }
-        response_body, _ = self.do_sync(sync_body, tok=user1_tok)
-
-        state_map = self.get_success(
-            self.storage_controllers.state.get_current_state(room_id1)
-        )
-
-        # Only user2 and user3 sent events in the 3 events we see in the `timeline`
-        self._assertRequiredStateIncludes(
-            response_body["rooms"][room_id1]["required_state"],
-            {
-                state_map[(EventTypes.Create, "")],
-                state_map[(EventTypes.Member, user1_id)],
-                state_map[("org.matrix.foo", user1_id)],
-            },
-            exact=True,
-        )
-        self.assertIsNone(response_body["rooms"][room_id1].get("stripped_state"))
-
     @parameterized.expand([(Membership.LEAVE,), (Membership.BAN,)])
     def test_rooms_required_state_leave_ban_initial(self, stop_membership: str) -> None:
         """
@@ -1355,11 +1263,11 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                        [EventTypes.Member, "*"],
-                        ["org.matrix.foo_state", ""],
-                    ],
+                    "required_state": required_state_request(
+                        (EventTypes.Create, ""),
+                        (EventTypes.Member, None),
+                        ("org.matrix.foo_state", ""),
+                    ),
                     "timeline_limit": 3,
                 }
             }
@@ -1423,12 +1331,12 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                        [EventTypes.Member, "*"],
-                        ["org.matrix.foo_state", ""],
-                        ["org.matrix.bar_state", ""],
-                    ],
+                    "required_state": required_state_request(
+                        (EventTypes.Create, ""),
+                        (EventTypes.Member, None),
+                        ("org.matrix.foo_state", ""),
+                        ("org.matrix.bar_state", ""),
+                    ),
                     "timeline_limit": 3,
                 }
             }
@@ -1488,11 +1396,11 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                        [EventTypes.Member, "*"],
-                        ["org.matrix.foo_state", ""],
-                    ],
+                    "required_state": required_state_request(
+                        (EventTypes.Create, ""),
+                        (EventTypes.Member, None),
+                        ("org.matrix.foo_state", ""),
+                    ),
                     "timeline_limit": 3,
                 }
             }
@@ -1537,12 +1445,12 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                        [EventTypes.Member, "*"],
-                        ["org.matrix.foo_state", ""],
-                        ["org.matrix.bar_state", ""],
-                    ],
+                    "required_state": required_state_request(
+                        (EventTypes.Create, ""),
+                        (EventTypes.Member, None),
+                        ("org.matrix.foo_state", ""),
+                        ("org.matrix.bar_state", ""),
+                    ),
                     "timeline_limit": 3,
                 }
             }
@@ -1601,24 +1509,26 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                        [EventTypes.Member, user1_id],
-                    ],
+                    "required_state": required_state_request(
+                        (EventTypes.Create, ""),
+                        (EventTypes.Member, user1_id),
+                    ),
                     "timeline_limit": 0,
                 },
                 "bar-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Member, StateValues.WILDCARD],
-                        ["org.matrix.foo_state", ""],
-                    ],
+                    "required_state": required_state_request(
+                        (EventTypes.Member, None),
+                        ("org.matrix.foo_state", ""),
+                    ),
                     "timeline_limit": 0,
                 },
             },
             "room_subscriptions": {
                 room_id1: {
-                    "required_state": [["org.matrix.bar_state", ""]],
+                    "required_state": required_state_request(
+                        ("org.matrix.bar_state", "")
+                    ),
                     "timeline_limit": 0,
                 }
             },
@@ -1667,58 +1577,46 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "no-state-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 },
                 "other-state-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                    ],
+                    "required_state": required_state_request((EventTypes.Create, "")),
                     "timeline_limit": 0,
                 },
                 "lazy-load-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                        # Lazy-load room members
-                        [EventTypes.Member, StateValues.LAZY],
+                    "required_state": required_state_request(
+                        (EventTypes.Create, ""),
                         # Local member
-                        [EventTypes.Member, user2_id],
-                    ],
+                        (EventTypes.Member, user2_id),
+                        # Lazy-load room members
+                        lazy_members=True,
+                    ),
                     "timeline_limit": 0,
                 },
                 "local-members-only-list": {
                     "range": [0, 1],
-                    "required_state": [
+                    "required_state": required_state_request(
                         # Own user ID
-                        [EventTypes.Member, user1_id],
+                        (EventTypes.Member, user1_id),
                         # Local member
-                        [EventTypes.Member, user2_id],
-                    ],
-                    "timeline_limit": 0,
-                },
-                "me-list": {
-                    "range": [0, 1],
-                    "required_state": [
-                        # Own user ID
-                        [EventTypes.Member, StateValues.ME],
-                        # Local member
-                        [EventTypes.Member, user2_id],
-                    ],
+                        (EventTypes.Member, user2_id),
+                    ),
                     "timeline_limit": 0,
                 },
                 "wildcard-type-local-state-key-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        ["*", user1_id],
+                    "required_state": required_state_request(
+                        (None, user1_id),
                         # Not a user ID
-                        ["*", "foobarbaz"],
+                        (None, "foobarbaz"),
                         # Not a user ID
-                        ["*", "foo.bar.baz"],
+                        (None, "foo.bar.baz"),
                         # Not a user ID
-                        ["*", "@foo"],
-                    ],
+                        (None, "@foo"),
+                    ),
                     "timeline_limit": 0,
                 },
             }
@@ -1771,44 +1669,42 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "wildcard-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        ["*", "*"],
-                    ],
+                    "required_state": required_state_request((None, None)),
                     "timeline_limit": 0,
                 },
                 "wildcard-type-remote-state-key-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        ["*", "@some:remote"],
+                    "required_state": required_state_request(
+                        (None, "@some:remote"),
                         # Not a user ID
-                        ["*", "foobarbaz"],
+                        (None, "foobarbaz"),
                         # Not a user ID
-                        ["*", "foo.bar.baz"],
+                        (None, "foo.bar.baz"),
                         # Not a user ID
-                        ["*", "@foo"],
-                    ],
+                        (None, "@foo"),
+                    ),
                     "timeline_limit": 0,
                 },
                 "remote-member-list": {
                     "range": [0, 1],
-                    "required_state": [
+                    "required_state": required_state_request(
                         # Own user ID
-                        [EventTypes.Member, user1_id],
+                        (EventTypes.Member, user1_id),
                         # Remote member
-                        [EventTypes.Member, "@some:remote"],
+                        (EventTypes.Member, "@some:remote"),
                         # Local member
-                        [EventTypes.Member, user2_id],
-                    ],
+                        (EventTypes.Member, user2_id),
+                    ),
                     "timeline_limit": 0,
                 },
                 "lazy-but-remote-member-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        # Lazy-load room members
-                        [EventTypes.Member, StateValues.LAZY],
+                    "required_state": required_state_request(
                         # Remote member
-                        [EventTypes.Member, "@some:remote"],
-                    ],
+                        (EventTypes.Member, "@some:remote"),
+                        # Lazy-load room members
+                        lazy_members=True,
+                    ),
                     "timeline_limit": 0,
                 },
             }
@@ -1871,9 +1767,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                    ],
+                    "required_state": required_state_request((EventTypes.Create, "")),
                     "timeline_limit": 1,
                 }
             }
@@ -1896,10 +1790,10 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         self.helper.send(room_id1, "msg", tok=user1_tok)
 
         # Update the sliding sync requests to include the room name
-        sync_body["lists"]["foo-list"]["required_state"] = [
-            [EventTypes.Create, ""],
-            [EventTypes.Name, ""],
-        ]
+        sync_body["lists"]["foo-list"]["required_state"] = required_state_request(
+            (EventTypes.Create, ""),
+            (EventTypes.Name, ""),
+        )
         response_body, from_token = self.do_sync(
             sync_body, since=from_token, tok=user1_tok
         )
@@ -1945,9 +1839,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                    ],
+                    "required_state": required_state_request((EventTypes.Create, "")),
                     "timeline_limit": 1,
                 }
             }
@@ -1970,10 +1862,10 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         self.helper.send(room_id1, "msg", tok=user1_tok)
 
         # Update the sliding sync requests to include the room name
-        sync_body["lists"]["foo-list"]["required_state"] = [
-            [EventTypes.Create, ""],
-            [EventTypes.Name, ""],
-        ]
+        sync_body["lists"]["foo-list"]["required_state"] = required_state_request(
+            (EventTypes.Create, ""),
+            (EventTypes.Name, ""),
+        )
         response_body, from_token = self.do_sync(
             sync_body, since=from_token, tok=user1_tok
         )
@@ -1994,9 +1886,9 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         )
 
         # Update the sliding sync requests to exclude the room name again
-        sync_body["lists"]["foo-list"]["required_state"] = [
-            [EventTypes.Create, ""],
-        ]
+        sync_body["lists"]["foo-list"]["required_state"] = required_state_request(
+            (EventTypes.Create, "")
+        )
         response_body, from_token = self.do_sync(
             sync_body, since=from_token, tok=user1_tok
         )
@@ -2009,10 +1901,10 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         self.helper.send(room_id1, "msg", tok=user1_tok)
 
         # Update the sliding sync requests to include the room name again
-        sync_body["lists"]["foo-list"]["required_state"] = [
-            [EventTypes.Create, ""],
-            [EventTypes.Name, ""],
-        ]
+        sync_body["lists"]["foo-list"]["required_state"] = required_state_request(
+            (EventTypes.Create, ""),
+            (EventTypes.Name, ""),
+        )
         response_body, from_token = self.do_sync(
             sync_body, since=from_token, tok=user1_tok
         )
@@ -2047,9 +1939,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Create, ""],
-                    ],
+                    "required_state": required_state_request((EventTypes.Create, "")),
                     "timeline_limit": 1,
                 }
             }
@@ -2072,10 +1962,10 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         self.helper.send(room_id1, "msg", tok=user1_tok)
 
         # Update the sliding sync requests to include the room name
-        sync_body["lists"]["foo-list"]["required_state"] = [
-            [EventTypes.Create, ""],
-            [EventTypes.Name, ""],
-        ]
+        sync_body["lists"]["foo-list"]["required_state"] = required_state_request(
+            (EventTypes.Create, ""),
+            (EventTypes.Name, ""),
+        )
         response_body, from_token = self.do_sync(
             sync_body, since=from_token, tok=user1_tok
         )
@@ -2094,9 +1984,9 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         self.helper.send(room_id1, "msg", tok=user1_tok)
 
         # Update the sliding sync requests to exclude the room name again
-        sync_body["lists"]["foo-list"]["required_state"] = [
-            [EventTypes.Create, ""],
-        ]
+        sync_body["lists"]["foo-list"]["required_state"] = required_state_request(
+            (EventTypes.Create, "")
+        )
         response_body, from_token = self.do_sync(
             sync_body, since=from_token, tok=user1_tok
         )
@@ -2108,10 +1998,10 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         self.helper.send(room_id1, "msg", tok=user1_tok)
 
         # Update the sliding sync requests to include the room name again
-        sync_body["lists"]["foo-list"]["required_state"] = [
-            [EventTypes.Create, ""],
-            [EventTypes.Name, ""],
-        ]
+        sync_body["lists"]["foo-list"]["required_state"] = required_state_request(
+            (EventTypes.Create, ""),
+            (EventTypes.Name, ""),
+        )
         response_body, from_token = self.do_sync(
             sync_body, since=from_token, tok=user1_tok
         )
@@ -2146,9 +2036,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Member, StateValues.LAZY],
-                    ],
+                    "required_state": required_state_request(lazy_members=True),
                     "timeline_limit": 1,
                 }
             }
@@ -2273,9 +2161,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [
-                        [EventTypes.Topic, ""],
-                    ],
+                    "required_state": required_state_request((EventTypes.Topic, "")),
                     "timeline_limit": 1,
                 }
             }
@@ -2342,7 +2228,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             }
@@ -2377,9 +2263,9 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
 
         # Now update the Sliding Sync requests to include a `required_state`
         # event, and make another sync request.
-        sync_body["lists"]["foo-list"]["required_state"] = [
-            [EventTypes.Create, ""],
-        ]
+        sync_body["lists"]["foo-list"]["required_state"] = required_state_request(
+            (EventTypes.Create, "")
+        )
 
         channel = self.make_sync_request(
             sync_body,

@@ -2031,6 +2031,55 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             exact=True,
         )
 
+    def test_rooms_required_state_retract_from_wildcard_with_state_change(
+        self,
+    ) -> None:
+        """Test that retracting the required state from `["*", "*"]` works, even
+        when some of the no-longer-requested state has changed in the meantime.
+        """
+
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+
+        room_id1 = self.helper.create_room_as(
+            user1_id, tok=user1_tok, extra_content={"name": "Foo"}
+        )
+
+        # Request all state to begin with
+        sync_body = {
+            "lists": {
+                "foo-list": {
+                    "ranges": [[0, 1]],
+                    "required_state": [
+                        [StateValues.WILDCARD, StateValues.WILDCARD],
+                    ],
+                    "timeline_limit": 1,
+                }
+            }
+        }
+        _, from_token = self.do_sync(sync_body, tok=user1_tok)
+
+        # Change some state that we're about to stop requesting
+        self.helper.send_state(
+            room_id1, EventTypes.Topic, {"topic": "Bar"}, state_key="", tok=user1_tok
+        )
+
+        # Retract the required state to just the create event
+        sync_body["lists"]["foo-list"]["required_state"] = [
+            [EventTypes.Create, ""],
+        ]
+        response_body, from_token = self.do_sync(
+            sync_body, since=from_token, tok=user1_tok
+        )
+
+        # We should not see the topic in state (though it will be in the timeline).
+        self.assertIsNone(response_body["rooms"][room_id1].get("required_state"))
+
+        # The connection should still be usable.
+        self.helper.send(room_id1, "msg", tok=user1_tok)
+        response_body, _ = self.do_sync(sync_body, since=from_token, tok=user1_tok)
+        self.assertIsNone(response_body["rooms"][room_id1].get("required_state"))
+
     def test_rooms_required_state_expand_deduplicate(self) -> None:
         """Test that when expanding, retracting and then expanding the required
         state, we don't get the state down again if it hasn't changed"""

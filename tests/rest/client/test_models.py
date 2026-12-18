@@ -21,9 +21,16 @@
 import unittest as stdlib_unittest
 from typing import Literal
 
+from parameterized import parameterized
 from pydantic import BaseModel, ValidationError
 
-from synapse.types.rest.client import ClientSecretStr, EmailRequestTokenBody
+from synapse.types import UserID
+from synapse.types.rest.client import (
+    ClientSecretStr,
+    EmailRequestTokenBody,
+    LegacySlidingSyncBody,
+    SlidingSyncBody,
+)
 
 
 class ThreepidMediumEnumTestCase(stdlib_unittest.TestCase):
@@ -119,3 +126,113 @@ class EmailRequestTokenBodyTestCase(stdlib_unittest.TestCase):
                     "id_access_token": 1337,
                 }
             )
+
+
+RequiredStateRequest = SlidingSyncBody.CommonRoomParameters.RequiredStateRequest
+Element = RequiredStateRequest.Element
+
+
+class LegacyRequiredStateConversionTestCase(stdlib_unittest.TestCase):
+    """
+    Tests converting old-draft MSC4186 `required_state` pairs into the
+    `RequiredStateRequest` format.
+    """
+
+    @parameterized.expand(
+        [
+            ("empty", [], RequiredStateRequest()),
+            (
+                "explicit",
+                [["m.room.create", ""], ["m.room.power_levels", ""]],
+                RequiredStateRequest(
+                    include=[
+                        Element(type="m.room.create", state_key=""),
+                        Element(type="m.room.power_levels", state_key=""),
+                    ]
+                ),
+            ),
+            (
+                "wildcard_state_key",
+                [["m.room.name", "*"]],
+                RequiredStateRequest(include=[Element(type="m.room.name")]),
+            ),
+            (
+                "wildcard_type",
+                [["*", "@alice:test"]],
+                RequiredStateRequest(include=[Element(state_key="@alice:test")]),
+            ),
+            (
+                "me",
+                [["m.room.member", "$ME"]],
+                RequiredStateRequest(
+                    include=[Element(type="m.room.member", state_key="@me:test")]
+                ),
+            ),
+            (
+                "me_wildcard_type",
+                [["*", "$ME"]],
+                RequiredStateRequest(include=[Element(state_key="@me:test")]),
+            ),
+            (
+                "lazy",
+                [["m.room.member", "$LAZY"]],
+                RequiredStateRequest(lazy_members=True),
+            ),
+            (
+                "lazy_and_explicit",
+                [
+                    ["m.room.member", "$LAZY"],
+                    ["m.room.member", "@alice:test"],
+                    ["m.room.create", ""],
+                ],
+                RequiredStateRequest(
+                    include=[
+                        Element(type="m.room.member", state_key="@alice:test"),
+                        Element(type="m.room.create", state_key=""),
+                    ],
+                    lazy_members=True,
+                ),
+            ),
+            (
+                # `$LAZY` is only special for `m.room.member`
+                "lazy_non_member",
+                [["m.room.topic", "$LAZY"]],
+                RequiredStateRequest(
+                    include=[Element(type="m.room.topic", state_key="$LAZY")]
+                ),
+            ),
+            (
+                "all",
+                [["*", "*"]],
+                RequiredStateRequest(include=[Element()]),
+            ),
+            (
+                # Synapse has never filtered out the other entries, so `["*", "*"]`
+                # just means all state.
+                "all_with_others",
+                [["m.room.create", ""], ["*", "*"], ["m.room.member", "@alice:test"]],
+                RequiredStateRequest(include=[Element()]),
+            ),
+            (
+                # Synapse has always returned all memberships here (rather than
+                # all non-member state + lazy members, as the old draft said)
+                "all_with_lazy",
+                [["m.room.member", "$LAZY"], ["*", "*"]],
+                RequiredStateRequest(include=[Element()]),
+            ),
+        ]
+    )
+    def test_convert_required_state(
+        self,
+        _test_description: str,
+        legacy_pairs: list[list[str]],
+        expected: SlidingSyncBody.CommonRoomParameters.RequiredStateRequest,
+    ) -> None:
+        room_subscription = LegacySlidingSyncBody.RoomSubscription.model_validate(
+            {"required_state": legacy_pairs, "timeline_limit": 1}
+        )
+
+        self.assertEqual(
+            room_subscription.convert(UserID.from_string("@me:test")).required_state,
+            expected,
+        )

@@ -24,7 +24,10 @@ from synapse.server import HomeServer
 from synapse.types import StrSequence
 from synapse.util.clock import Clock
 
-from tests.rest.client.sliding_sync.test_sliding_sync import SlidingSyncBase
+from tests.rest.client.sliding_sync.test_sliding_sync import (
+    SlidingSyncBase,
+    required_state_request,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -160,7 +163,7 @@ class SlidingSyncRoomsTimelineTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 3,
                 }
             }
@@ -238,7 +241,7 @@ class SlidingSyncRoomsTimelineTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": timeline_limit,
                 }
             }
@@ -288,7 +291,7 @@ class SlidingSyncRoomsTimelineTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 3,
                 }
             }
@@ -357,7 +360,7 @@ class SlidingSyncRoomsTimelineTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": timeline_limit,
                 }
             }
@@ -441,7 +444,7 @@ class SlidingSyncRoomsTimelineTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 3,
                 }
             }
@@ -495,7 +498,7 @@ class SlidingSyncRoomsTimelineTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 4,
                 }
             }
@@ -567,7 +570,7 @@ class SlidingSyncRoomsTimelineTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 4,
                 }
             }
@@ -597,7 +600,7 @@ class SlidingSyncRoomsTimelineTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [[EventTypes.Create, ""]],
+                    "required_state": required_state_request((EventTypes.Create, "")),
                     "timeline_limit": 1,
                 }
             }
@@ -637,7 +640,7 @@ class SlidingSyncRoomsTimelineTestCase(SlidingSyncBase):
         # Now do another request with a room subscription with an increased timeline limit
         sync_body["room_subscriptions"] = {
             room_id1: {
-                "required_state": [],
+                "required_state": {},
                 "timeline_limit": 10,
             }
         }
@@ -665,7 +668,7 @@ class SlidingSyncRoomsTimelineTestCase(SlidingSyncBase):
         # Decreasing the timeline limit shouldn't resend any events
         sync_body["room_subscriptions"] = {
             room_id1: {
-                "required_state": [],
+                "required_state": {},
                 "timeline_limit": 5,
             }
         }
@@ -693,7 +696,7 @@ class SlidingSyncRoomsTimelineTestCase(SlidingSyncBase):
         # events
         sync_body["room_subscriptions"] = {
             room_id1: {
-                "required_state": [],
+                "required_state": {},
                 "timeline_limit": 10,
             }
         }

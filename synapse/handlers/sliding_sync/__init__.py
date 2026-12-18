@@ -12,12 +12,11 @@
 # <https://www.gnu.org/licenses/agpl-3.0.html>.
 #
 
-import itertools
 import logging
-from itertools import chain
 from typing import TYPE_CHECKING, AbstractSet, Mapping
 
 import attr
+from immutabledict import immutabledict
 from prometheus_client import Histogram
 from typing_extensions import assert_never
 
@@ -62,18 +61,19 @@ from synapse.types import (
     StreamToken,
     StrictJsonMapping,
 )
+from synapse.types.collections import FiniteCofiniteSet
 from synapse.types.handlers import SLIDING_SYNC_DEFAULT_BUMP_EVENT_TYPES
 from synapse.types.handlers.sliding_sync import (
     HaveSentRoomFlag,
     MutablePerConnectionState,
     PerConnectionState,
+    RequiredStateConfig,
     RoomLazyMembershipChanges,
     RoomSyncConfig,
     SlidingSyncConfig,
     SlidingSyncResult,
 )
-from synapse.types.rest.client import StateValues
-from synapse.types.state import StateFilter
+from synapse.types.state import StateFilter, StateSet
 from synapse.util.async_helpers import concurrently_execute
 from synapse.visibility import filter_and_transform_events_for_client
 
@@ -89,14 +89,18 @@ sync_processing_time = Histogram(
     labelnames=["initial", SERVER_NAME_LABEL],
 )
 
-# Limit the number of state_keys we should remember sending down the connection for each
-# (room_id, user_id). We don't want to store and pull out too much data in the database.
-#
-# 100 is an arbitrary but small-ish number. The idea is that we probably won't send down
-# too many redundant member state events (that the client already knows about) for a
-# given ongoing conversation if we keep 100 around. Most rooms don't have 100 members
-# anyway and it takes a while to cycle through 100 members.
-MAX_NUMBER_PREVIOUS_STATE_KEYS_TO_REMEMBER = 100
+
+MAX_NUMBER_PREVIOUS_ENTRIES_TO_REMEMBER = 100
+"""
+Limit the number of old 'entries' we should remember sending down the connection for each
+(room_id, user_id). We don't want to store and pull out too much data in the database.
+An entry is one `state_key`, or one `event_type` without any state keys.
+
+100 is an arbitrary but small-ish number. The idea is that we probably won't send down
+too many redundant member state events (that the client already knows about) for a
+given ongoing conversation if we keep 100 around. Most rooms don't have 100 members
+anyway and it takes a while to cycle through 100 members.
+"""
 
 
 class SlidingSyncHandler:
@@ -1072,13 +1076,13 @@ class SlidingSyncHandler:
         # `invite`/`knock` rooms only have `stripped_state`. See
         # https://github.com/matrix-org/matrix-spec-proposals/pull/3575#discussion_r1653045932
         #
-        # Calculate the `StateFilter` based on the `required_state` for the room
-        required_state_filter = StateFilter.none()
+        # Calculate the `StateSet` based on the `required_state` for the room
+        required_state_set = StateSet.NONE
 
         # Keep track of which users' state we may need to fetch. We split this
         # into explicit users and lazy loaded users.
-        explicit_user_state = set()
-        lazy_load_user_ids = set()
+        explicit_user_state: set[str] = set()
+        lazy_load_user_ids: set[str] = set()
 
         # Whether lazy-loading of room members is enabled.
         lazy_load_room_members = False
@@ -1087,157 +1091,78 @@ class SlidingSyncHandler:
             Membership.INVITE,
             Membership.KNOCK,
         ):
-            # If we have a double wildcard ("*", "*") in the `required_state`, we need
-            # to fetch all state for the room
-            #
-            # Note: MSC3575 describes different behavior to how we're handling things
-            # here but since it's not wrong to return more state than requested
-            # (`required_state` is just the minimum requested), it doesn't matter if we
-            # include more than client wanted. This complexity is also under scrutiny,
-            # see
-            # https://github.com/matrix-org/matrix-spec-proposals/pull/3575#discussion_r1185109050
-            #
-            # > One unique exception is when you request all state events via ["*", "*"]. When used,
-            # > all state events are returned by default, and additional entries FILTER OUT the returned set
-            # > of state events. These additional entries cannot use '*' themselves.
-            # > For example, ["*", "*"], ["m.room.member", "@alice:example.com"] will _exclude_ every m.room.member
-            # > event _except_ for @alice:example.com, and include every other state event.
-            # > In addition, ["*", "*"], ["m.space.child", "*"] is an error, the m.space.child filter is not
-            # > required as it would have been returned anyway.
-            # >
-            # > -- MSC3575 (https://github.com/matrix-org/matrix-spec-proposals/pull/3575)
-            if StateValues.WILDCARD in room_sync_config.required_state_map.get(
-                StateValues.WILDCARD, set()
-            ):
-                set_tag(
-                    SynapseTags.FUNC_ARG_PREFIX + "required_state_wildcard",
-                    True,
-                )
-                required_state_filter = StateFilter.all()
-            # TODO: `StateFilter` currently doesn't support wildcard event types. We're
-            # currently working around this by returning all state to the client but it
-            # would be nice to fetch less from the database and return just what the
-            # client wanted.
-            elif (
-                room_sync_config.required_state_map.get(StateValues.WILDCARD)
-                is not None
-            ):
-                set_tag(
-                    SynapseTags.FUNC_ARG_PREFIX + "required_state_wildcard_event_type",
-                    True,
-                )
-                required_state_filter = StateFilter.all()
-            else:
-                required_state_types: list[tuple[str, str | None]] = []
-                num_wild_state_keys = 0
-                num_others = 0
-                for (
-                    state_type,
-                    state_key_set,
-                ) in room_sync_config.required_state_map.items():
-                    for state_key in state_key_set:
-                        if state_key == StateValues.WILDCARD:
-                            num_wild_state_keys += 1
-                            # `None` is a wildcard in the `StateFilter`
-                            required_state_types.append((state_type, None))
-                        # We need to fetch all relevant people when we're lazy-loading membership
-                        elif (
-                            state_type == EventTypes.Member
-                            and state_key == StateValues.LAZY
-                        ):
-                            lazy_load_room_members = True
+            # Track explicitly requested member state for lazy membership
+            # tracking. (Wildcarded members can't be enumerated, so aren't tracked.)
+            explicit_user_state.update(
+                room_sync_config.required_state.static_set.get_state_keys_for_event_type(
+                    EventTypes.Member
+                ).finite_values()
+                or ()
+            )
 
-                            # Everyone in the timeline is relevant
-                            timeline_membership: set[str] = set()
-                            if timeline_events is not None:
-                                for timeline_event in timeline_events:
-                                    # Anyone who sent a message is relevant
-                                    timeline_membership.add(timeline_event.event.sender)
+            # Extra required state (event_type, state_key) pairs as a result of
+            # lazy-loading members
+            lazy_required_state_pairs: list[tuple[str, str | None]] = []
+            if room_sync_config.required_state.add_lazy_members:
+                lazy_load_room_members = True
 
-                                    # We also care about invite, ban, kick, targets,
-                                    # etc.
-                                    if timeline_event.event.type == EventTypes.Member:
-                                        timeline_membership.add(
-                                            timeline_event.event.state_key
-                                        )
+                # Everyone in the timeline is relevant
+                timeline_membership: set[str] = set()
+                if timeline_events is not None:
+                    for timeline_event in timeline_events:
+                        # Anyone who sent a message is relevant
+                        timeline_membership.add(timeline_event.event.sender)
 
-                            # Sticky event senders also count as timeline
-                            # senders (MSC4480).
-                            timeline_membership.update(
-                                sticky_event.event.sender
-                                for sticky_event in sticky_events or ()
-                            )
+                        # We also care about invite, ban, kick, targets,
+                        # etc.
+                        if timeline_event.event.type == EventTypes.Member:
+                            timeline_membership.add(timeline_event.event.state_key)
 
-                            # The client needs to know the membership of everyone in
-                            # the timeline we're returning.
-                            lazy_load_user_ids.update(timeline_membership)
-
-                            # Update the required state filter so we pick up the new
-                            # membership
-                            if limited or initial:
-                                # If the timeline is limited, we only need to
-                                # return the membership changes for people in
-                                # the timeline.
-                                for user_id in timeline_membership:
-                                    required_state_types.append(
-                                        (EventTypes.Member, user_id)
-                                    )
-                            else:
-                                # For non-limited timelines we always return all
-                                # membership changes. This is so that clients
-                                # who have fetched the full membership list
-                                # already can continue to maintain it for
-                                # non-limited syncs.
-                                #
-                                # This assumes that for non-limited syncs there
-                                # won't be many membership changes that wouldn't
-                                # have been included already (this can only
-                                # happen if membership state was rolled back due
-                                # to state resolution anyway).
-                                #
-                                # `None` is a wildcard in the `StateFilter`
-                                required_state_types.append((EventTypes.Member, None))
-
-                                # Record the extra members we're returning.
-                                lazy_load_user_ids.update(
-                                    state_key
-                                    for event_type, state_key in room_state_delta_id_map
-                                    if event_type == EventTypes.Member
-                                )
-                        else:
-                            num_others += 1
-
-                            # Replace `$ME` with the user's ID so we can deduplicate
-                            # when someone requests the same state with `$ME` or with
-                            # their user ID.
-                            normalized_state_key = state_key
-                            if state_key == StateValues.ME:
-                                normalized_state_key = user.to_string()
-
-                            if state_type == EventTypes.Member:
-                                # Also track explicitly requested member state for
-                                # lazy membership tracking.
-                                explicit_user_state.add(normalized_state_key)
-
-                            required_state_types.append(
-                                (state_type, normalized_state_key)
-                            )
-
-                set_tag(
-                    SynapseTags.FUNC_ARG_PREFIX
-                    + "required_state_wildcard_state_key_count",
-                    num_wild_state_keys,
-                )
-                set_tag(
-                    SynapseTags.FUNC_ARG_PREFIX + "required_state_lazy",
-                    lazy_load_room_members,
-                )
-                set_tag(
-                    SynapseTags.FUNC_ARG_PREFIX + "required_state_other_count",
-                    num_others,
+                # Sticky event senders also count as timeline
+                # senders (MSC4480).
+                timeline_membership.update(
+                    sticky_event.event.sender for sticky_event in sticky_events or ()
                 )
 
-                required_state_filter = StateFilter.from_types(required_state_types)
+                # The client needs to know the membership of everyone in
+                # the timeline we're returning.
+                lazy_load_user_ids.update(timeline_membership)
+
+                # Update the required state filter so we pick up the new
+                # membership
+                if limited or initial:
+                    # If the timeline is limited, we only need to
+                    # return the membership changes for people in
+                    # the timeline.
+                    for user_id in timeline_membership:
+                        lazy_required_state_pairs.append((EventTypes.Member, user_id))
+                else:
+                    # For non-limited timelines we always return all
+                    # membership changes. This is so that clients
+                    # who have fetched the full membership list
+                    # already can continue to maintain it for
+                    # non-limited syncs.
+                    #
+                    # This assumes that for non-limited syncs there
+                    # won't be many membership changes that wouldn't
+                    # have been included already (this can only
+                    # happen if membership state was rolled back due
+                    # to state resolution anyway).
+                    #
+                    # `None` is a wildcard in the `StateFilter`
+                    lazy_required_state_pairs.append((EventTypes.Member, None))
+
+                    # Record the extra members we're returning.
+                    lazy_load_user_ids.update(
+                        state_key
+                        for event_type, state_key in room_state_delta_id_map
+                        if event_type == EventTypes.Member
+                    )
+
+            required_state_set = (
+                room_sync_config.required_state.static_set
+                | StateSet.from_pairs(lazy_required_state_pairs)
+            )
 
         # Remove any explicitly requested user state from the lazy-loaded set,
         # as we track them separately.
@@ -1252,18 +1177,11 @@ class SlidingSyncHandler:
         if initial or avatar_changed:
             meta_room_state.append((EventTypes.RoomAvatar, ""))
 
-        state_filter = StateFilter.all()
-        if required_state_filter != StateFilter.all():
-            state_filter = StateFilter(
-                types=StateFilter.from_types(
-                    chain(meta_room_state, required_state_filter.to_types())
-                ).types,
-                include_others=required_state_filter.include_others,
-            )
+        state_set = required_state_set | StateSet.from_pairs(meta_room_state)
 
         # The required state map to store in the room sync config, if it has
         # changed.
-        changed_required_state_map: Mapping[str, AbstractSet[str]] | None = None
+        changed_required_state: RequiredStateConfig | None = None
 
         # We can return all of the state that was requested if this was the first
         # time we've sent the room down this connection.
@@ -1288,11 +1206,18 @@ class SlidingSyncHandler:
             room_state = await self.get_current_state_at(
                 room_id=room_id,
                 room_membership_for_user_at_to_token=room_membership_for_user_at_to_token,
-                state_filter=state_filter,
+                # TODO: `StateFilter` currently doesn't support some features such as
+                # wildcard event types.
+                # This approximate StateFilter might therefore overapproximate
+                # (e.g. by returning ALL state if wildcard event types are requested),
+                # leading us to fetch more state than desired from the database.
+                # It would be nice to fetch less from the database.
+                state_filter=state_set.to_approx_state_filter(),
                 to_token=to_token,
             )
 
-            # The `room_state` includes the hero membership state if needed.
+            # The `room_state` includes the hero membership state (if needed)
+            # and may be an overapproximation compared to the requested state_set.
             # We'll later filter this down so we don't need to do so here.
             hero_membership_state = room_state
         else:
@@ -1353,13 +1278,13 @@ class SlidingSyncHandler:
                 # that we need to handle.
                 changes_return = _required_state_changes(
                     user.to_string(),
-                    prev_required_state_map=prev_room_sync_config.required_state_map,
-                    request_required_state_map=room_sync_config.required_state_map,
+                    prev_required_state=prev_room_sync_config.required_state,
+                    request_required_state=room_sync_config.required_state,
                     previously_returned_lazy_user_ids=previously_returned_user_to_last_seen.keys(),
                     request_lazy_load_user_ids=lazy_load_user_ids,
                     state_deltas=room_state_delta_id_map,
                 )
-                changed_required_state_map = changes_return.changed_required_state_map
+                changed_required_state = changes_return.changed_required_state
 
                 new_connection_state.room_lazy_membership[
                     room_id
@@ -1375,19 +1300,32 @@ class SlidingSyncHandler:
                     # and fallback to `None` (which means now) if we don't.
                     returned_user_id_to_last_seen_ts_map.setdefault(user_id, None)
 
-                if changes_return.added_state_filter:
+                if changes_return.added_state_set:
                     # Some state entries got added, so we pull out the current
                     # state for them. If we don't do this we'd only send down new deltas.
+
+                    # TODO: `StateFilter` currently doesn't support some features such as
+                    # wildcard event types.
+                    # This approximate StateFilter might therefore overapproximate
+                    # (e.g. by returning ALL state if wildcard event types are requested),
+                    # leading us to fetch more state than desired from the database.
+                    # It would be nice to fetch less from the database.
+                    changes_return_added_state_filter = (
+                        changes_return.added_state_set.to_approx_state_filter()
+                    )
+
                     state_ids = await self.get_current_state_ids_at(
                         room_id=room_id,
                         room_membership_for_user_at_to_token=room_membership_for_user_at_to_token,
-                        state_filter=changes_return.added_state_filter,
+                        state_filter=changes_return_added_state_filter,
                         to_token=to_token,
                     )
+                    # Compensate for the StateFilter overapproximation
+                    state_ids = changes_return.added_state_set.filter_state(state_ids)
                     room_state_delta_id_map.update(state_ids)
 
             events = await self.store.get_events(
-                state_filter.filter_state(room_state_delta_id_map).values()
+                state_set.filter_state(room_state_delta_id_map).values()
             )
             room_state = {(s.type, s.state_key): s for s in events.values()}
 
@@ -1404,10 +1342,11 @@ class SlidingSyncHandler:
 
         required_room_state: StateMap[EventBase] = {}
         deleted_required_state: list[StateKey] = []
-        if required_state_filter != StateFilter.none():
-            required_room_state = required_state_filter.filter_state(room_state)
+
+        if required_state_set != StateSet.NONE:
+            required_room_state = required_state_set.filter_state(room_state)
             deleted_required_state = list(
-                required_state_filter.filter_state(
+                required_state_set.filter_state(
                     dict.fromkeys(deleted_state_keys)
                 ).keys()
             )
@@ -1491,11 +1430,11 @@ class SlidingSyncHandler:
             # sensible order again.
             bump_stamp = 0
 
-        room_sync_required_state_map_to_persist: Mapping[str, AbstractSet[str]] = (
-            room_sync_config.required_state_map
+        room_sync_required_state_to_persist: RequiredStateConfig = (
+            room_sync_config.required_state
         )
-        if changed_required_state_map:
-            room_sync_required_state_map_to_persist = changed_required_state_map
+        if changed_required_state is not None:
+            room_sync_required_state_to_persist = changed_required_state
 
         # Record the `room_sync_config` if we're `ignore_timeline_bound` (which means
         # that the `timeline_limit` has increased)
@@ -1508,7 +1447,7 @@ class SlidingSyncHandler:
 
             new_connection_state.room_configs[room_id] = RoomSyncConfig(
                 timeline_limit=room_sync_config.timeline_limit,
-                required_state_map=room_sync_required_state_map_to_persist,
+                required_state=room_sync_required_state_to_persist,
             )
         elif prev_room_sync_config is not None:
             # If the result is `limited` then we need to record that the
@@ -1537,19 +1476,19 @@ class SlidingSyncHandler:
             ):
                 new_connection_state.room_configs[room_id] = RoomSyncConfig(
                     timeline_limit=room_sync_config.timeline_limit,
-                    required_state_map=room_sync_required_state_map_to_persist,
+                    required_state=room_sync_required_state_to_persist,
                 )
 
-            elif changed_required_state_map is not None:
+            elif changed_required_state is not None:
                 new_connection_state.room_configs[room_id] = RoomSyncConfig(
                     timeline_limit=room_sync_config.timeline_limit,
-                    required_state_map=room_sync_required_state_map_to_persist,
+                    required_state=room_sync_required_state_to_persist,
                 )
 
         else:
             new_connection_state.room_configs[room_id] = RoomSyncConfig(
                 timeline_limit=room_sync_config.timeline_limit,
-                required_state_map=room_sync_required_state_map_to_persist,
+                required_state=room_sync_required_state_to_persist,
             )
 
         set_tag(SynapseTags.RESULT_PREFIX + "initial", initial)
@@ -1776,13 +1715,17 @@ class SlidingSyncHandler:
 class _RequiredStateChangesReturn:
     """Return type for _required_state_changes."""
 
-    changed_required_state_map: Mapping[str, AbstractSet[str]] | None
-    """The updated required state map to store in the room config, or None if
-    there is no change."""
+    changed_required_state: RequiredStateConfig | None
+    """
+    The updated required state config to store in the room config, or None if
+    there is no change.
+    """
 
-    added_state_filter: StateFilter
-    """The state filter to use to fetch any additional current state that needs
-    to be returned to the client."""
+    added_state_set: StateSet
+    """
+    The state set to use to fetch any additional current state that needs
+    to be returned to the client.
+    """
 
     extra_users_to_add_to_lazy_cache: AbstractSet[str] = frozenset()
     """The set of user IDs we should add to the lazy members cache that we had
@@ -1797,8 +1740,8 @@ class _RequiredStateChangesReturn:
 def _required_state_changes(
     user_id: str,
     *,
-    prev_required_state_map: Mapping[str, AbstractSet[str]],
-    request_required_state_map: Mapping[str, AbstractSet[str]],
+    prev_required_state: RequiredStateConfig,
+    request_required_state: RequiredStateConfig,
     previously_returned_lazy_user_ids: AbstractSet[str],
     request_lazy_load_user_ids: AbstractSet[str],
     state_deltas: StateMap[str],
@@ -1816,11 +1759,25 @@ def _required_state_changes(
     added, removed and then added again to the required state. In that case we
     only want to re-send that entry down sync if it has changed.
 
+    Another way of looking at this:
+        When the client requests more state than they did before, we immediately
+        expand the state config to account for that.
+
+        On the other hand, when the client requests _less_ state than they did before,
+        we don't (always) _immediately_ shrink the state config and we still remember what
+        state the client is up-to-date with (until the state changes, or up to the
+        maximum limit).
+
+        So this function calculates two things:
+            - what we need to send down (for expanded state and for lazy members)
+            - what we store as the up-to-date state config, to account for
+              expansion and/or ('deferred') shrink of requested state
+
     Args:
         user_id: The user ID of the user making the request.
-        prev_required_state_map: The required state map from the previous
+        prev_required_state: The required state config from the previous
             request.
-        request_required_state_map: The required state map from the current
+        request_required_state: The required state config from the current
             request.
         previously_returned_lazy_user_ids: The set of user IDs whose membership
             we have previously returned to the client due to lazy loading. This
@@ -1850,9 +1807,10 @@ def _required_state_changes(
             # invalidate.
             continue
 
+        # TODO: shouldn't this ignore explicit requests?
         lazy_members_invalidated.add(state_key)
 
-    if prev_required_state_map == request_required_state_map:
+    if prev_required_state == request_required_state:
         # There has been no change in state, just need to check lazy members.
         newly_returned_lazy_members = (
             request_lazy_load_user_ids - previously_returned_lazy_user_ids
@@ -1863,110 +1821,94 @@ def _required_state_changes(
             for new_user_id in newly_returned_lazy_members:
                 added_types.append((EventTypes.Member, new_user_id))
 
-            added_state_filter = StateFilter.from_types(added_types)
+            added_state_set = StateSet.from_pairs(added_types)
         else:
-            added_state_filter = StateFilter.none()
+            added_state_set = StateSet.NONE
 
         return _RequiredStateChangesReturn(
-            changed_required_state_map=None,
-            added_state_filter=added_state_filter,
+            changed_required_state=None,
+            added_state_set=added_state_set,
             lazy_members_invalidated=lazy_members_invalidated,
         )
 
-    prev_wildcard = prev_required_state_map.get(StateValues.WILDCARD, set())
-    request_wildcard = request_required_state_map.get(StateValues.WILDCARD, set())
+    # Use the StateSet difference to see what state has been newly requested since
+    # the previous request
+    added_state_set_to_request = (
+        request_required_state.static_set - prev_required_state.static_set
+    )
+    # and what is no longer requested (removed)
+    removed_state_set_from_request = (
+        prev_required_state.static_set - request_required_state.static_set
+    )
 
-    # If we were previously fetching everything ("*", "*"), always update the effective
-    # room required state config to match the request. And since we we're previously
-    # already fetching everything, we don't have to fetch anything now that they've
-    # narrowed.
-    if StateValues.WILDCARD in prev_wildcard:
-        return _RequiredStateChangesReturn(
-            changed_required_state_map=request_required_state_map,
-            added_state_filter=StateFilter.none(),
-            lazy_members_invalidated=lazy_members_invalidated,
-        )
+    # Convert the list of state deltas to a set matching what state has changed.
+    changed_state_set = StateSet.from_pairs(state_deltas)
 
-    # If a event type wildcard has been added or removed we don't try and do
-    # anything fancy, and instead always update the effective room required
-    # state config to match the request.
-    if request_wildcard - prev_wildcard:
-        # Some keys were added, so we need to fetch everything
-        return _RequiredStateChangesReturn(
-            changed_required_state_map=request_required_state_map,
-            added_state_filter=StateFilter.all(),
-            lazy_members_invalidated=lazy_members_invalidated,
-        )
-    if prev_wildcard - request_wildcard:
-        # Keys were only removed, so we don't have to fetch everything.
-        return _RequiredStateChangesReturn(
-            changed_required_state_map=request_required_state_map,
-            added_state_filter=StateFilter.none(),
-            lazy_members_invalidated=lazy_members_invalidated,
-        )
+    # We only remove state keys from the effective state if they've been
+    # removed from the request *and* the state has changed. This ensures
+    # that if a client removes and then re-adds a state key, we only send
+    # down the associated current state event if its changed (rather than
+    # sending down the same event twice).
+    invalidated_state_set = removed_state_set_from_request & changed_state_set
 
-    # Contains updates to the required state map compared with the previous room
-    # config. This has the same format as `RoomSyncConfig.required_state`
-    changes: dict[str, AbstractSet[str]] = {}
+    # The set of state that was previously requested (the request shrank)
+    # but has not yet been invalidated, so we can still remember the client
+    # as being up-to-date with respect to this state.
+    #
+    # Concrete (event type, state key) pairs are inherited unless invalidated.
+    #
+    # Wildcard (or cofinite) state keys for a concrete event type are inherited
+    # as-is, but only until any state of that type changes: we don't inherit e.g.
+    # 'all state of this type except what has changed', as that would make the
+    # stored config unique to each room (defeating the deduplication of stored
+    # required state) and isn't representable in the legacy storage format.
+    #
+    # Wildcard event types are not sticky from previous requests.
+    changed_event_types = {event_type for event_type, _ in state_deltas}
+    inheritable_previous_state = StateSet.from_pairs(
+        (prev_required_state.static_set - invalidated_state_set).finite_pairs()
+    ) | StateSet(
+        state_keys_by_type=immutabledict(
+            {
+                event_type: state_keys
+                for event_type, state_keys in prev_required_state.static_set.state_keys_by_type.items()
+                if state_keys.negated and event_type not in changed_event_types
+            }
+        ),
+        state_keys_for_other_types=FiniteCofiniteSet.NONE,
+    )
 
-    # The set of types/state keys that we need to fetch and return to the
-    # client. Passed to `StateFilter.from_types(...)`
-    added: list[tuple[str, str | None]] = []
+    users_to_add_to_lazy_cache: frozenset[str] = frozenset()
+    if request_required_state.add_lazy_members:
+        # Check for any explicit membership changes that were removed that we can
+        # add to the lazy members previously returned. This is so that we don't
+        # return a user due to lazy loading if they were previously returned as an
+        # explicit membership.
+        users_to_add_to_lazy_cache = (
+            removed_state_set_from_request.get_state_keys_for_event_type(
+                EventTypes.Member
+            )
+            - changed_state_set.get_state_keys_for_event_type(EventTypes.Member)
+        ).finite_values() or frozenset()
 
-    # Convert the list of state deltas to map from type to state_keys that have
-    # changed.
-    changed_types_to_state_keys: dict[str, set[str]] = {}
-    for event_type, state_key in state_deltas:
-        changed_types_to_state_keys.setdefault(event_type, set()).add(state_key)
+        # When lazy-loading is enabled, we store previously-sent members
+        # in the lazy state and don't need to keep widening the requested state
+        # with duplicate memberships
+        inheritable_previous_state -= StateSet.from_pairs([(EventTypes.Member, None)])
 
-    # First we calculate what, if anything, has been *added*.
-    for event_type in (
-        prev_required_state_map.keys() | request_required_state_map.keys()
+    # The set of state that the client will be up-to-date with,
+    # at the end of this request.
+    # In an ideal world with no storage limitations, we'd store this so we
+    # never have to re-send any of it if the client re-requests any of this
+    # in the future.
+    new_request_and_uptodate_state = (
+        request_required_state.static_set | inheritable_previous_state
+    )
+
+    if (
+        count_entries(new_request_and_uptodate_state)
+        > MAX_NUMBER_PREVIOUS_ENTRIES_TO_REMEMBER
     ):
-        old_state_keys = prev_required_state_map.get(event_type, set())
-        request_state_keys = request_required_state_map.get(event_type, set())
-        changed_state_keys = changed_types_to_state_keys.get(event_type, set())
-
-        if old_state_keys == request_state_keys:
-            # No change to this type
-            continue
-
-        if not request_state_keys - old_state_keys:
-            # Nothing *added*, so we skip. Removals happen below.
-            continue
-
-        # Handle the special case of adding `$LAZY` membership, where we want to
-        # always record the change to be lazy loading, as we immediately start
-        # using the lazy loading tables so there is no point *not* recording the
-        # change to lazy load in the effective room config.
-        if event_type == EventTypes.Member:
-            old_state_key_lazy = StateValues.LAZY in old_state_keys
-            request_state_key_lazy = StateValues.LAZY in request_state_keys
-            if not old_state_key_lazy and request_state_key_lazy:
-                changes[event_type] = request_state_keys
-                continue
-
-        # We only remove state keys from the effective state if they've been
-        # removed from the request *and* the state has changed. This ensures
-        # that if a client removes and then re-adds a state key, we only send
-        # down the associated current state event if its changed (rather than
-        # sending down the same event twice).
-        invalidated_state_keys = (
-            old_state_keys - request_state_keys
-        ) & changed_state_keys
-
-        # Figure out which state keys we should remember sending down the connection
-        inheritable_previous_state_keys = (
-            # Retain the previous state_keys that we've sent down before.
-            # Wildcard and lazy state keys are not sticky from previous requests.
-            (old_state_keys - {StateValues.WILDCARD, StateValues.LAZY})
-            - invalidated_state_keys
-        )
-
-        # Always update changes to include the newly added keys (we've expanded the set
-        # of state keys), use the new requested set with whatever hasn't been
-        # invalidated from the previous set.
-        changes[event_type] = request_state_keys | inheritable_previous_state_keys
         # Limit the number of state_keys we should remember sending down the connection
         # for each (room_id, user_id). We don't want to store and pull out too much data
         # in the database. This is a happy-medium between remembering nothing and
@@ -1974,181 +1916,121 @@ def _required_state_changes(
         # the time given that most rooms don't have 100 members anyway and it takes a
         # while to cycle through 100 members.
         #
-        # Only remember up to (MAX_NUMBER_PREVIOUS_STATE_KEYS_TO_REMEMBER)
-        if len(changes[event_type]) > MAX_NUMBER_PREVIOUS_STATE_KEYS_TO_REMEMBER:
-            # Reset back to only the requested state keys
-            changes[event_type] = request_state_keys
+        # Only remember up to (MAX_NUMBER_PREVIOUS_ENTRIES_TO_REMEMBER)
+        budget = MAX_NUMBER_PREVIOUS_ENTRIES_TO_REMEMBER - count_entries(
+            request_required_state.static_set
+        )
 
-            # Skip if there isn't any room to fill in the rest with previous state keys
-            if len(request_state_keys) < MAX_NUMBER_PREVIOUS_STATE_KEYS_TO_REMEMBER:
-                # Fill the rest with previous state_keys. Ideally, we could sort
-                # these by recency but it's just a set so just pick an arbitrary
-                # subset (good enough).
-                changes[event_type] = changes[event_type] | set(
-                    itertools.islice(
-                        inheritable_previous_state_keys,
-                        # Just taking the difference isn't perfect as there could be
-                        # overlap in the keys between the requested and previous but we
-                        # will decide to just take the easy route for now and avoid
-                        # additional set operations to figure it out.
-                        MAX_NUMBER_PREVIOUS_STATE_KEYS_TO_REMEMBER
-                        - len(request_state_keys),
-                    )
-                )
+        # Reset back to only the requested state keys
+        new_request_and_uptodate_state = request_required_state.static_set
 
-        if StateValues.WILDCARD in old_state_keys:
-            # We were previously fetching everything for this type, so we don't need to
-            # fetch anything new.
-            continue
+        if budget > 0:
+            inheritable_state_to_try_adding = (
+                inheritable_previous_state - request_required_state.static_set
+            )
+            # Fill the rest with previous state_keys. Ideally, we could sort
+            # these by recency but it's just a set so just pick an arbitrary
+            # subset (good enough).
+            new_request_and_uptodate_state |= limit_entries(
+                inheritable_state_to_try_adding, budget
+            )
 
-        # Record the new state keys to fetch for this type.
-        if StateValues.WILDCARD in request_state_keys:
-            # If we have added a wildcard then we always just fetch everything.
-            added.append((event_type, None))
-        else:
-            for state_key in request_state_keys - old_state_keys:
-                if state_key == StateValues.ME:
-                    added.append((event_type, user_id))
-                elif state_key == StateValues.LAZY:
-                    # We handle lazy loading separately (outside this function),
-                    # so don't need to explicitly add anything here.
-                    #
-                    # LAZY values should also be ignore for event types that are
-                    # not membership.
-                    pass
-                elif event_type == EventTypes.Member:
-                    if state_key not in previously_returned_lazy_user_ids:
-                        # Only add *explicit* members we haven't previously sent
-                        # down.
-                        added.append((event_type, state_key))
-                else:
-                    added.append((event_type, state_key))
-
-    previously_required_state_members = set(
-        prev_required_state_map.get(EventTypes.Member, ())
+    previously_required_state_members = (
+        prev_required_state.static_set.get_state_keys_for_event_type(EventTypes.Member)
     )
-    if StateValues.ME in previously_required_state_members:
-        previously_required_state_members.add(user_id)
 
     # We also need to pull out any lazy members that are now required but
     # haven't previously been returned.
-    for required_user_id in (
-        request_lazy_load_user_ids
-        # Remove previously returned users
-        - previously_returned_lazy_user_ids
+    added_state_for_lazy_loading = StateSet.from_pairs(
+        (EventTypes.Member, required_user_id)
+        for required_user_id in (
+            request_lazy_load_user_ids
+            # Remove previously returned users
+            - previously_returned_lazy_user_ids
+        )
         # Exclude previously explicitly requested members.
-        - previously_required_state_members
+        if required_user_id not in previously_required_state_members
+    )
+
+    new_required_state = None
+    if (
+        prev_required_state.static_set != new_request_and_uptodate_state
+        or prev_required_state.add_lazy_members
+        != request_required_state.add_lazy_members
     ):
-        added.append((EventTypes.Member, required_user_id))
-
-    added_state_filter = StateFilter.from_types(added)
-
-    # Figure out what changes we need to apply to the effective required state
-    # config.
-    for event_type, changed_state_keys in changed_types_to_state_keys.items():
-        old_state_keys = prev_required_state_map.get(event_type, set())
-        request_state_keys = request_required_state_map.get(event_type, set())
-
-        if old_state_keys == request_state_keys:
-            # No change.
-            continue
-
-        # If we see the `user_id` as a state_key, also add "$ME" to the list of state
-        # that has changed to account for people requesting `required_state` with `$ME`
-        # or their user ID.
-        if user_id in changed_state_keys:
-            changed_state_keys.add(StateValues.ME)
-
-        # We only remove state keys from the effective state if they've been
-        # removed from the request *and* the state has changed. This ensures
-        # that if a client removes and then re-adds a state key, we only send
-        # down the associated current state event if its changed (rather than
-        # sending down the same event twice).
-        invalidated_state_keys = (
-            old_state_keys - request_state_keys
-        ) & changed_state_keys
-
-        # We've expanded the set of state keys, ... (already handled above)
-        if request_state_keys - old_state_keys:
-            continue
-
-        old_state_key_wildcard = StateValues.WILDCARD in old_state_keys
-        request_state_key_wildcard = StateValues.WILDCARD in request_state_keys
-
-        if old_state_key_wildcard != request_state_key_wildcard:
-            # If a state_key wildcard has been added or removed, we always update the
-            # effective room required state config to match the request.
-            changes[event_type] = request_state_keys
-            continue
-
-        # When handling $LAZY membership, we want to either a) not update the
-        # state or b) update it to match the request. This is to avoid churn of
-        # the effective required state for rooms (we deduplicate required state
-        # between rooms), and because we can store the previously returned
-        # explicit memberships with the lazy loaded memberships.
-        if event_type == EventTypes.Member:
-            old_state_key_lazy = StateValues.LAZY in old_state_keys
-            request_state_key_lazy = StateValues.LAZY in request_state_keys
-            has_lazy = old_state_key_lazy or request_state_key_lazy
-
-            # If a "$LAZY" has been added or removed we always update to match
-            # the request.
-            if old_state_key_lazy != request_state_key_lazy:
-                changes[event_type] = request_state_keys
-                continue
-
-            # Or if we have lazy membership and there are invalidated
-            # explicit memberships.
-            if has_lazy and invalidated_state_keys:
-                changes[event_type] = request_state_keys
-                continue
-
-        # At this point there are no wildcards and no additions to the set of
-        # state keys requested, only deletions.
-        #
-        # We only remove state keys from the effective state if they've been
-        # removed from the request *and* the state has changed. This ensures
-        # that if a client removes and then re-adds a state key, we only send
-        # down the associated current state event if its changed (rather than
-        # sending down the same event twice).
-        if invalidated_state_keys:
-            changes[event_type] = old_state_keys - invalidated_state_keys
-
-    # Check for any explicit membership changes that were removed that we can
-    # add to the lazy members previously returned. This is so that we don't
-    # return a user due to lazy loading if they were previously returned as an
-    # explicit membership.
-    users_to_add_to_lazy_cache: set[str] = set()
-
-    membership_changes = changes.get(EventTypes.Member, set())
-    if membership_changes and StateValues.LAZY in request_state_keys:
-        for state_key in prev_required_state_map.get(EventTypes.Member, set()):
-            if state_key == StateValues.WILDCARD or state_key == StateValues.LAZY:
-                # Ignore non-user IDs.
-                continue
-
-            if state_key == StateValues.ME:
-                # Normalize to proper user ID
-                state_key = user_id
-
-            # We remember the user if they haven't been invalidated
-            if (EventTypes.Member, state_key) not in state_deltas:
-                users_to_add_to_lazy_cache.add(state_key)
-
-    new_required_state_map = None
-    if changes:
         # Update the required state config based on the changes.
-        new_required_state_map = dict(prev_required_state_map)
-        for event_type, state_keys in changes.items():
-            if state_keys:
-                new_required_state_map[event_type] = state_keys
-            else:
-                # Remove entries with empty state keys.
-                new_required_state_map.pop(event_type, None)
+        new_required_state = RequiredStateConfig(
+            static_set=new_request_and_uptodate_state,
+            add_lazy_members=request_required_state.add_lazy_members,
+        )
+
+    # Get the StateSet representing lazy memberships we already sent, as we will
+    # avoid sending newly-explicitly-required memberships if they were already
+    # sent via lazy members.
+    previously_returned_lazy_memberships = StateSet.from_pairs(
+        (EventTypes.Member, u) for u in previously_returned_lazy_user_ids
+    )
 
     return _RequiredStateChangesReturn(
-        changed_required_state_map=new_required_state_map,
-        added_state_filter=added_state_filter,
+        changed_required_state=new_required_state,
+        added_state_set=(
+            (added_state_set_to_request - previously_returned_lazy_memberships)
+            | added_state_for_lazy_loading
+        ),
         lazy_members_invalidated=lazy_members_invalidated,
         extra_users_to_add_to_lazy_cache=users_to_add_to_lazy_cache,
+    )
+
+
+def count_entries(state_set: StateSet) -> int:
+    """
+    Count the number of 'entries' in a state set, a measure corresponding to datastructure size.
+
+    The point of this is to be able to somewhat limit the size of the StateSet that we will persist
+    to the database.
+    """
+
+    return sum(
+        max(1, len(state_keys.values))
+        for state_keys in state_set.state_keys_by_type.values()
+    ) + len(state_set.state_keys_for_other_types.values)
+
+
+def limit_entries(state_set: StateSet, limit: int) -> StateSet:
+    """
+    Limit the number of 'entries' in a state set, a measure corresponding to datastructure size.
+
+    The point of this is to be able to somewhat limit the size of the StateSet that we will persist
+    to the database.
+    """
+
+    # As a rough strategy: we want to drop cofinite sets first as when state gets
+    # invalidated, the cofinite sets _grow_ in size
+    # For the same reason (and to make this function easier to understand), we drop wildcard event types
+    # outright.
+
+    finite_pairs = state_set.finite_pairs()
+
+    if len(finite_pairs) >= limit:
+        return StateSet.from_pairs(finite_pairs[0:limit])
+
+    budget = limit - len(finite_pairs)
+
+    cofinite_sets = sorted(
+        (len(state_keys.values), event_type, state_keys)
+        for event_type, state_keys in state_set.state_keys_by_type.items()
+        if state_keys.negated
+    )
+
+    cofinite_sets_to_keep = {}
+
+    for num_entries, event_type, state_keys in cofinite_sets:
+        budget -= max(1, num_entries)
+        if budget < 0:
+            break
+        cofinite_sets_to_keep[event_type] = state_keys
+
+    return StateSet.from_pairs(finite_pairs) | StateSet(
+        state_keys_by_type=immutabledict(cofinite_sets_to_keep),
+        state_keys_for_other_types=FiniteCofiniteSet.NONE,
     )

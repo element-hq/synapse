@@ -41,11 +41,13 @@ from synapse.types import SlidingSyncStreamToken, create_requester
 from synapse.types.handlers.sliding_sync import (
     LAZY_MEMBERS_UPDATE_INTERVAL,
 )
-from synapse.types.rest.client import StateValues
 from synapse.types.storage import _BackgroundUpdates
 from synapse.util.clock import Clock
 
-from tests.rest.client.sliding_sync.test_sliding_sync import SlidingSyncBase
+from tests.rest.client.sliding_sync.test_sliding_sync import (
+    SlidingSyncBase,
+    required_state_request,
+)
 from tests.test_utils.event_builders import make_test_event
 from tests.test_utils.event_injection import create_event
 
@@ -3008,10 +3010,8 @@ class SlidingSyncTablesTestCase(SlidingSyncTablesTestCaseBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
-                    "required_state": [
-                        [EventTypes.Member, StateValues.LAZY],
-                    ],
+                    "range": [0, 1],
+                    "required_state": required_state_request(lazy_members=True),
                     "timeline_limit": 1,
                 }
             }
@@ -3139,10 +3139,8 @@ class SlidingSyncTablesTestCase(SlidingSyncTablesTestCaseBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
-                    "required_state": [
-                        [EventTypes.Member, StateValues.LAZY],
-                    ],
+                    "range": [0, 1],
+                    "required_state": required_state_request(lazy_members=True),
                     "timeline_limit": 1,
                 }
             }
@@ -3179,11 +3177,10 @@ class SlidingSyncTablesTestCase(SlidingSyncTablesTestCaseBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
-                    "required_state": [
-                        [EventTypes.Name, ""],
-                        [EventTypes.Member, StateValues.LAZY],
-                    ],
+                    "range": [0, 1],
+                    "required_state": required_state_request(
+                        (EventTypes.Name, ""), lazy_members=True
+                    ),
                     "timeline_limit": 1,
                 }
             }
@@ -3245,10 +3242,8 @@ class SlidingSyncTablesTestCase(SlidingSyncTablesTestCaseBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
-                    "required_state": [
-                        [EventTypes.Member, StateValues.LAZY],
-                    ],
+                    "range": [0, 1],
+                    "required_state": required_state_request(lazy_members=True),
                     "timeline_limit": 1,
                 }
             }
@@ -3285,11 +3280,10 @@ class SlidingSyncTablesTestCase(SlidingSyncTablesTestCaseBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
-                    "required_state": [
-                        [EventTypes.Name, ""],
-                        [EventTypes.Member, StateValues.LAZY],
-                    ],
+                    "range": [0, 1],
+                    "required_state": required_state_request(
+                        (EventTypes.Name, ""), lazy_members=True
+                    ),
                     "timeline_limit": 1,
                 }
             }
@@ -3323,11 +3317,10 @@ class SlidingSyncTablesTestCase(SlidingSyncTablesTestCaseBase):
         sync_body = {
             "lists": {
                 "foo-list": {
-                    "ranges": [[0, 1]],
-                    "required_state": [
-                        [EventTypes.Topic, ""],
-                        [EventTypes.Member, StateValues.LAZY],
-                    ],
+                    "range": [0, 1],
+                    "required_state": required_state_request(
+                        (EventTypes.Topic, ""), lazy_members=True
+                    ),
                     "timeline_limit": 1,
                 }
             }

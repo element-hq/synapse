@@ -50,7 +50,7 @@ class SlidingSyncPosPaginationTestCase(SlidingSyncBase):
             "lists": {
                 "foo-list": {
                     "range": [0, 0],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 0,
                 }
             }

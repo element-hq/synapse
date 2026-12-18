@@ -135,7 +135,7 @@ class SlidingSyncExtensionsTestCase(SlidingSyncBase):
                 # We expect this list range to include room5 and room4
                 "foo-list": {
                     "range": [0, 1],
-                    "required_state": [],
+                    "required_state": {},
                     # We set this to `1` because we're testing `receipts` which
                     # interact with the `timeline`. With receipts, when a room
                     # hasn't been sent down the connection before or it appears
@@ -148,13 +148,13 @@ class SlidingSyncExtensionsTestCase(SlidingSyncBase):
                 # We expect this list range to include room5, room4, room3
                 "bar-list": {
                     "range": [0, 2],
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                 },
             },
             "room_subscriptions": {
                 room_id1: {
-                    "required_state": [],
+                    "required_state": {},
                     "timeline_limit": 1,
                 }
             },
