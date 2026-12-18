@@ -1,0 +1,1 @@
+Avoid repeated JSON parsing when matching MSC4293 redactions, reducing event fetch time when bans are active. Contributed by @iva-zhu.
