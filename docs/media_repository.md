@@ -20,13 +20,15 @@ mxc://<server-name>/<media-id>
 Synapse generates 24 character media IDs for content uploaded by local users.
 These media IDs consist of upper and lowercase letters and are case-sensitive.
 
-> **Warning:** Synapse's media store directory (`media_store_path`) **must** be
-> hosted on a case-sensitive filesystem. Storing media on a case-insensitive,
-> case-preserving filesystem (such as default macOS APFS/HFS+) can cause media
-> IDs whose prefixes differ only in case (for example, `vs` and `vS`) to collide
-> in the same directory. If such a media store is later migrated to a
-> case-sensitive filesystem (such as Linux), Synapse will fail to locate some
-> files and return `404 M_NOT_FOUND`.
+> **Warning:** Media IDs are case-sensitive. On a case-insensitive filesystem
+> (such as the default macOS APFS/HFS+ or Windows NTFS), media whose
+> IDs start with prefixes that differ only in case (for example, `vs` and `vS`)
+> share a directory. Synapse works normally there. However, if the media
+> store is later copied to a case-sensitive filesystem (such as a typical Linux
+> filesystem), Synapse will fail to find some files and return `404 M_NOT_FOUND`.
+> If the media store might ever be migrated, host `media_store_path` on a
+> case-sensitive filesystem from the start.
+
 Other homeserver implementations may generate media IDs differently.
 
 Local media is recorded in the `local_media_repository` table, which includes
