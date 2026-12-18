@@ -1056,8 +1056,23 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
                         errcode=Codes.BAD_STATE,
                     )
 
+                if old_membership in ["ban", "leave"] and action == "kick":
+                    raise AuthError(403, "The target user is not in the room")
+
                 if old_state:
-                    same_content = content == old_state.content
+                    # The membership (and, for guests, the kind) is added to the
+                    # content when the event is created, so include it when
+                    # comparing against the existing event. Otherwise a
+                    # repeated join via /join, which does not include the
+                    # membership in the request, is not recognised as a
+                    # duplicate and leaves an unreferenced state group behind.
+                    expected_content = {
+                        **content,
+                        "membership": effective_membership_state,
+                    }
+                    if requester.is_guest:
+                        expected_content["kind"] = "guest"
+                    same_content = expected_content == old_state.content
                     same_membership = old_membership == effective_membership_state
                     same_sender = requester.user.to_string() == old_state.sender
                     if same_sender and same_membership and same_content:
@@ -1068,9 +1083,6 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
                             old_state.event_id,
                             old_state.internal_metadata.stream_ordering,
                         )
-
-                if old_membership in ["ban", "leave"] and action == "kick":
-                    raise AuthError(403, "The target user is not in the room")
 
                 # we don't allow people to reject invites to the server notice
                 # room, but they can leave it once they are joined.
