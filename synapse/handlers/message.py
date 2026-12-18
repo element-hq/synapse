@@ -1446,7 +1446,7 @@ class EventCreationHandler:
             # the third-party rules want to replace the event. We'll need to build a new
             # event.
             event, context = await self._rebuild_event_after_third_party_rules(
-                new_content, event
+                new_content, event, context
             )
 
         self.validator.validate_new(event, self.config)
@@ -2440,7 +2440,10 @@ class EventCreationHandler:
             del self._rooms_to_exclude_from_dummy_event_insertion[room_id]
 
     async def _rebuild_event_after_third_party_rules(
-        self, third_party_result: dict, original_event: EventBase
+        self,
+        third_party_result: dict,
+        original_event: EventBase,
+        original_context: UnpersistedEventContextBase,
     ) -> tuple[EventBase, UnpersistedEventContextBase]:
         # the third_party_event_rules want to replace the event.
         # we do some basic checks, and then return the replacement event.
@@ -2523,5 +2526,6 @@ class EventCreationHandler:
         # we rebuild the event context, to be on the safe side. If nothing else,
         # delta_ids might need an update.
         context = await self.state.calculate_context_info(event)
+        context.app_service = original_context.app_service
 
         return event, context
