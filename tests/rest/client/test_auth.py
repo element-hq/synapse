@@ -19,10 +19,10 @@
 #
 #
 import re
-import attr
 from http import HTTPStatus
 from typing import Any
 
+import attr
 from twisted.internet.defer import succeed
 from twisted.internet.testing import MemoryReactor
 from twisted.web.resource import Resource
