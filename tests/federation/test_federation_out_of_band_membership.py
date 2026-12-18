@@ -36,6 +36,7 @@ from synapse.api.constants import EventContentFields, EventTypes, Membership
 from synapse.api.errors import HttpResponseException
 from synapse.api.room_versions import RoomVersion, RoomVersions
 from synapse.events import EventBase, make_event_from_dict
+from synapse.events.snapshot import EventContext
 from synapse.events.utils import strip_event
 from synapse.federation.transport.client import SendJoinResponse
 from synapse.http.matrixfederationclient import (
@@ -771,6 +772,63 @@ class OutOfBandMembershipStateAfterTests(unittest.FederatingHomeserverTestCase):
         since = channel.json_body["next_batch"]
 
         leave_event_id = self._reject_invite(invite_event_id)
+
+        self.assertEqual(
+            self._sync_state_after(room_id, since=since),
+            {(EventTypes.Member, self.user_id): leave_event_id},
+        )
+
+    def test_rejected_invite_deoutliered_incremental_sync(self) -> None:
+        """An incremental sync reports the rejection of a remote invite in
+        `state_after` when the leave stopped being an outlier before the sync, as
+        when another local user joins the room."""
+        room_id = f"!remote-room:{self.OTHER_SERVER_NAME}"
+        invite_event_id = self._receive_invite(room_id)
+
+        channel = self.make_request("GET", "/sync", access_token=self.user_tok)
+        self.assertEqual(channel.code, HTTPStatus.OK, channel.json_body)
+        since = channel.json_body["next_batch"]
+
+        leave_event_id = self._reject_invite(invite_event_id)
+
+        state_group = self.get_success(
+            self.hs.get_datastores().state.store_state_group(
+                leave_event_id,
+                room_id,
+                prev_group=None,
+                delta_ids=None,
+                current_state_ids={(EventTypes.Member, self.user_id): leave_event_id},
+            )
+        )
+        leave_event = self.get_success(
+            self.hs.get_datastores().main.get_event(leave_event_id)
+        )
+        # Persist the leave again with state as a backfilled event, so it is no
+        # longer an outlier.
+        de_outliered = make_event_from_dict(
+            leave_event.get_pdu_json(), self.room_version
+        )
+        persistence = self.hs.get_storage_controllers().persistence
+        assert persistence is not None
+        self.get_success(
+            persistence.persist_event(
+                de_outliered,
+                EventContext.with_state(
+                    self.hs.get_storage_controllers(),
+                    state_group=state_group,
+                    state_group_before_event=state_group,
+                    state_delta_due_to_event={},
+                    partial_state=False,
+                    state_group_deltas={},
+                ),
+                backfilled=True,
+            )
+        )
+        stored = self.get_success(
+            self.hs.get_datastores().main.get_event(leave_event_id)
+        )
+        self.assertFalse(stored.internal_metadata.is_outlier())
+        self.assertTrue(stored.internal_metadata.is_out_of_band_membership())
 
         self.assertEqual(
             self._sync_state_after(room_id, since=since),

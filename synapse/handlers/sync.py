@@ -3993,16 +3993,20 @@ class SyncHandler:
                 # An out of band room won't have any state changes.
                 state = {}
 
-            # An out-of-band membership which is still an outlier is never in the
-            # computed state. Clients using `state_after` do not take state from
-            # the timeline, so it has to be reported there. `events` is the
+            # An out-of-band membership is missing from the computed state when it
+            # is still an outlier, or when its room entry is `out_of_band` and the
+            # computation is skipped. Clients using `state_after` do not take state
+            # from the timeline, so it has to be reported there. `events` is the
             # unfiltered timeline.
             if sync_config.use_state_after and events:
                 last_event = events[-1]
                 if (
                     last_event.type == EventTypes.Member
                     and last_event.state_key == sync_config.user.to_string()
-                    and last_event.internal_metadata.is_outlier()
+                    and (
+                        room_builder.out_of_band
+                        or last_event.internal_metadata.is_outlier()
+                    )
                     and last_event.internal_metadata.is_out_of_band_membership()
                     and await sync_config.filter_collection.filter_room_state(
                         [last_event]
