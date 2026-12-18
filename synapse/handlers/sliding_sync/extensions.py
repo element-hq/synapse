@@ -739,7 +739,7 @@ class SlidingSyncExtensionHandler:
                 room_result = actual_room_response_map.get(room_id)
                 # Only consider rooms that are actually in the response.
                 if room_result:
-                    if room_result.initial or room_result.unstable_expanded_timeline:
+                    if room_result.initial or room_result.expanded_timeline:
                         initial_rooms.add(room_id)
                         continue
 
