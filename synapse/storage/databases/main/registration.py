@@ -2245,6 +2245,26 @@ class RegistrationWorkerStore(StatsStore, CacheInvalidationWorkerStore):
             desc="invalidate_login_tokens_by_session_id",
         )
 
+    async def invalidate_login_tokens_by_user(
+        self, auth_provider_id: str, user_id: str
+    ) -> None:
+        """Invalidate login tokens for a user with the given IdP.
+
+        Args:
+            auth_provider_id: The SSO Identity Provider that the user authenticated with
+                to get this token
+            user_id: The Matrix user ID whose login tokens should be invalidated
+        """
+        await self.db_pool.simple_update(
+            table="login_tokens",
+            keyvalues={
+                "auth_provider_id": auth_provider_id,
+                "user_id": user_id,
+            },
+            updatevalues={"used_ts": self.clock.time_msec()},
+            desc="invalidate_login_tokens_by_user",
+        )
+
     @cached()
     async def is_guest(self, user_id: str) -> bool:
         res = await self.db_pool.simple_select_one_onecol(
