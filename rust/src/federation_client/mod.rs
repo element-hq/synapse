@@ -22,6 +22,7 @@ pub mod ip_policy;
 pub mod python;
 pub mod server_name;
 pub mod signing;
+pub mod tls;
 pub mod transport;
 
 pub use python::register_module;
