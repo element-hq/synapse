@@ -26,7 +26,7 @@ from twisted.web.server import Request
 from synapse.http.server import HttpServer
 from synapse.logging.opentracing import active_span
 from synapse.replication.http._base import ReplicationEndpoint
-from synapse.types import JsonDict, JsonMapping
+from synapse.types import JsonDict
 
 if TYPE_CHECKING:
     from synapse.server import HomeServer
@@ -170,7 +170,7 @@ class ReplicationMultiUserDevicesResyncRestServlet(ReplicationEndpoint):
 
     async def _handle_request(  # type: ignore[override]
         self, request: Request, content: JsonDict
-    ) -> tuple[int, dict[str, JsonMapping | None]]:
+    ) -> tuple[int, JsonDict]:
         user_ids: list[str] = content["user_ids"]
 
         logger.info("Resync for %r", user_ids)

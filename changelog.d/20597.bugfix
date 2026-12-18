@@ -1,0 +1,1 @@
+Fix concurrent remote key queries failing with HTTP 503 for the whole remote server when another query had just resynced the same user's device list.
