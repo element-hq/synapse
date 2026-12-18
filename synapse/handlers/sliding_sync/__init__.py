@@ -1855,13 +1855,27 @@ def _required_state_changes(
     # but has not yet been invalidated, so we can still remember the client
     # as being up-to-date with respect to this state.
     #
-    # Only concrete (event type, state key) pairs are inherited: wildcards and
-    # cofinite sets of state keys are not sticky from previous requests. Inheriting
-    # e.g. 'all state except what has changed' would make the stored config unique
-    # to each room (defeating the deduplication of stored required state) and isn't
-    # representable in the legacy storage format.
+    # Concrete (event type, state key) pairs are inherited unless invalidated.
+    #
+    # Wildcard (or cofinite) state keys for a concrete event type are inherited
+    # as-is, but only until any state of that type changes: we don't inherit e.g.
+    # 'all state of this type except what has changed', as that would make the
+    # stored config unique to each room (defeating the deduplication of stored
+    # required state) and isn't representable in the legacy storage format.
+    #
+    # Wildcard event types are not sticky from previous requests.
+    changed_event_types = {event_type for event_type, _ in state_deltas}
     inheritable_previous_state = StateSet.from_pairs(
         (prev_required_state.static_set - invalidated_state_set).finite_pairs()
+    ) | StateSet(
+        state_keys_by_type=immutabledict(
+            {
+                event_type: state_keys
+                for event_type, state_keys in prev_required_state.static_set.state_keys_by_type.items()
+                if state_keys.negated and event_type not in changed_event_types
+            }
+        ),
+        state_keys_for_other_types=FiniteCofiniteSet.NONE,
     )
 
     users_to_add_to_lazy_cache: frozenset[str] = frozenset()
