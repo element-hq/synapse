@@ -48,7 +48,11 @@
 //!   string describing why auth rejected the event.
 //!
 
-use std::{cmp::min, sync::Arc};
+use std::{
+    borrow::Cow,
+    cmp::min,
+    sync::{Arc, OnceLock},
+};
 
 use anyhow::Error;
 use pyo3::{
@@ -173,6 +177,15 @@ pub struct Event {
     /// `None` for accepted events; otherwise a short reason set by auth
     /// when the event was rejected.
     rejected_reason: Option<Box<str>>,
+
+    /// Cached result of [`Event::prev_event_ids`]. The parsed event is
+    /// immutable, so the list can be computed once and reused.
+    prev_event_ids_cache: OnceLock<Vec<String>>,
+
+    /// Cached result of [`Event::auth_event_ids`] for formats whose auth event
+    /// IDs are derived solely from the immutable parsed event. This is not used
+    /// for MSC4242, where auth event IDs live in mutable internal metadata.
+    auth_event_ids_cache: OnceLock<Vec<String>>,
 }
 
 #[pymethods]
@@ -263,6 +276,8 @@ impl Event {
             room_version,
             rejected_reason,
             internal_metadata,
+            prev_event_ids_cache: OnceLock::new(),
+            auth_event_ids_cache: OnceLock::new(),
         })
     }
 
@@ -334,26 +349,46 @@ impl Event {
 
     /// Returns the list of prev event IDs. The order matches the order
     /// specified in the event, though there is no meaning to it.
-    fn prev_event_ids(&self) -> Vec<String> {
-        match &*self.parsed_event.specific_fields {
-            EventFormatEnum::V1(format) => format.prev_event_ids(),
-            EventFormatEnum::V2V3(format) => format.prev_events.clone(),
-            EventFormatEnum::V4(format) => format.prev_events.clone(),
-            EventFormatEnum::VMSC4242(format) => format.prev_events.clone(),
-        }
+    fn prev_event_ids(&self) -> &[String] {
+        self.prev_event_ids_cache
+            .get_or_init(|| match &*self.parsed_event.specific_fields {
+                EventFormatEnum::V1(format) => format.prev_event_ids(),
+                EventFormatEnum::V2V3(format) => format.prev_events.clone(),
+                EventFormatEnum::V4(format) => format.prev_events.clone(),
+                EventFormatEnum::VMSC4242(format) => format.prev_events.clone(),
+            })
+            .as_slice()
     }
 
     /// Returns the list of auth event IDs. The order matches the order
     /// specified in the event, though there is no meaning to it.
-    fn auth_event_ids(&self) -> PyResult<Vec<String>> {
-        match &*self.parsed_event.specific_fields {
-            EventFormatEnum::V1(format) => Ok(format.auth_event_ids()),
-            EventFormatEnum::V2V3(format) => Ok(format.auth_event_ids()),
-            EventFormatEnum::V4(format) => {
-                Ok(format.auth_event_ids(&self.parsed_event.common_fields)?)
-            }
-            EventFormatEnum::VMSC4242(format) => Ok(format.auth_event_ids(self)?),
+    fn auth_event_ids(&self) -> PyResult<Cow<'_, [String]>> {
+        let format = &*self.parsed_event.specific_fields;
+        if let EventFormatEnum::VMSC4242(format) = format {
+            // MSC4242 auth event IDs are stored in mutable internal metadata,
+            // so they must be read fresh on each call.
+            return Ok(Cow::Owned(format.auth_event_ids(self)?));
         }
+
+        if let Some(auth_event_ids) = self.auth_event_ids_cache.get() {
+            return Ok(Cow::Borrowed(auth_event_ids.as_slice()));
+        }
+
+        let auth_event_ids = match format {
+            EventFormatEnum::V1(format) => format.auth_event_ids(),
+            EventFormatEnum::V2V3(format) => format.auth_event_ids(),
+            EventFormatEnum::V4(format) => {
+                format.auth_event_ids(&self.parsed_event.common_fields)?
+            }
+            EventFormatEnum::VMSC4242(_) => unreachable!(),
+        };
+
+        // Populate the cache once. If another thread raced us, use the value
+        // it stored (the result is deterministic for these formats).
+        let auth_event_ids = self
+            .auth_event_ids_cache
+            .get_or_init(|| auth_event_ids);
+        Ok(Cow::Borrowed(auth_event_ids.as_slice()))
     }
 
     #[getter]
@@ -399,6 +434,8 @@ impl Event {
             rejected_reason: self.rejected_reason.clone(),
             event_id: self.event_id.clone(),
             room_id: self.room_id.clone(),
+            prev_event_ids_cache: OnceLock::new(),
+            auth_event_ids_cache: OnceLock::new(),
         };
         Ok(new_event)
     }
@@ -765,6 +802,8 @@ fn redact_event_py(event: &Event) -> PyResult<Event> {
         room_version: event.room_version,
         rejected_reason: event.rejected_reason.clone(),
         internal_metadata: event.internal_metadata.deep_copy()?,
+        prev_event_ids_cache: OnceLock::new(),
+        auth_event_ids_cache: OnceLock::new(),
     };
 
     // Mark event as redacted
@@ -1024,6 +1063,46 @@ mod tests {
             .contains_key("some_unknown_field"));
 
         assert_eq!(event_value, parsed_value);
+    }
+
+    #[test]
+    fn test_event_auth_and_prev_ids_cached() {
+        Python::initialize();
+        Python::attach(|py| {
+            let json = r#"{"auth_events":["$auth1"],"prev_events":["$prev1"],"type":"m.room.message","sender":"@user:localhost","content":{"body":"hi","msgtype":"m.text"},"depth":5,"room_id":"!BeXKh925K_M46DwsuJFR0EyBpE1P7CFUDGuWW4xw55Y","origin_server_ts":1234567890,"hashes":{"sha256":"h"},"signatures":{"localhost":{"ed25519:k":"s"}},"unsigned":{}}"#;
+            let room_version = (&RoomVersion::V12).into_pyobject(py).unwrap();
+            let event = Event::new_from_py(py, json, room_version.as_any(), &PyDict::new(py), None)
+                .unwrap();
+
+            let prev_ids = event.prev_event_ids();
+            assert_eq!(prev_ids, ["$prev1".to_string()].as_slice());
+            assert_eq!(prev_ids.as_ptr(), event.prev_event_ids().as_ptr());
+
+            let expected_auth_ids = [
+                "$auth1".to_string(),
+                "$BeXKh925K_M46DwsuJFR0EyBpE1P7CFUDGuWW4xw55Y".to_string(),
+            ];
+            let auth_ids = event.auth_event_ids().unwrap();
+            assert_eq!(auth_ids.as_ref(), expected_auth_ids.as_slice());
+            assert_eq!(
+                auth_ids.as_ptr(),
+                event.auth_event_ids().unwrap().as_ptr()
+            );
+        });
+    }
+
+    #[test]
+    fn test_event_v4_auth_event_ids_rejects_explicit_create_event_id() {
+        Python::initialize();
+        Python::attach(|py| {
+            let json = r#"{"auth_events":["$BeXKh925K_M46DwsuJFR0EyBpE1P7CFUDGuWW4xw55Y"],"prev_events":["$prev1"],"type":"m.room.message","sender":"@user:localhost","content":{"body":"hi","msgtype":"m.text"},"depth":5,"room_id":"!BeXKh925K_M46DwsuJFR0EyBpE1P7CFUDGuWW4xw55Y","origin_server_ts":1234567890,"hashes":{"sha256":"h"},"signatures":{"localhost":{"ed25519:k":"s"}},"unsigned":{}}"#;
+            let room_version = (&RoomVersion::V12).into_pyobject(py).unwrap();
+            let event = Event::new_from_py(py, json, room_version.as_any(), &PyDict::new(py), None)
+                .unwrap();
+
+            assert!(event.auth_event_ids().is_err());
+            assert!(event.auth_event_ids().is_err());
+        });
     }
 
     #[test]
