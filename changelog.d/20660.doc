@@ -1,0 +1,1 @@
+Document that the media store directory (`media_store_path` / `/data/media`) must be hosted on a case-sensitive filesystem. Contributed by Bharath Krishnamurthy.
