@@ -28,19 +28,22 @@
 //! batch and then serializes each event — recursing entirely in Rust into
 //! redactions and bundled aggregations via [`serialize_event`].
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::RwLockReadGuard};
 
 use pyo3::{
     exceptions::{PyTypeError, PyValueError},
     pyclass, pyfunction, pymethods,
-    types::{PyAnyMethods, PyDict, PyDictMethods},
+    types::{PyAnyMethods, PyBytes, PyDict, PyDictMethods},
     Bound, PyAny, PyResult, Python,
 };
 use pythonize::{depythonize, pythonize};
+use serde::{ser::SerializeMap, Serialize, Serializer};
 use serde_json::{Map, Number, Value};
 
 use crate::{
     events::{
+        formats::EventFormatEnum,
+        unsigned::UnsignedInner,
         constants::{
             event_field::{self, CONTENT, EVENT_ID, ROOM_ID, SENDER, UNSIGNED},
             event_type::{M_ROOM_CREATE, M_ROOM_REDACTION},
@@ -220,6 +223,28 @@ pub fn serialize_events<'py>(
     let redaction_map = redaction_map.unwrap_or_default();
     let unsigned_additions = unsigned_additions.unwrap_or_default();
 
+    if use_wrapper(config) {
+        let lookups = Lookups {
+            time_now_ms,
+            config,
+            redaction_map: &redaction_map,
+            unsigned_additions: &unsigned_additions,
+        };
+        return events
+            .iter()
+            .map(|(event, membership)| {
+                let prepared = prepare_client_event(
+                    event.get(),
+                    &lookups,
+                    membership.as_deref(),
+                    bundle_aggregations.as_ref(),
+                    filter,
+                )?;
+                Ok(prepared.map(|p| pythonize(py, &p)).transpose()?)
+            })
+            .collect();
+    }
+
     events
         .iter()
         .map(|(event, membership)| {
@@ -238,6 +263,79 @@ pub fn serialize_events<'py>(
                 .transpose()?)
         })
         .collect()
+}
+
+/// Benchmark only: serialize a batch straight to a JSON array, without
+/// building Python objects.
+#[pyfunction]
+#[pyo3(signature = (
+    events,
+    time_now_ms,
+    config,
+    *,
+    bundle_aggregations = None,
+    redaction_map = None,
+    unsigned_additions = None,
+))]
+pub fn serialize_events_json<'py>(
+    py: Python<'py>,
+    events: Vec<(Bound<'py, Event>, Option<String>)>,
+    time_now_ms: i64,
+    config: &SerializeEventConfig,
+    bundle_aggregations: Option<HashMap<String, Bound<'py, BundledAggregations>>>,
+    redaction_map: Option<HashMap<String, Bound<'py, Event>>>,
+    unsigned_additions: Option<HashMap<String, JsonObject>>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let redaction_map = redaction_map.unwrap_or_default();
+    let unsigned_additions = unsigned_additions.unwrap_or_default();
+
+    let mut out = Vec::with_capacity(events.len() * 512);
+    out.push(b'[');
+    if use_wrapper(config) {
+        let lookups = Lookups {
+            time_now_ms,
+            config,
+            redaction_map: &redaction_map,
+            unsigned_additions: &unsigned_additions,
+        };
+        for (i, (event, membership)) in events.iter().enumerate() {
+            let prepared = prepare_client_event(
+                event.get(),
+                &lookups,
+                membership.as_deref(),
+                bundle_aggregations.as_ref(),
+                None,
+            )?
+            .expect("no filter supplied, so the event is never filtered out");
+            if i > 0 {
+                out.push(b',');
+            }
+            serde_json::to_writer(&mut out, &prepared)
+                .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        }
+        out.push(b']');
+        return Ok(PyBytes::new(py, &out));
+    }
+    for (i, (event, membership)) in events.iter().enumerate() {
+        let serialized = serialize_event(
+            event.get(),
+            time_now_ms,
+            config,
+            membership.as_deref(),
+            bundle_aggregations.as_ref(),
+            &redaction_map,
+            &unsigned_additions,
+            None,
+        )?
+        .expect("no filter supplied, so the event is never filtered out");
+        if i > 0 {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut out, &serialized)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    }
+    out.push(b']');
+    Ok(PyBytes::new(py, &out))
 }
 
 /// The recursive core: serialize a single event, fold in its redaction,
@@ -852,6 +950,469 @@ fn unescape(s: &str) -> String {
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Serialize wrapper prototype.
+//
+// `prepare_*` does everything that can fail (metadata reads, lookups, the
+// sticky filter) and builds a tree of borrowed structs. The `Serialize` impls
+// then write the client v2 shape straight to any serde serializer:
+// `pythonize` for Python, `serde_json::to_writer` for bytes. No `Value` tree.
+// ---------------------------------------------------------------------------
+
+/// Whether the wrapper handles this config. Other formats and field
+/// allowlists go through the `Map` based code above.
+fn use_wrapper(config: &SerializeEventConfig) -> bool {
+    config.as_client_event
+        && matches!(
+            config.event_format,
+            EventFormat::ClientV2 | EventFormat::ClientV2WithoutRoomId
+        )
+        && config
+            .event_field_allowlist
+            .as_ref()
+            .map_or(true, |fields| fields.is_empty())
+}
+
+/// The batch-wide inputs shared by every event.
+struct Lookups<'a, 'py> {
+    time_now_ms: i64,
+    config: &'a SerializeEventConfig,
+    redaction_map: &'a HashMap<String, Bound<'py, Event>>,
+    unsigned_additions: &'a HashMap<String, JsonObject>,
+}
+
+/// Where the extra copy of a redaction's `redacts` goes.
+enum RedactsCopy<'a> {
+    TopLevel(&'a Value),
+    InContent(&'a Value),
+}
+
+/// A client v2 event, ready to serialize.
+pub struct ClientEvent<'a> {
+    event: &'a Event,
+    include_room_id: bool,
+    redacts: Option<RedactsCopy<'a>>,
+    unsigned: ClientUnsigned<'a>,
+}
+
+struct ClientUnsigned<'a> {
+    stored: RwLockReadGuard<'a, UnsignedInner>,
+    /// `age`, or `None` to keep `age_ts` as stored.
+    age: Option<i64>,
+    include_stripped_state: bool,
+    transaction_id: Option<String>,
+    delay_id: Option<String>,
+    soft_failed: bool,
+    policy_server_spammy: bool,
+    sticky_ttl: Option<i64>,
+    membership: Option<&'a str>,
+    redacted_by: Option<String>,
+    redacted_because: Option<Box<ClientEvent<'a>>>,
+    module_additions: Option<&'a JsonObject>,
+    relations: Option<ClientRelations<'a>>,
+}
+
+struct ClientRelations<'a> {
+    references: Option<&'a JsonObject>,
+    replace: Option<Box<ClientEvent<'a>>>,
+    thread: Option<ClientThread<'a>>,
+    /// A module's own `m.relations` object. Our keys win.
+    module_extra: Option<&'a serde_json::Map<String, Value>>,
+}
+
+struct ClientThread<'a> {
+    latest_event: Box<ClientEvent<'a>>,
+    count: i64,
+    current_user_participated: bool,
+}
+
+/// The equivalent of `serialize_event`: the event plus its redaction, module
+/// additions and bundled aggregations.
+fn prepare_client_event<'a>(
+    event: &'a Event,
+    lookups: &Lookups<'a, '_>,
+    membership: Option<&'a str>,
+    bundle_aggregations: Option<&'a HashMap<String, Bound<'_, BundledAggregations>>>,
+    filter: Option<&SerializeEventFilter>,
+) -> PyResult<Option<ClientEvent<'a>>> {
+    let Some(mut prepared) = prepare_client_event_value(event, lookups, membership, filter)? else {
+        return Ok(None);
+    };
+
+    if let Some(redacted_by) = event.internal_metadata.redacted_by()? {
+        if let Some(redaction_event) = lookups.redaction_map.get(&redacted_by) {
+            let redaction = prepare_client_event_value(redaction_event.get(), lookups, None, None)?
+                .expect("no filter supplied, so the event is never filtered out");
+            prepared.unsigned.redacted_because = Some(Box::new(redaction));
+        }
+        prepared.unsigned.redacted_by = Some(redacted_by);
+    }
+
+    prepared.unsigned.module_additions = lookups.unsigned_additions.get(event.event_id());
+
+    if let Some(bundles) = bundle_aggregations {
+        if let Some(aggregation) = bundles.get(event.event_id()) {
+            let aggregation: &'a BundledAggregations = aggregation.get();
+            let mut relations = ClientRelations {
+                references: aggregation.references.as_ref().filter(|r| !r.is_empty()),
+                replace: None,
+                thread: None,
+                module_extra: None,
+            };
+            if let Some(replace) = &aggregation.replace {
+                let edit = prepare_client_event(replace.get(), lookups, None, None, None)?
+                    .expect("no filter supplied, so the event is never filtered out");
+                relations.replace = Some(Box::new(edit));
+            }
+            if let Some(thread) = &aggregation.thread {
+                let thread = thread.get();
+                let latest = prepare_client_event(
+                    thread.latest_event.get(),
+                    lookups,
+                    None,
+                    bundle_aggregations,
+                    None,
+                )?
+                .expect("no filter supplied, so the event is never filtered out");
+                relations.thread = Some(ClientThread {
+                    latest_event: Box::new(latest),
+                    count: thread.count,
+                    current_user_participated: thread.current_user_participated,
+                });
+            }
+            if relations.references.is_some()
+                || relations.replace.is_some()
+                || relations.thread.is_some()
+            {
+                if let Some(adds) = prepared.unsigned.module_additions {
+                    match adds.get_field(unsigned_field::M_RELATIONS) {
+                        None => {}
+                        Some(Value::Object(obj)) => relations.module_extra = Some(obj),
+                        Some(_) => {
+                            return Err(PyTypeError::new_err(format!(
+                                "Expected an object for key '{}'",
+                                unsigned_field::M_RELATIONS
+                            )))
+                        }
+                    }
+                }
+                prepared.unsigned.relations = Some(relations);
+            }
+        }
+    }
+
+    Ok(Some(prepared))
+}
+
+/// The equivalent of `serialize_event_value`.
+fn prepare_client_event_value<'a>(
+    event: &'a Event,
+    lookups: &Lookups<'a, '_>,
+    membership: Option<&'a str>,
+    filter: Option<&SerializeEventFilter>,
+) -> PyResult<Option<ClientEvent<'a>>> {
+    let config = lookups.config;
+    let time_now_ms = lookups.time_now_ms;
+    let stored = event.parsed_event.unsigned.read()?;
+
+    let age = stored
+        .persisted_fields
+        .age_ts
+        .as_ref()
+        .and_then(|n| n.as_i64())
+        .map(|age_ts| time_now_ms - age_ts);
+
+    let mut transaction_id = None;
+    let mut delay_id = None;
+    if let Some(requester) = &config.requester {
+        if requester.user_id == event.sender() {
+            if let Some(txn_id) = event.internal_metadata.txn_id()? {
+                if let Some(event_device_id) = event.internal_metadata.device_id()? {
+                    if Some(event_device_id.as_str()) == requester.device_id.as_deref() {
+                        transaction_id = Some(txn_id);
+                    }
+                } else {
+                    let event_token_id = event.internal_metadata.token_id()?;
+                    let token_matches = event_token_id.is_some()
+                        && requester.access_token_id.is_some()
+                        && event_token_id == requester.access_token_id;
+                    if token_matches || requester.is_guest || requester.app_service_id.is_some() {
+                        transaction_id = Some(txn_id);
+                    }
+                }
+            }
+            delay_id = event.internal_metadata.delay_id()?;
+        }
+    }
+
+    let is_create = event.r#type() == M_ROOM_CREATE;
+    let include_room_id = config.event_format == EventFormat::ClientV2
+        || (is_create && event.room_version.msc4291_room_ids_as_hashes);
+
+    let mut redacts = None;
+    if event.r#type() == M_ROOM_REDACTION {
+        if let Some(value) = event.redacts().filter(|v| !v.is_null()) {
+            redacts = Some(if event.room_version.updated_redaction_rules {
+                RedactsCopy::TopLevel(value)
+            } else {
+                RedactsCopy::InContent(value)
+            });
+        }
+    }
+
+    let (mut soft_failed, mut policy_server_spammy) = (false, false);
+    if config.include_admin_metadata {
+        soft_failed = event.internal_metadata.soft_failed()?;
+        policy_server_spammy = event.internal_metadata.policy_server_spammy()?;
+    }
+
+    let mut sticky_ttl = None;
+    if config.msc4354_enabled {
+        sticky_ttl = event
+            .locally_sticky_until_ts()?
+            .map(|until| until - time_now_ms)
+            .filter(|remaining| *remaining > 0);
+        if sticky_ttl.is_none() && filter.is_some_and(|filter| filter.sticky_only) {
+            return Ok(None);
+        }
+    }
+
+    Ok(Some(ClientEvent {
+        event,
+        include_room_id,
+        redacts,
+        unsigned: ClientUnsigned {
+            stored,
+            age,
+            include_stripped_state: config.include_stripped_room_state,
+            transaction_id,
+            delay_id,
+            soft_failed,
+            policy_server_spammy,
+            sticky_ttl,
+            membership,
+            redacted_by: None,
+            redacted_because: None,
+            module_additions: None,
+            relations: None,
+        },
+    }))
+}
+
+impl ClientEvent<'_> {
+    /// Top-level keys in `other_fields` that the client v2 shape drops, or
+    /// that `serialize` writes itself.
+    fn skip_other_field(&self, key: &str) -> bool {
+        V2_DROP_KEYS.contains(&key)
+            || key == EVENT_ID
+            || key == ROOM_ID
+            || (key == REDACTS && matches!(self.redacts, Some(RedactsCopy::TopLevel(_))))
+    }
+}
+
+impl Serialize for ClientEvent<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let parsed = &self.event.parsed_event;
+        let common = &parsed.common_fields;
+        let mut map = serializer.serialize_map(None)?;
+
+        map.serialize_entry(EVENT_ID, self.event.event_id())?;
+        if self.include_room_id {
+            map.serialize_entry(ROOM_ID, self.event.room_id())?;
+        }
+        map.serialize_entry("type", &*common.type_)?;
+        map.serialize_entry(SENDER, &*common.sender)?;
+        map.serialize_entry("origin_server_ts", &common.origin_server_ts)?;
+        if let Some(state_key) = common.state_key.as_deref_opt() {
+            map.serialize_entry("state_key", state_key)?;
+        }
+        match &self.redacts {
+            Some(RedactsCopy::InContent(redacts)) => map.serialize_entry(
+                CONTENT,
+                &ContentWithRedacts {
+                    content: &common.content,
+                    redacts,
+                },
+            )?,
+            _ => map.serialize_entry(CONTENT, &common.content)?,
+        }
+        if let Some(RedactsCopy::TopLevel(redacts)) = &self.redacts {
+            map.serialize_entry(REDACTS, redacts)?;
+        }
+        if let EventFormatEnum::VMSC4242(format) = &*parsed.specific_fields {
+            map.serialize_entry(event_field::PREV_STATE_EVENTS, &format.prev_state_events)?;
+        }
+        for (key, value) in &common.other_fields {
+            if !self.skip_other_field(key) {
+                map.serialize_entry(&**key, value)?;
+            }
+        }
+        map.serialize_entry(UNSIGNED, &self.unsigned)?;
+        map.end()
+    }
+}
+
+/// An old-style redaction's content, with `redacts` copied in.
+struct ContentWithRedacts<'a> {
+    content: &'a JsonObject,
+    redacts: &'a Value,
+}
+
+impl Serialize for ContentWithRedacts<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        for (key, value) in self.content.iter() {
+            if &**key != REDACTS {
+                map.serialize_entry(&**key, value)?;
+            }
+        }
+        map.serialize_entry(REDACTS, self.redacts)?;
+        map.end()
+    }
+}
+
+impl ClientUnsigned<'_> {
+    /// Whether `serialize` writes `key` itself. Module additions must not
+    /// clobber these.
+    fn writes(&self, key: &str) -> bool {
+        let stored = &self.stored;
+        match key {
+            unsigned_field::AGE => self.age.is_some(),
+            unsigned_field::AGE_TS => {
+                self.age.is_none() && stored.persisted_fields.age_ts.is_some()
+            }
+            unsigned_field::REPLACES_STATE => stored.persisted_fields.replaces_state.is_some(),
+            unsigned_field::INVITE_ROOM_STATE => {
+                self.include_stripped_state
+                    && stored.persisted_fields.invite_room_state.is_some()
+            }
+            unsigned_field::KNOCK_ROOM_STATE => {
+                self.include_stripped_state && stored.persisted_fields.knock_room_state.is_some()
+            }
+            unsigned_field::PREV_CONTENT => stored.prev_content.is_some(),
+            "prev_sender" => stored.prev_sender.is_some(),
+            unsigned_field::TRANSACTION_ID => self.transaction_id.is_some(),
+            unsigned_field::DELAY_ID => self.delay_id.is_some(),
+            unsigned_field::SOFT_FAILED => self.soft_failed,
+            unsigned_field::POLICY_SERVER_SPAMMY => self.policy_server_spammy,
+            unsigned_field::STICKY_TTL => self.sticky_ttl.is_some(),
+            unsigned_field::MEMBERSHIP => self.membership.is_some(),
+            unsigned_field::REDACTED_BY => self.redacted_by.is_some(),
+            unsigned_field::REDACTED_BECAUSE => self.redacted_because.is_some(),
+            unsigned_field::M_RELATIONS => self.relations.is_some(),
+            _ => false,
+        }
+    }
+}
+
+impl Serialize for ClientUnsigned<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let stored = &self.stored;
+        let persisted = &stored.persisted_fields;
+        let mut map = serializer.serialize_map(None)?;
+
+        match self.age {
+            Some(age) => map.serialize_entry(unsigned_field::AGE, &age)?,
+            None => {
+                if let Some(age_ts) = &persisted.age_ts {
+                    map.serialize_entry(unsigned_field::AGE_TS, age_ts)?;
+                }
+            }
+        }
+        if let Some(v) = &persisted.replaces_state {
+            map.serialize_entry(unsigned_field::REPLACES_STATE, v)?;
+        }
+        if self.include_stripped_state {
+            if let Some(v) = &persisted.invite_room_state {
+                map.serialize_entry(unsigned_field::INVITE_ROOM_STATE, v)?;
+            }
+            if let Some(v) = &persisted.knock_room_state {
+                map.serialize_entry(unsigned_field::KNOCK_ROOM_STATE, v)?;
+            }
+        }
+        if let Some(v) = &stored.prev_content {
+            map.serialize_entry(unsigned_field::PREV_CONTENT, v)?;
+        }
+        if let Some(v) = &stored.prev_sender {
+            map.serialize_entry("prev_sender", v)?;
+        }
+        if let Some(v) = &self.transaction_id {
+            map.serialize_entry(unsigned_field::TRANSACTION_ID, v)?;
+        }
+        if let Some(v) = &self.delay_id {
+            map.serialize_entry(unsigned_field::DELAY_ID, v)?;
+        }
+        if self.soft_failed {
+            map.serialize_entry(unsigned_field::SOFT_FAILED, &true)?;
+        }
+        if self.policy_server_spammy {
+            map.serialize_entry(unsigned_field::POLICY_SERVER_SPAMMY, &true)?;
+        }
+        if let Some(v) = &self.sticky_ttl {
+            map.serialize_entry(unsigned_field::STICKY_TTL, v)?;
+        }
+        if let Some(v) = self.membership {
+            map.serialize_entry(unsigned_field::MEMBERSHIP, v)?;
+        }
+        if let Some(v) = &self.redacted_by {
+            map.serialize_entry(unsigned_field::REDACTED_BY, v)?;
+        }
+        if let Some(v) = &self.redacted_because {
+            map.serialize_entry(unsigned_field::REDACTED_BECAUSE, v)?;
+        }
+        if let Some(adds) = self.module_additions {
+            for (key, value) in adds.iter() {
+                if !self.writes(key) {
+                    map.serialize_entry(&**key, value)?;
+                }
+            }
+        }
+        if let Some(v) = &self.relations {
+            map.serialize_entry(unsigned_field::M_RELATIONS, v)?;
+        }
+        map.end()
+    }
+}
+
+impl Serialize for ClientRelations<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(extra) = self.module_extra {
+            for (key, value) in extra {
+                let ours = match key.as_str() {
+                    relation_type::REFERENCE => self.references.is_some(),
+                    relation_type::REPLACE => self.replace.is_some(),
+                    relation_type::THREAD => self.thread.is_some(),
+                    _ => false,
+                };
+                if !ours {
+                    map.serialize_entry(key, value)?;
+                }
+            }
+        }
+        if let Some(v) = self.references {
+            map.serialize_entry(relation_type::REFERENCE, v)?;
+        }
+        if let Some(v) = &self.replace {
+            map.serialize_entry(relation_type::REPLACE, v)?;
+        }
+        if let Some(thread) = &self.thread {
+            map.serialize_entry(relation_type::THREAD, thread)?;
+        }
+        map.end()
+    }
+}
+
+impl Serialize for ClientThread<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(3))?;
+        map.serialize_entry("latest_event", &self.latest_event)?;
+        map.serialize_entry("count", &self.count)?;
+        map.serialize_entry("current_user_participated", &self.current_user_participated)?;
+        map.end()
+    }
 }
 
 #[cfg(test)]
