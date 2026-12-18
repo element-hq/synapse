@@ -1853,8 +1853,16 @@ def _required_state_changes(
 
     # The set of state that was previously requested (the request shrank)
     # but has not yet been invalidated, so we can still remember the client
-    # as being up-to-date with respect to this state
-    inheritable_previous_state = prev_required_state.static_set - invalidated_state_set
+    # as being up-to-date with respect to this state.
+    #
+    # Only concrete (event type, state key) pairs are inherited: wildcards and
+    # cofinite sets of state keys are not sticky from previous requests. Inheriting
+    # e.g. 'all state except what has changed' would make the stored config unique
+    # to each room (defeating the deduplication of stored required state) and isn't
+    # representable in the legacy storage format.
+    inheritable_previous_state = StateSet.from_pairs(
+        (prev_required_state.static_set - invalidated_state_set).finite_pairs()
+    )
 
     users_to_add_to_lazy_cache: frozenset[str] = frozenset()
     if request_required_state.add_lazy_members:
