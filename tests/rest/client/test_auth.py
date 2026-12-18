@@ -19,7 +19,7 @@
 #
 #
 import re
-from dataclasses import replace
+import attr
 from http import HTTPStatus
 from typing import Any
 
@@ -1808,7 +1808,7 @@ class OidcBackchannelLogoutTests(unittest.HomeserverTestCase):
         self.assertEqual(first_grant.userinfo["sub"], second_grant.userinfo["sub"])
 
         # Remove sid so the logout token only contains sub
-        first_grant = replace(first_grant, sid=None)
+        first_grant = attr.evolve(first_grant, sid=None)
         logout_token = fake_oidc_server.generate_logout_token(first_grant)
         channel = self.submit_logout_token(logout_token)
         self.assertEqual(channel.code, 200)
@@ -1842,7 +1842,7 @@ class OidcBackchannelLogoutTests(unittest.HomeserverTestCase):
         access_token: str = login_resp["access_token"]
         self.helper.whoami(access_token, expect_code=HTTPStatus.OK)
 
-        grant = replace(grant, sid=None)
+        grant = attr.evolve(grant, sid=None)
         logout_token = fake_oidc_server.generate_logout_token(grant)
         channel = self.submit_logout_token(logout_token)
         self.assertEqual(channel.code, 400)
@@ -1874,7 +1874,7 @@ class OidcBackchannelLogoutTests(unittest.HomeserverTestCase):
         access_token: str = login_resp["access_token"]
         self.helper.whoami(access_token, expect_code=HTTPStatus.OK)
 
-        grant = replace(grant, sid=None)
+        grant = attr.evolve(grant, sid=None)
         grant.userinfo.pop("sub", None)
         logout_token = fake_oidc_server.generate_logout_token(grant)
         channel = self.submit_logout_token(logout_token)
