@@ -30,6 +30,7 @@ from synapse.api.constants import EduTypes, EventContentFields
 from synapse.api.errors import SynapseError
 from synapse.api.filtering import Filter
 from synapse.api.presence import UserPresenceState
+from synapse.api.room_versions import RoomVersions
 from synapse.server import HomeServer
 from synapse.types import JsonDict, UserID
 from synapse.util.clock import Clock
@@ -441,6 +442,27 @@ class FilteringTestCase(unittest.HomeserverTestCase):
         )
 
         self.assertTrue(Filter(self.hs, definition)._check(event))
+
+    def test_filter_room_id_derived_for_create_event(self) -> None:
+        # In room versions with MSC4291, a create event's room_id is derived
+        # from its event ID and is not present in the event JSON. Filtering on
+        # rooms/not_rooms should still match the derived room ID.
+        event = make_test_event(
+            event_dict={
+                "type": "m.room.create",
+                "state_key": "",
+                "sender": "@foo:bar",
+                "content": {},
+            },
+            room_version=RoomVersions.V12,
+        )
+
+        self.assertTrue(event.room_id.startswith("!"))
+        self.assertTrue(Filter(self.hs, {"rooms": [event.room_id]})._check(event))
+        self.assertFalse(Filter(self.hs, {"not_rooms": [event.room_id]})._check(event))
+        self.assertFalse(
+            Filter(self.hs, {"rooms": ["!other:example.com"]})._check(event)
+        )
 
     def test_filter_presence_match(self) -> None:
         """Check that filter_presence return events which matches the filter."""

@@ -647,8 +647,8 @@ class StateStoreTestCase(HomeserverTestCase):
                 )
                 self.assertEqual(context.state_group_before_event, groups[0][0])
 
-    # Postgres and SQLite count hops differently, so refuse every delta.
-    @patch("synapse.storage.databases.state.store.MAX_STATE_DELTA_HOPS", 0)
+    # With one position per chain, every delta is refused as the chain is full.
+    @patch("synapse.storage.databases.state.store.SKIP_CHAIN_LEVELS", (1,))
     def test_state_group_full_copies_metric(self) -> None:
         """Writing a state group as a full copy counts it under its reason."""
         room_id = self.room.to_string()
