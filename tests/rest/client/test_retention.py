@@ -30,6 +30,7 @@ from synapse.rest.client import login, retention, room
 from synapse.server import HomeServer
 from synapse.types import JsonDict, create_requester
 from synapse.util.clock import Clock
+from synapse.util.duration import Duration
 from synapse.visibility import filter_and_transform_events_for_client
 
 from tests import unittest
@@ -178,6 +179,97 @@ class RetentionTestCase(unittest.HomeserverTestCase):
         self.assertEqual(
             filtered_events[0].event.event_id, valid_event_id, filtered_events
         )
+
+    # Purge jobs only run every 5 days so that they don't remove events before we check
+    # which ones are served to clients.
+    @override_config({"retention": {"purge_jobs": [{"interval": "5d"}]}})
+    def test_visibility_policy_below_allowed_min(self) -> None:
+        """Tests that events are still served to clients when the room's max_lifetime is
+        lower than the configured allowed_lifetime_min and the allowed minimum hasn't
+        elapsed yet.
+        """
+        room_id = self.helper.create_room_as(self.user_id, tok=self.token)
+        self.helper.send_state(
+            room_id=room_id,
+            event_type=EventTypes.Retention,
+            body={"max_lifetime": Duration(hours=1).as_millis()},
+            tok=self.token,
+        )
+
+        event_id = self.helper.send(room_id=room_id, body="1", tok=self.token)[
+            "event_id"
+        ]
+
+        # Past the room's max_lifetime of 1 hour, but within the allowed minimum of 1 day.
+        self.reactor.advance(Duration(hours=2).as_secs())
+        self.assertIn(event_id, self._get_message_event_ids(room_id))
+
+        # Past the allowed minimum of 1 day as well.
+        self.reactor.advance(Duration(days=1).as_secs())
+        self.assertNotIn(event_id, self._get_message_event_ids(room_id))
+
+    @override_config({"retention": {"purge_jobs": [{"interval": "5d"}]}})
+    def test_visibility_policy_above_allowed_max(self) -> None:
+        """Tests that events stop being served to clients once the configured
+        allowed_lifetime_max has elapsed, even if the room's max_lifetime is higher.
+        """
+        room_id = self.helper.create_room_as(self.user_id, tok=self.token)
+        self.helper.send_state(
+            room_id=room_id,
+            event_type=EventTypes.Retention,
+            body={"max_lifetime": Duration(days=10).as_millis()},
+            tok=self.token,
+        )
+
+        event_id = self.helper.send(room_id=room_id, body="1", tok=self.token)[
+            "event_id"
+        ]
+
+        # Within the allowed maximum of 3 days.
+        self.reactor.advance(Duration(days=2).as_secs())
+        self.assertIn(event_id, self._get_message_event_ids(room_id))
+
+        # Past the allowed maximum of 3 days, but well within the room's max_lifetime of
+        # 10 days.
+        self.reactor.advance(Duration(days=2).as_secs())
+        self.assertNotIn(event_id, self._get_message_event_ids(room_id))
+
+    @override_config(
+        {
+            "retention": {
+                "purge_jobs": [{"interval": "5d"}],
+                "default_policy": {"max_lifetime": Duration(days=10).as_millis()},
+            }
+        }
+    )
+    def test_visibility_default_policy_above_allowed_max(self) -> None:
+        """Tests that allowed_lifetime_max also caps the server's default policy when
+        filtering events for clients.
+        """
+        room_id = self.helper.create_room_as(self.user_id, tok=self.token)
+
+        event_id = self.helper.send(room_id=room_id, body="1", tok=self.token)[
+            "event_id"
+        ]
+
+        # Within the allowed maximum of 3 days.
+        self.reactor.advance(Duration(days=2).as_secs())
+        self.assertIn(event_id, self._get_message_event_ids(room_id))
+
+        # Past the allowed maximum of 3 days, but well within the default policy's
+        # max_lifetime of 10 days.
+        self.reactor.advance(Duration(days=2).as_secs())
+        self.assertNotIn(event_id, self._get_message_event_ids(room_id))
+
+    def _get_message_event_ids(self, room_id: str) -> list[str]:
+        """Returns the IDs of the events a client gets from `/messages` for the room."""
+        channel = self.make_request(
+            "GET",
+            f"/rooms/{room_id}/messages?dir=b&limit=100",
+            access_token=self.token,
+        )
+        self.assertEqual(channel.code, 200, channel.json_body)
+        return [event["event_id"] for event in channel.json_body["chunk"]]
 
     def _test_retention_event_purged(self, room_id: str, increment: float) -> None:
         """Run the following test scenario to test the message retention policy support:

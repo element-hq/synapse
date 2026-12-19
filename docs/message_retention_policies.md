@@ -139,9 +139,9 @@ allowed_lifetime_min: 1d
 allowed_lifetime_max: 1y
 ```
 
-The limits are considered when running purge jobs. If necessary, the
-effective value of `max_lifetime` will be brought between
-`allowed_lifetime_min` and `allowed_lifetime_max` (inclusive).
+The limits are considered when running purge jobs and when filtering events
+for clients. If necessary, the effective value of `max_lifetime` will be
+brought between `allowed_lifetime_min` and `allowed_lifetime_max` (inclusive).
 This means that, if the value of `max_lifetime` defined in the room's state
 is lower than `allowed_lifetime_min`, the value of `allowed_lifetime_min`
 will be used instead. Likewise, if the value of `max_lifetime` is higher
