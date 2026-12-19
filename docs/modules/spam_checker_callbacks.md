@@ -66,6 +66,57 @@ The value of the first callback that does not return `synapse.module_api.NOT_SPA
 be used. If this happens, Synapse will not call any of the subsequent implementations of
 this callback.
 
+### `user_may_join_restricted_room`
+
+_First introduced in Synapse v1.168.0_
+
+```python
+async def user_may_join_restricted_room(user: str, room: str, join_rules: dict) -> Union["synapse.module_api.NOT_SPAM", "synapse.module_api.ALLOW", "synapse.module_api.errors.Codes", Tuple["synapse.module_api.errors.Codes", dict]]
+```
+
+Called when Synapse evaluates a join to a room with `restricted` or `knock_restricted`
+join rules (as defined in [MSC3083](https://github.com/matrix-org/matrix-spec-proposals/pull/3083)
+and [MSC3787](https://github.com/matrix-org/matrix-spec-proposals/pull/3787)), before
+Synapse checks the room's `allow` conditions itself. This allows a module to implement
+its own conditions, including custom `allow` entry types, or to override the
+outcome of the built-in ones.
+
+The user is represented by their Matrix user ID (e.g. `@alice:example.com`) and the room
+by its Matrix ID (e.g. `!room:example.com`). The module is also given a copy of the
+content of the room's `m.room.join_rules` state event, as it applies to the join being
+evaluated. Whether the user is local can be checked with the module API's `is_mine`
+method.
+
+This callback is only called when Synapse evaluates a room's restricted join conditions.
+Users who are already joined or have a pending invite are not subject to these conditions,
+so the callback is not called for them. Use `user_may_join_room` to check all joins.
+
+There is no timeout on this callback. Joins are evaluated while holding a lock on the
+room's membership changes, so a callback which does not return in a timely manner
+delays all local membership changes in that room. Modules which perform network
+requests should apply their own timeout.
+
+The callback must return one of:
+  - `synapse.module_api.NOT_SPAM`, to express no opinion. Synapse falls through to the
+    next callback, or evaluates the `allow` conditions itself if no callback decides.
+  - `synapse.module_api.ALLOW`, to allow the join without Synapse evaluating the `allow`
+    conditions. Synapse will authorise the join on behalf of one of its users who can
+    issue invites in the room.
+  - `synapse.module_api.errors.Codes` to reject the join with an error code. In case
+    of doubt, `synapse.module_api.errors.Codes.FORBIDDEN` is a good error code.
+  - A tuple of `synapse.module_api.errors.Codes` and a dictionary, to reject the join
+    with an error code and additional fields to include in the error response.
+
+Note that a rejection only applies to joins that this homeserver authorises: other
+homeservers in the room may still authorise the join according to the `allow`
+conditions.
+
+If multiple modules implement this callback, they will be considered in the order
+the modules are listed in the configuration. If a callback returns
+`synapse.module_api.NOT_SPAM`, Synapse falls through to the next one. The value of the
+first callback that does not return `synapse.module_api.NOT_SPAM` will be used. If this
+happens, Synapse will not call any of the subsequent implementations of this callback.
+
 ### `user_may_invite`
 
 _First introduced in Synapse v1.37.0_
