@@ -1080,7 +1080,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
 
     @cached()
     async def get_retention_policy_for_room(self, room_id: str) -> RetentionPolicy:
-        """Get the retention policy for a given room.
+        """Get the effective retention policy for a given room.
 
         If no retention policy has been found for this room, returns a policy defined
         by the configured default policy (which has None as both the 'min_lifetime' and
@@ -1090,14 +1090,13 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
         If support for retention policies is disabled, a policy with a 'min_lifetime' and
         'max_lifetime' of None is returned.
 
-        The returned 'max_lifetime' is kept within the server's 'allowed_lifetime_min'
-        and 'allowed_lifetime_max' limits, if any, like the purge jobs do.
+        Retention policy is clamped to the server's configured `allowed_lifetime_min`/`allowed_lifetime_max`.
 
         Args:
             room_id: The ID of the room to get the retention policy of.
 
         Returns:
-            A dict containing "min_lifetime" and "max_lifetime" for this room.
+            The effective `RetentionPolicy` of this room.
         """
         # If the room retention feature is disabled, return a policy with no minimum nor
         # maximum. This prevents incorrectly filtering out events when sending to
@@ -1127,15 +1126,19 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
         # If we don't know this room ID, ret will be None, in this case return the default
         # policy.
         if not ret:
-            return RetentionPolicy(
-                min_lifetime=self.config.retention.retention_default_min_lifetime,
-                max_lifetime=self._cap_retention_max_lifetime(
-                    self.config.retention.retention_default_max_lifetime
-                ),
-            )
+            return self._effective_retention_policy(None, None)
 
         min_lifetime, max_lifetime = ret
 
+        return self._effective_retention_policy(min_lifetime, max_lifetime)
+
+    def _effective_retention_policy(
+        self, min_lifetime: int | None, max_lifetime: int | None
+    ) -> RetentionPolicy:
+        """Fills in the attributes a room's policy leaves undefined from the server's
+        default policy, and brings 'max_lifetime' within the server's
+        'allowed_lifetime_min' and 'allowed_lifetime_max' limits.
+        """
         # If one of the room's policy's attributes isn't defined, use the matching
         # attribute from the default policy.
         # The default values will be None if no default policy has been defined, or if one
@@ -1146,24 +1149,25 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
         if max_lifetime is None:
             max_lifetime = self.config.retention.retention_default_max_lifetime
 
-        return RetentionPolicy(
-            min_lifetime=min_lifetime,
-            max_lifetime=self._cap_retention_max_lifetime(max_lifetime),
-        )
+        if max_lifetime is not None:
+            # We do this in two steps:
+            #   1. Make sure it's higher or equal to the minimum allowed value, and if
+            #      it's not replace it with that value. This is because the server
+            #      operator can be required to not delete information before a given
+            #      time, e.g. to comply with freedom of information laws.
+            #   2. Make sure the resulting value is lower or equal to the maximum allowed
+            #      value, and if it's not replace it with that value. This is because the
+            #      server operator can be required to delete any data after a specific
+            #      amount of time.
+            allowed_min = self.config.retention.retention_allowed_lifetime_min
+            if allowed_min is not None:
+                max_lifetime = max(allowed_min, max_lifetime)
 
-    def _cap_retention_max_lifetime(self, max_lifetime: int | None) -> int | None:
-        if max_lifetime is None:
-            return None
+            allowed_max = self.config.retention.retention_allowed_lifetime_max
+            if allowed_max is not None:
+                max_lifetime = min(max_lifetime, allowed_max)
 
-        allowed_min = self.config.retention.retention_allowed_lifetime_min
-        if allowed_min is not None:
-            max_lifetime = max(allowed_min, max_lifetime)
-
-        allowed_max = self.config.retention.retention_allowed_lifetime_max
-        if allowed_max is not None:
-            max_lifetime = min(max_lifetime, allowed_max)
-
-        return max_lifetime
+        return RetentionPolicy(min_lifetime=min_lifetime, max_lifetime=max_lifetime)
 
     async def get_media_mxcs_in_room(self, room_id: str) -> tuple[list[str], list[str]]:
         """Retrieves all the local and remote media MXC URIs in a given room
@@ -1734,10 +1738,8 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
                 in the returned set.
 
         Returns:
-            The rooms within this range, along with their retention
-            policy. The key is "room_id", and maps to a dict describing the retention
-            policy associated with this room ID. The keys for this nested dict are
-            "min_lifetime" (int|None), and "max_lifetime" (int|None).
+            The rooms within this range, along with their effective retention
+            policy (see `get_retention_policy_for_room`). The key is "room_id".
         """
 
         def get_rooms_for_retention_period_in_range_txn(
@@ -1770,10 +1772,7 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
             txn.execute(sql, args)
 
             rooms_dict = {
-                room_id: RetentionPolicy(
-                    min_lifetime=min_lifetime,
-                    max_lifetime=max_lifetime,
-                )
+                room_id: self._effective_retention_policy(min_lifetime, max_lifetime)
                 for room_id, min_lifetime, max_lifetime in txn
             }
 
@@ -1788,7 +1787,9 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
                 # policy in its state), add it with a null policy.
                 for (room_id,) in txn:
                     if room_id not in rooms_dict:
-                        rooms_dict[room_id] = RetentionPolicy()
+                        rooms_dict[room_id] = self._effective_retention_policy(
+                            None, None
+                        )
 
             return rooms_dict
 
