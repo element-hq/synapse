@@ -708,7 +708,7 @@ matrix_authentication_service:
 
 *(object)* Configures the rendezvous API from [MSC4388](https://github.com/matrix-org/matrix-spec-proposals/pull/4388), which provides the secure channel used by clients to sign in with a QR code. It is served on `/_matrix/client/v1/rendezvous`, and also on the unstable `/_matrix/client/unstable/io.element.msc4388/rendezvous` for clients which don't yet support the stable endpoint.
 
-The rendezvous API requires the [MAS integration](#matrix_authentication_service) to be enabled.
+Signing in with a QR code also requires the [MAS integration](#matrix_authentication_service), so the rendezvous API is only enabled by default when that is. It can be enabled without it by setting `mode`.
 
 Rendezvous sessions are held in memory by the main process, so requests to the rendezvous API must be routed to the main process, and sessions in progress are lost when it restarts.
 
@@ -722,7 +722,7 @@ This setting has the following sub-options:
 
   * `off`: the rendezvous API is disabled.
 
-  * `authenticated`: only users of this homeserver can create a rendezvous session. This allows a signed in device to display a QR code which a new device scans to sign in.
+  * `authenticated`: only users of this homeserver can create a rendezvous session. This allows a signed in device to display a QR code which a new device scans to sign in. Guests are treated as unauthenticated, so cannot create a session.
 
   * `open`: anyone can create a rendezvous session, without authenticating. This also allows a new device that is not yet signed in to display a QR code which a signed in device scans, but allows anyone to temporarily store small amounts of data on the homeserver.
 
@@ -730,7 +730,7 @@ This setting has the following sub-options:
 
 * `session_ttl` (duration): How long a rendezvous session lasts before it expires. Must be between 2 and 5 minutes, as recommended by MSC4388. Defaults to `"2m"`.
 
-* `max_unauthenticated_sessions` (integer): The maximum number of rendezvous sessions created without authentication which can be live at once. New sessions are refused while at this limit. Each session uses up to around 32KiB of memory. This only applies when `mode` is `open`. Defaults to `1000`.
+* `max_unauthenticated_sessions` (integer): The maximum number of rendezvous sessions created without authentication, or by guests, which can be live at once. New such sessions are refused while at this limit. Each session uses up to around 32KiB of memory. This only applies when `mode` is `open`. Defaults to `1000`.
 
 Example configuration:
 ```yaml
@@ -2176,7 +2176,7 @@ rc_profile:
 
 *(object)* Sets rate limits for creating a session with the [rendezvous API](#rendezvous).
 
-Requests are limited per user when the request is authenticated, otherwise per client IP address. This also limits the number of sessions that a single user or client can hold at once.
+Requests are limited per user when the request is authenticated, otherwise, including for guests, per client IP address. This also limits the number of sessions that a single user or client can hold at once.
 
 _Added in Synapse 1.x.y. Previously configured with `experimental_features.msc4388_rc_create`, which is deprecated._
 

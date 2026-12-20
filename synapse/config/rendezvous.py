@@ -84,10 +84,11 @@ class RendezvousConfig(Config):
             "enabled", False
         )
 
-        # The rendezvous API is only of use for signing in with a QR code, which
-        # requires the OAuth 2.0 API provided by MAS. It is enabled by default
-        # when MAS is, allowing either a signed in device or a new device to
-        # display the QR code.
+        # The rendezvous API does not itself depend on MAS, so can be enabled
+        # without it. However, its only use at present is signing in with a QR
+        # code, which needs the OAuth 2.0 API provided by MAS, so it is only
+        # enabled by default when MAS is: in `open` mode, allowing either a
+        # signed in device or a new device to display the QR code.
         mode, mode_path = get_option("mode", "open" if mas_enabled else "off")
         # YAML parses an unquoted `off` as the boolean `False`, so accept that
         # as meaning "off".
@@ -100,12 +101,6 @@ class RendezvousConfig(Config):
             )
         self.enabled: bool = mode != "off"
         self.requires_authentication: bool = mode == "authenticated"
-
-        if self.enabled and not mas_enabled:
-            raise ConfigError(
-                "The rendezvous API requires matrix_authentication_service to be enabled",
-                mode_path,
-            )
 
         # How long a rendezvous session lasts before it expires. MSC4388
         # recommends at least 2 minutes for usability, to allow the user time to

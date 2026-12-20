@@ -23,7 +23,7 @@ from twisted.internet.testing import MemoryReactor
 
 from synapse.api.auth.mas import MasDelegatedAuth
 from synapse.rest import admin
-from synapse.rest.client import login, rendezvous
+from synapse.rest.client import login, register, rendezvous
 from synapse.server import HomeServer
 from synapse.types import JsonDict, UserID
 from synapse.util.clock import Clock
@@ -83,6 +83,196 @@ class RendezvousDefaultModeTestCase(unittest.HomeserverTestCase):
 
         channel = self.make_request(
             "POST", endpoint, {"data": "foo=bar"}, access_token=None
+        )
+        self.assertEqual(channel.code, 200)
+
+
+class RendezvousWithoutMasTestCase(unittest.HomeserverTestCase):
+    """
+    Test that the MSC4388 rendezvous endpoints can be enabled without MAS, in
+    which case access tokens issued by Synapse are used to authenticate.
+    """
+
+    servlets = [
+        admin.register_servlets,
+        login.register_servlets,
+        register.register_servlets,
+        rendezvous.register_servlets,
+    ]
+
+    def register_guest(self) -> str:
+        """Register a guest, returning their access token."""
+        channel = self.make_request("POST", "/register?kind=guest", {})
+        self.assertEqual(channel.code, 200)
+        return channel.json_body["access_token"]
+
+    @override_config({"rendezvous": {"mode": "open"}})
+    def test_open(self) -> None:
+        channel = self.make_request("GET", STABLE_ENDPOINT, {}, access_token=None)
+        self.assertEqual(channel.code, 200)
+        self.assertTrue(channel.json_body["create_available"])
+
+        channel = self.make_request(
+            "POST", STABLE_ENDPOINT, {"data": "foo=bar"}, access_token=None
+        )
+        self.assertEqual(channel.code, 200)
+
+    @override_config({"rendezvous": {"mode": "authenticated"}})
+    def test_authenticated(self) -> None:
+        self.register_user("alice", "password")
+        alice_token = self.login("alice", "password")
+
+        # Without an access token we are told that we can't create a session
+        channel = self.make_request("GET", STABLE_ENDPOINT, {}, access_token=None)
+        self.assertEqual(channel.code, 200)
+        self.assertIs(channel.json_body["create_available"], False)
+
+        channel = self.make_request(
+            "POST", STABLE_ENDPOINT, {"data": "foo=bar"}, access_token=None
+        )
+        self.assertEqual(channel.code, 403)
+        self.assertEqual(channel.json_body["errcode"], "M_FORBIDDEN")
+
+        # An invalid access token is an error, rather than being treated as
+        # unauthenticated
+        channel = self.make_request(
+            "GET", STABLE_ENDPOINT, {}, access_token="invalid_token"
+        )
+        self.assertEqual(channel.code, 401)
+        self.assertEqual(channel.json_body["errcode"], "M_UNKNOWN_TOKEN")
+
+        # With an access token we can create a session
+        channel = self.make_request(
+            "GET", STABLE_ENDPOINT, {}, access_token=alice_token
+        )
+        self.assertEqual(channel.code, 200)
+        self.assertTrue(channel.json_body["create_available"])
+
+        channel = self.make_request(
+            "POST", STABLE_ENDPOINT, {"data": "foo=bar"}, access_token=alice_token
+        )
+        self.assertEqual(channel.code, 200)
+        rendezvous_id = channel.json_body["id"]
+
+        # The other device can use the session without authentication
+        channel = self.make_request(
+            "GET", f"{STABLE_ENDPOINT}/{rendezvous_id}", access_token=None
+        )
+        self.assertEqual(channel.code, 200)
+        self.assertEqual(channel.json_body["data"], "foo=bar")
+
+    @override_config({"allow_guest_access": True, "rendezvous": {"mode": "open"}})
+    def test_guest_open(self) -> None:
+        """
+        Test that a guest can create a session when authentication is not
+        required.
+        """
+        guest_token = self.register_guest()
+
+        channel = self.make_request(
+            "GET", STABLE_ENDPOINT, {}, access_token=guest_token
+        )
+        self.assertEqual(channel.code, 200)
+        self.assertTrue(channel.json_body["create_available"])
+
+        channel = self.make_request(
+            "POST", STABLE_ENDPOINT, {"data": "foo=bar"}, access_token=guest_token
+        )
+        self.assertEqual(channel.code, 200)
+
+    @override_config(
+        {"allow_guest_access": True, "rendezvous": {"mode": "authenticated"}}
+    )
+    def test_guest_authenticated(self) -> None:
+        """
+        Test that a guest is treated as unauthenticated, so cannot create a
+        session when authentication is required, and is told so by discovery
+        rather than by an error.
+        """
+        guest_token = self.register_guest()
+
+        channel = self.make_request(
+            "GET", STABLE_ENDPOINT, {}, access_token=guest_token
+        )
+        self.assertEqual(channel.code, 200)
+        self.assertIs(channel.json_body["create_available"], False)
+
+        channel = self.make_request(
+            "POST", STABLE_ENDPOINT, {"data": "foo=bar"}, access_token=guest_token
+        )
+        self.assertEqual(channel.code, 403)
+        self.assertEqual(channel.json_body["errcode"], "M_FORBIDDEN")
+
+    @override_config(
+        {
+            "allow_guest_access": True,
+            "rendezvous": {"mode": "open", "max_unauthenticated_sessions": 1},
+        }
+    )
+    def test_guest_capacity(self) -> None:
+        """
+        Test that sessions created by guests count towards the limit on
+        unauthenticated sessions.
+        """
+        guest_token = self.register_guest()
+        self.register_user("alice", "password")
+        alice_token = self.login("alice", "password")
+
+        channel = self.make_request(
+            "POST", STABLE_ENDPOINT, {"data": "foo=bar"}, access_token=guest_token
+        )
+        self.assertEqual(channel.code, 200)
+
+        # The guest's session used up the capacity, for guests and for
+        # requesters without an access token alike
+        for access_token in (guest_token, None):
+            channel = self.make_request(
+                "POST", STABLE_ENDPOINT, {"data": "foo=bar"}, access_token=access_token
+            )
+            self.assertEqual(channel.code, 429, access_token)
+            self.assertEqual(channel.json_body["errcode"], "M_LIMIT_EXCEEDED")
+
+        # Authenticated users are not subject to the limit
+        channel = self.make_request(
+            "POST", STABLE_ENDPOINT, {"data": "foo=bar"}, access_token=alice_token
+        )
+        self.assertEqual(channel.code, 200)
+
+    @override_config(
+        {
+            "allow_guest_access": True,
+            "rendezvous": {"mode": "open"},
+            "rc_rendezvous_create": {"per_second": 0.1, "burst_count": 1},
+        }
+    )
+    def test_guest_create_ratelimited_by_ip(self) -> None:
+        """
+        Test that creating a session as a guest is ratelimited by client IP
+        address, as for a requester without an access token, rather than per
+        user.
+        """
+        first_guest_token = self.register_guest()
+        second_guest_token = self.register_guest()
+        self.register_user("alice", "password")
+        alice_token = self.login("alice", "password")
+
+        channel = self.make_request(
+            "POST", STABLE_ENDPOINT, {"data": "foo=bar"}, access_token=first_guest_token
+        )
+        self.assertEqual(channel.code, 200)
+
+        # Another guest, or a requester without an access token, from the same
+        # IP address shares the limit
+        for access_token in (second_guest_token, None):
+            channel = self.make_request(
+                "POST", STABLE_ENDPOINT, {"data": "foo=bar"}, access_token=access_token
+            )
+            self.assertEqual(channel.code, 429, access_token)
+            self.assertEqual(channel.json_body["errcode"], "M_LIMIT_EXCEEDED")
+
+        # An authenticated user from the same IP address has their own limit
+        channel = self.make_request(
+            "POST", STABLE_ENDPOINT, {"data": "foo=bar"}, access_token=alice_token
         )
         self.assertEqual(channel.code, 200)
 

@@ -103,7 +103,8 @@ class CreateRendezvousServlet(RestServlet):
         self._requests_ratelimiter = requests_ratelimiter
 
     async def _get_requester(self, request: SynapseRequest) -> Requester | None:
-        """Get the requester, or None if no access token was supplied.
+        """Get the requester, or None if the request is to be treated as
+        unauthenticated: no access token was supplied, or it is that of a guest.
 
         An access token which is supplied must be valid, even if authentication
         is not required: the MSC requires that an invalid or expired token gets
@@ -111,9 +112,17 @@ class CreateRendezvousServlet(RestServlet):
         unauthenticated, so that the client can tell that its token needs
         refreshing rather than that server policy does not permit it to create
         a session.
+
+        Anyone can become a guest, so a guest is treated in the same way as a
+        requester without an access token: they can only create a session if
+        authentication is not required, and are subject to the limits on
+        unauthenticated sessions.
         """
         # This will raise if the token is invalid or needs a refresh
-        return await self.auth.get_optional_user_by_req(request)
+        requester = await self.auth.get_optional_user_by_req(request, allow_guest=True)
+        if requester is not None and requester.is_guest:
+            return None
+        return requester
 
     def _can_create(self, requester: Requester | None) -> bool:
         """Whether server policy permits the requester to create a session."""

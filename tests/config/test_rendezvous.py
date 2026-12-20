@@ -70,14 +70,14 @@ class RendezvousConfigTestCase(unittest.TestCase):
         with self.assertRaises(ConfigError):
             _read_config(MAS_CONFIG | {"rendezvous": {"mode": "sometimes"}})
 
-    @parameterized.expand([["authenticated"], ["open"]])
-    def test_enabled_requires_mas(self, mode: str) -> None:
+    @parameterized.expand([["authenticated", True], ["open", False]])
+    def test_enabled_without_mas(self, mode: str, expected_requires_auth: bool) -> None:
         """
-        Test that explicitly enabling the rendezvous API without MAS is an
-        error.
+        Test that the rendezvous API can be explicitly enabled without MAS.
         """
-        with self.assertRaises(ConfigError):
-            _read_config({"rendezvous": {"mode": mode}})
+        config = _read_config({"rendezvous": {"mode": mode}})
+        self.assertTrue(config.enabled)
+        self.assertEqual(config.requires_authentication, expected_requires_auth)
 
     def test_off_without_mas(self) -> None:
         config = _read_config({"rendezvous": {"mode": "off"}})

@@ -787,8 +787,10 @@ properties:
       clients which don't yet support the stable endpoint.
 
 
-      The rendezvous API requires the [MAS integration](#matrix_authentication_service)
-      to be enabled.
+      Signing in with a QR code also requires the
+      [MAS integration](#matrix_authentication_service), so the rendezvous API
+      is only enabled by default when that is. It can be enabled without it by
+      setting `mode`.
 
 
       Rendezvous sessions are held in memory by the main process, so requests
@@ -817,7 +819,8 @@ properties:
 
           * `authenticated`: only users of this homeserver can create a
           rendezvous session. This allows a signed in device to display a QR
-          code which a new device scans to sign in.
+          code which a new device scans to sign in. Guests are treated as
+          unauthenticated, so cannot create a session.
 
 
           * `open`: anyone can create a rendezvous session, without
@@ -841,9 +844,9 @@ properties:
         type: integer
         description: >-
           The maximum number of rendezvous sessions created without
-          authentication which can be live at once. New sessions are refused
-          while at this limit. Each session uses up to around 32KiB of memory.
-          This only applies when `mode` is `open`.
+          authentication, or by guests, which can be live at once. New such
+          sessions are refused while at this limit. Each session uses up to
+          around 32KiB of memory. This only applies when `mode` is `open`.
         default: 1000
         examples:
           - 10000
@@ -2488,8 +2491,8 @@ properties:
 
 
       Requests are limited per user when the request is authenticated,
-      otherwise per client IP address. This also limits the number of sessions
-      that a single user or client can hold at once.
+      otherwise, including for guests, per client IP address. This also limits
+      the number of sessions that a single user or client can hold at once.
 
 
       _Added in Synapse 1.x.y. Previously configured with
