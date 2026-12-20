@@ -85,6 +85,47 @@ class RendezvousConfigTestCase(unittest.TestCase):
 
     @parameterized.expand(
         [
+            ["stable", "rendezvous:\n  mode: off\n"],
+            ["experimental", "experimental_features:\n  msc4388_mode: off\n"],
+        ]
+    )
+    def test_unquoted_off(self, test_description: str, config_yaml: str) -> None:
+        """
+        Test that an unquoted `off` in the YAML config, which is parsed as the
+        boolean `False`, disables the rendezvous API.
+        """
+        config = _read_config(MAS_CONFIG | yaml.safe_load(config_yaml))
+        self.assertFalse(config.enabled)
+
+    def test_unquoted_on_is_invalid(self) -> None:
+        """
+        Test that an unquoted `on`, which is parsed as the boolean `True`, is
+        rejected as it does not say which mode to use.
+        """
+        with self.assertRaises(ConfigError):
+            _read_config(MAS_CONFIG | yaml.safe_load("rendezvous:\n  mode: on\n"))
+
+    def test_empty_section(self) -> None:
+        """
+        Test that an empty `rendezvous` section uses the defaults.
+        """
+        config = _read_config(MAS_CONFIG | yaml.safe_load("rendezvous:\n"))
+        self.assertTrue(config.enabled)
+        self.assertFalse(config.requires_authentication)
+
+    @parameterized.expand(
+        [["off", "off"], ["false", "false"], ["true", "true"], ["list", "[]"]]
+    )
+    def test_section_not_a_dictionary(self, test_description: str, value: str) -> None:
+        """
+        Test that a `rendezvous` section which is not a dictionary is rejected,
+        rather than being ignored and leaving the API enabled.
+        """
+        with self.assertRaises(ConfigError):
+            _read_config(MAS_CONFIG | yaml.safe_load(f"rendezvous: {value}\n"))
+
+    @parameterized.expand(
+        [
             ["default", None, 2 * 60 * 1000],
             ["minimum", "2m", 2 * 60 * 1000],
             ["maximum", "5m", 5 * 60 * 1000],

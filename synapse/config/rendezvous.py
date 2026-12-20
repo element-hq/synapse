@@ -40,7 +40,13 @@ class RendezvousConfig(Config):
     section = "rendezvous"
 
     def read_config(self, config: JsonDict, **kwargs: Any) -> None:
-        rendezvous = config.get("rendezvous") or {}
+        # Only an absent or empty section falls back to the defaults. Any other
+        # non-dictionary value is rejected, rather than being ignored: someone
+        # writing `rendezvous: false` expects it to disable the API, which
+        # would otherwise be left enabled when MAS is.
+        rendezvous = config.get("rendezvous")
+        if rendezvous is None:
+            rendezvous = {}
         if not isinstance(rendezvous, dict):
             raise ConfigError("rendezvous must be a dictionary", ("rendezvous",))
 
@@ -83,6 +89,10 @@ class RendezvousConfig(Config):
         # when MAS is, allowing either a signed in device or a new device to
         # display the QR code.
         mode, mode_path = get_option("mode", "open" if mas_enabled else "off")
+        # YAML parses an unquoted `off` as the boolean `False`, so accept that
+        # as meaning "off".
+        if mode is False:
+            mode = "off"
         if mode not in ("off", "open", "authenticated"):
             raise ConfigError(
                 "rendezvous.mode must be one of 'off', 'open' or 'authenticated'",
