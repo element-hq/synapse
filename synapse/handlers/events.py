@@ -199,11 +199,11 @@ class EventHandler:
         )
 
         if not filtered:
-            if self.msc4406_enabled:
+            if self.msc4406_enabled and is_user_in_room:
                 ignore_list = await self._storage_controllers.main.ignored_users(
                     user.to_string()
                 )
-                if event.sender in ignore_list and is_user_in_room:
+                if event.sender in ignore_list:
                     raise SynapseError(
                         404,
                         "The sender of this event is ignored.",
