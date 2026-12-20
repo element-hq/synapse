@@ -37,6 +37,7 @@ from typing import (
 
 import attr
 from prometheus_client import Counter, Histogram
+from pydantic import ValidationError
 from signedjson.key import decode_verify_key_bytes
 from signedjson.sign import verify_signed_json
 from typing_extensions import assert_never
@@ -80,7 +81,6 @@ from synapse.federation.federation_base import (
 from synapse.federation.federation_client import InvalidResponseError
 from synapse.handlers.pagination import PURGE_PAGINATION_LOCK_NAME
 from synapse.handlers.worker_lock import INBOUND_EVENT_HANDLING_LOCK_NAME
-from synapse.http.servlet import assert_params_in_dict
 from synapse.logging.context import nested_logging_context
 from synapse.logging.opentracing import SynapseTags, set_tag, tag_args, trace
 from synapse.metrics import SERVER_NAME_LABEL
@@ -91,6 +91,7 @@ from synapse.types import JsonDict, StrCollection, get_domain_from_id
 from synapse.types.state import StateFilter
 from synapse.util.async_helpers import Linearizer, concurrently_execute
 from synapse.util.duration import Duration
+from synapse.util.events import ExchangeThirdPartyInviteEvent
 from synapse.util.retryutils import NotRetryingDestination
 from synapse.visibility import filter_events_for_server
 
@@ -1645,12 +1646,7 @@ class FederationHandler:
         event.internal_metadata.out_of_band_membership = True
 
         event.signatures.update(
-            compute_event_signature(
-                room_version,
-                event.get_pdu_json(),
-                self.hs.hostname,
-                self.hs.signing_key,
-            )
+            compute_event_signature(event, self.hs.hostname, self.hs.signing_key)
         )
 
         context = EventContext.for_outlier(self._storage_controllers)
@@ -1716,13 +1712,6 @@ class FederationHandler:
 
         logger.debug("Got response to make_%s: %s", membership, event)
 
-        # We should assert some things.
-        # FIXME: Do this in a nicer way
-        assert event.type == EventTypes.Member
-        assert event.sender == user_id
-        assert event.state_key == user_id
-        assert event.room_id == room_id
-        assert event.content.get("membership") == membership
         return origin, event, room_version
 
     async def on_make_leave_request(
@@ -2141,7 +2130,7 @@ class FederationHandler:
                 raise SynapseError(502, "Failed to forward third party invite")
 
     async def on_exchange_third_party_invite_request(
-        self, event_dict: JsonDict
+        self, origin: str, room_id: str, event_dict: JsonDict
     ) -> None:
         """Handle an exchange_third_party_invite request from a remote server
 
@@ -2149,16 +2138,54 @@ class FederationHandler:
         into a normal m.room.member invite.
 
         Args:
+            origin: The (verified) server name of the requesting server.
+            room_id: The room ID for the invite.
             event_dict: Dictionary containing the event body.
-
         """
-        assert_params_in_dict(event_dict, ["room_id"])
-        room_version_obj = await self.store.get_room_version(event_dict["room_id"])
+        try:
+            invite = ExchangeThirdPartyInviteEvent.model_validate(event_dict)
+        except ValidationError as e:
+            logger.warning(
+                "Rejecting exchange_third_party_invite request from %s: %s",
+                origin,
+                e,
+            )
+            raise SynapseError(
+                HTTPStatus.BAD_REQUEST,
+                "Only third-party m.room.member invites can be exchanged",
+                Codes.INVALID_PARAM,
+            ) from e
+
+        if not (
+            invite.room_id == room_id
+            and invite.content.third_party_invite.signed.mxid == invite.state_key
+            and get_domain_from_id(invite.state_key) == origin
+        ):
+            logger.warning(
+                "Rejecting exchange_third_party_invite request from %s: invite for %s"
+                " in %s doesn't match the request for room %s",
+                origin,
+                invite.state_key,
+                invite.room_id,
+                room_id,
+            )
+            raise SynapseError(
+                HTTPStatus.BAD_REQUEST,
+                "Only third-party m.room.member invites can be exchanged",
+                Codes.INVALID_PARAM,
+            )
+
+        room_version_obj = await self.store.get_room_version(room_id)
+
+        # Reconstruct the event dict from the validated model only so untrusted
+        # fields (e.g. origin_server_ts, unsigned, redacts, sticky, or extra
+        # content keys) cannot be smuggled into the locally signed event.
+        validated_event_dict: JsonDict = invite.model_dump()
 
         # NB: event_dict has a particular specced format we might need to fudge
         # if we change event formats too much.
         builder = self.event_builder_factory.for_room_version(
-            room_version_obj, event_dict
+            room_version_obj, validated_event_dict
         )
 
         # Try several times, it could fail with PartialStateConflictError
@@ -2176,7 +2203,7 @@ class FederationHandler:
                     event,
                     unpersisted_context,
                 ) = await self.add_display_name_to_third_party_invite(
-                    room_version_obj, event_dict, event, unpersisted_context
+                    room_version_obj, validated_event_dict, event, unpersisted_context
                 )
 
                 context = await unpersisted_context.persist(event)

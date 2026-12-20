@@ -63,6 +63,7 @@ from synapse.types import (
     RoomAlias,
     RoomID,
     StateMap,
+    StrCollection,
     UserID,
     create_requester,
     get_domain_from_id,
@@ -991,6 +992,42 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
 
         is_host_in_room = await self._is_host_in_room(partial_state_before_join)
 
+        if (
+            effective_membership_state == Membership.LEAVE
+            and is_host_in_room
+            # Only for users leaving themselves, not kicks.
+            and requester.user == target
+        ):
+            # The user may be rejecting an out-of-band invite (one we received over
+            # federation `/invite`) to a room we are in. The OOB invite may be
+            # unauthorised as we can't apply auth checks to it.
+            #
+            # In that case, reject the invite the same way we would if we weren't
+            # in the room: ask the inviting server to make the leave event.
+            #
+            # This must run before the duplicate membership check below. If the
+            # user previously left the room, the new leave would match that earlier
+            # leave event, and we would return it without rejecting the invite,
+            # leading to a stuck invite.
+            oob_invite = await self._get_out_of_band_invite(target.to_string(), room_id)
+            if oob_invite is not None and not await self._can_leave_with_room_event(
+                target.to_string(),
+                room_id,
+                partial_state_before_join,
+                latest_event_ids,
+                oob_invite,
+            ):
+                logger.info(
+                    "%s rejects out-of-band invite %s to %s from %s out of band, as the room state doesn't let them leave",
+                    target,
+                    oob_invite.event_id,
+                    room_id,
+                    oob_invite.sender,
+                )
+                return await self.remote_reject_invite(
+                    oob_invite.event_id, txn_id, requester, content
+                )
+
         # if we are not in the room, we won't have the current state
         if is_host_in_room:
             # TODO: Refactor into dictionary of explicitly allowed transitions
@@ -1278,6 +1315,86 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
             origin_server_ts=origin_server_ts,
             prev_state_events=prev_state_events,
             delay_id=delay_id,
+        )
+
+    async def _get_out_of_band_invite(
+        self, user_id: str, room_id: str
+    ) -> EventBase | None:
+        """Get the user's out-of-band invite to the room, if their current membership
+        is one.
+
+        An out-of-band invite is one we received over federation `/invite` rather than
+        through the room DAG. It hasn't been checked against the room state, so it may
+        not be authorised: a remote server can send us an invite for any room,
+        including rooms it is not in.
+
+        Args:
+            user_id: the local user.
+            room_id: the room ID.
+
+        Returns:
+            The out-of-band invite, or None if the user's current membership isn't one.
+        """
+        (
+            membership,
+            member_event_id,
+        ) = await self.store.get_local_current_membership_for_user_in_room(
+            user_id, room_id
+        )
+        if membership != Membership.INVITE or member_event_id is None:
+            return None
+
+        invite = await self.store.get_event(member_event_id, allow_none=True)
+        if invite is None or not invite.internal_metadata.is_out_of_band_membership():
+            return None
+
+        return invite
+
+    async def _can_leave_with_room_event(
+        self,
+        user_id: str,
+        room_id: str,
+        state_ids: StateMap[str],
+        prev_event_ids: StrCollection,
+        oob_invite: EventBase,
+    ) -> bool:
+        """Check whether a leave event sent by the user into the room, built on
+        `prev_event_ids`, would pass the auth rules.
+
+        This mirrors how `EventBuilder.build` picks the auth events for the leave: the
+        user's membership from the room state, plus their out-of-band invite if the room
+        state allows it. Keep the two in sync.
+
+        Must only be called when this server is in the room: otherwise `state_ids`
+        isn't the room state.
+
+        Args:
+            user_id: the local user.
+            room_id: the room ID.
+            state_ids: the room state after `prev_event_ids`.
+            prev_event_ids: the prev events of the user's leave event.
+            oob_invite: the user's out-of-band invite to the room.
+
+        Returns:
+            True if the leave would pass the auth rules.
+        """
+        state_member_event_id = state_ids.get((EventTypes.Member, user_id))
+        if state_member_event_id is not None:
+            state_member_event = await self.store.get_event(
+                state_member_event_id, allow_none=True
+            )
+            if state_member_event is not None and state_member_event.membership in (
+                Membership.JOIN,
+                Membership.INVITE,
+                Membership.KNOCK,
+            ):
+                return True  # Valid transition to leave
+
+        # Otherwise, the leave passes only if the out-of-band invite is allowed by the
+        # room state, since then `EventBuilder.build` adds it to the auth events. This
+        # needs the state after `prev_event_ids`, so do the cheap check above first.
+        return await self.event_auth_handler.is_membership_allowed_by_state(
+            oob_invite.event_id, room_id, prev_event_ids
         )
 
     async def check_for_any_membership_in_room(
