@@ -399,6 +399,44 @@ $HTTP["url"] =~ "^/\.well-known/matrix/(client|server)\.json$" {
 ```
 
 
+## Post-quantum key exchange
+
+TLS connections can use a hybrid post-quantum key exchange, `X25519MLKEM768`,
+which protects recorded traffic from being decrypted later by a quantum
+computer ("harvest now, decrypt later"). Most Matrix clients and servers built
+on current TLS libraries already offer it, so it is up to your reverse proxy to
+accept it.
+
+nginx, HAProxy and Apache enable it by default when linked against OpenSSL 3.5
+or later; Caddy has enabled it by default since v2.10. However, if your
+configuration sets an explicit list of key exchange groups (as many hardening
+guides recommend), that list replaces the defaults and post-quantum key exchange
+is silently disabled. Either remove the setting, or put `X25519MLKEM768` first:
+
+| Proxy   | Setting |
+| ------- | ------- |
+| nginx   | `ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1:secp384r1;` |
+| HAProxy | `ssl-default-bind-curves X25519MLKEM768:X25519:P-256:P-384` (in `global`), or `curves` on a `bind` line |
+| Apache  | `SSLOpenSSLConfCmd Groups X25519MLKEM768:X25519:prime256v1:secp384r1` |
+| Caddy   | `curves x25519mlkem768 x25519 secp256r1 secp384r1` (in the `tls` block) |
+
+Clients that do not support it still connect using the other groups in the
+list.
+
+To check, use OpenSSL 3.5 or later to connect while offering only the
+post-quantum group, on both the client and the federation port:
+
+```sh
+openssl s_client -connect matrix.example.com:443 -groups X25519MLKEM768 -brief </dev/null
+openssl s_client -connect example.com:8448 -groups X25519MLKEM768 -brief </dev/null
+```
+
+The output contains `Negotiated TLS1.3 group: X25519MLKEM768` if it is
+supported, and a handshake failure if it is not.
+
+Synapse's own TLS listeners offer it from Synapse 1.165.0 when Synapse uses
+OpenSSL 3.5 or later.
+
 ## Health check endpoint
 
 Synapse exposes a health check endpoint for use by reverse proxies.
