@@ -238,10 +238,8 @@ impl ConnectorInner {
             .await
             .inspect_err(|error| failed(error))
             .map_err(ConnectFailure::Connect)?;
-        // A TLS failure is returned without a `ConnectFailed` notice, which is
-        // only for a server that can't be reached. The Twisted client logs the
-        // same: its connect succeeds once TCP does, before the handshake, so a
-        // TLS failure never gets its "Failed to connect" line.
+        // The server has accepted the connection, so a TLS failure isn't recorded
+        // as `ConnectFailed`. The caller still gets it, as the attempt's error.
         let stream = self
             .tls
             .handshake(io, &host)
