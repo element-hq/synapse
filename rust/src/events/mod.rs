@@ -1088,10 +1088,7 @@ mod tests {
                 expected_auth_ids
             );
             let auth_ids_again = event.auth_event_ids(py).unwrap();
-            assert_ne!(
-                auth_ids.as_any().as_ptr(),
-                auth_ids_again.as_any().as_ptr()
-            );
+            assert_ne!(auth_ids.as_any().as_ptr(), auth_ids_again.as_any().as_ptr());
 
             auth_ids
                 .as_any()
