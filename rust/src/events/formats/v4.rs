@@ -27,7 +27,7 @@
 //! [`EventFormatV4::room_id`] and [`EventFormatV4::auth_event_ids`]
 //! expose the derived values to callers.
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use anyhow::{bail, ensure, Error};
 use serde::{Deserialize, Serialize};
@@ -70,12 +70,15 @@ impl EventFormatV4 {
         get_room_id_for_optional_room_id(self.room_id.as_ref_opt(), event_id, common_fields)
     }
 
-    pub fn auth_event_ids(&self, common_fields: &EventCommonFields) -> Result<Vec<String>, Error> {
+    pub fn auth_event_ids(
+        &self,
+        common_fields: &EventCommonFields,
+    ) -> Result<Cow<'_, [String]>, Error> {
         let is_create = common_fields.type_state_key_tuple() == Some((M_ROOM_CREATE, ""));
 
         if is_create {
             // The create event itself has no implicit auth events.
-            return Ok(self.auth_events.clone());
+            return Ok(Cow::Borrowed(self.auth_events.as_slice()));
         }
 
         // For non-create events, the create event is implicitly part of
@@ -97,7 +100,7 @@ impl EventFormatV4 {
 
         let mut auth_events = self.auth_events.clone();
         auth_events.push(create_event_id);
-        Ok(auth_events)
+        Ok(Cow::Owned(auth_events))
     }
 }
 

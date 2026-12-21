@@ -54,7 +54,7 @@ impl EventFormatV2V3 {
         Ok(())
     }
 
-    pub fn auth_event_ids(&self) -> Vec<String> {
-        self.auth_events.clone()
+    pub fn auth_event_ids(&self) -> &[String] {
+        &self.auth_events
     }
 }
