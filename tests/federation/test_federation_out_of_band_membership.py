@@ -24,7 +24,7 @@ import logging
 import time
 import urllib.parse
 from http import HTTPStatus
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Literal, TypeVar
 from unittest.mock import AsyncMock, Mock, patch
 
 import attr
@@ -36,7 +36,7 @@ from synapse.api.constants import EventContentFields, EventTypes, Membership
 from synapse.api.errors import HttpResponseException
 from synapse.api.room_versions import RoomVersion, RoomVersions
 from synapse.events import EventBase, make_event_from_dict
-from synapse.events.snapshot import EventContext
+from synapse.events.snapshot import EventContext, UnpersistedEventContextBase
 from synapse.events.utils import strip_event
 from synapse.federation.transport.client import SendJoinResponse
 from synapse.http.matrixfederationclient import (
@@ -477,17 +477,35 @@ class OutOfBandMembershipTests(unittest.FederatingHomeserverTestCase):
 
     @parameterized.expand(
         [
-            ("accept invite", Membership.JOIN, False),
-            ("reject invite", Membership.LEAVE, False),
-            ("accept invite (cold state group cache)", Membership.JOIN, True),
-            ("reject invite (cold state group cache)", Membership.LEAVE, True),
+            ("accept invite", Membership.JOIN, None),
+            ("reject invite", Membership.LEAVE, None),
+            (
+                "accept invite (cold state group cache in federation sender)",
+                Membership.JOIN,
+                "federation sender",
+            ),
+            (
+                "reject invite (cold state group cache in federation sender)",
+                Membership.LEAVE,
+                "federation sender",
+            ),
+            (
+                "accept invite (cold state group cache in event creator)",
+                Membership.JOIN,
+                "event creator",
+            ),
+            (
+                "reject invite (cold state group cache in event creator)",
+                Membership.LEAVE,
+                "event creator",
+            ),
         ]
     )
     def test_can_x_from_out_of_band_invite_after_we_are_already_participating_in_the_room(
         self,
         _test_description: str,
         membership_action: str,
-        cold_state_group_cache: bool,
+        cold_state_group_cache_in: Literal["federation sender", "event creator"] | None,
     ) -> None:
         """
         Test to make sure that we can do either a) join the room (accept the invite) or
@@ -501,13 +519,12 @@ class OutOfBandMembershipTests(unittest.FederatingHomeserverTestCase):
         Previously, we would mistakenly throw an error saying the user wasn't in the
         room when they tried to join or reject the invite.
 
-        With `cold_state_group_cache`, we also make sure that the new membership is
-        sent to the remote server when the federation sender doesn't have the state
-        groups of the event's prev events cached (as is usually the case when it runs
-        on its own worker). The out-of-band invite is one of the prev events of the
-        new membership, and has no state group as it is still an outlier, so the
-        federation sender can't work out which servers are in the room from the state
-        at the prev events alone.
+        With `cold_state_group_cache_in`, we also make sure that the new membership
+        is created and sent to the remote server when the state groups of its prev
+        events are not cached, as is usually the case when the federation sender runs
+        on its own worker. The out-of-band invite is one of the prev events of the new
+        membership, and has no state group as it is still an outlier, so the state
+        before the membership has to come from the other prev events.
         """
         remote_room_join_result = self._invite_local_user_to_remote_room_and_join()
         remote_room_id = remote_room_join_result.remote_room_id
@@ -631,12 +648,27 @@ class OutOfBandMembershipTests(unittest.FederatingHomeserverTestCase):
         original_notify_new_events = federation_sender.notify_new_events
 
         def notify_new_events(max_token: RoomStreamToken) -> None:
-            if cold_state_group_cache:
+            if cold_state_group_cache_in == "federation sender":
                 self.store._get_state_group_for_event.invalidate_all()
             original_notify_new_events(max_token)
 
-        with patch.object(
-            federation_sender, "notify_new_events", side_effect=notify_new_events
+        state_handler = self.hs.get_state_handler()
+        original_calculate_context_info = state_handler.calculate_context_info
+
+        async def calculate_context_info(
+            *args: Any, **kwargs: Any
+        ) -> UnpersistedEventContextBase:
+            if cold_state_group_cache_in == "event creator":
+                self.store._get_state_group_for_event.invalidate_all()
+            return await original_calculate_context_info(*args, **kwargs)
+
+        with (
+            patch.object(
+                federation_sender, "notify_new_events", side_effect=notify_new_events
+            ),
+            patch.object(
+                state_handler, "calculate_context_info", new=calculate_context_info
+            ),
         ):
             if membership_action == Membership.JOIN:
                 # User2 joins the room
@@ -693,6 +725,19 @@ class OutOfBandMembershipTests(unittest.FederatingHomeserverTestCase):
             {expected_pdu_event_id},
             exact=True,
             message="Expected to find the event ID of the user2 membership to be sent from hs1 over federation to hs2",
+        )
+
+        # Make sure that the state at the new membership was built on the room's
+        # state, not just on the out-of-band invite
+        state_ids_at_membership = self.get_success(
+            self.hs.get_storage_controllers().state.get_state_ids_for_event(
+                expected_pdu_event_id
+            )
+        )
+        self.assertIn((EventTypes.Create, ""), state_ids_at_membership)
+        self.assertEqual(
+            state_ids_at_membership.get((EventTypes.Member, local_user2_id)),
+            expected_pdu_event_id,
         )
 
 
