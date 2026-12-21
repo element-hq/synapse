@@ -163,17 +163,11 @@ where
     }
 }
 
-fn write_canonical_bytes<W: Write>(
-    writer: &mut W,
-    bytes: &[u8],
-) -> Result<(), serde_json::Error> {
+fn write_canonical_bytes<W: Write>(writer: &mut W, bytes: &[u8]) -> Result<(), serde_json::Error> {
     writer.write_all(bytes).map_err(serde_json::Error::io)
 }
 
-fn write_canonical_string<W: Write>(
-    writer: &mut W,
-    value: &str,
-) -> Result<(), serde_json::Error> {
+fn write_canonical_string<W: Write>(writer: &mut W, value: &str) -> Result<(), serde_json::Error> {
     let mut serializer = Serializer::with_formatter(writer, CanonicalFormatter);
     serde::Serializer::serialize_str(&mut serializer, value)
 }
