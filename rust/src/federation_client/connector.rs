@@ -238,8 +238,6 @@ impl ConnectorInner {
             .await
             .inspect_err(|error| failed(error))
             .map_err(ConnectFailure::Connect)?;
-        // The server has accepted the connection, so a TLS failure isn't recorded
-        // as `ConnectFailed`. The caller still gets it, as the attempt's error.
         let stream = self
             .tls
             .handshake(io, &host)
