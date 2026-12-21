@@ -12,7 +12,7 @@
  * <https://www.gnu.org/licenses/agpl-3.0.html>.
  */
 
-//! One attempt at a signed federation request.
+//! Signs federation requests and sends them, without retrying.
 
 use std::{sync::Arc, time::Duration};
 
@@ -33,18 +33,23 @@ use crate::federation_client::{
     signing::{RequestSigner, SigningInput},
 };
 
+/// A federation request to sign and send.
 pub struct AttemptRequest {
     pub method: Method,
     pub destination: ServerName,
     pub path_and_query: PathAndQuery,
-    /// Canonical JSON, signed as sent.
+    /// Must be canonical JSON, the form in which the receiving server checks
+    /// the signature.
     pub body: Option<Bytes>,
-    /// Sent in this order, after `Content-Length` and before `Authorization`.
-    /// None of the headers this module sets.
+    /// Additional headers, such as `Content-Type`, sent in this order. Must not
+    /// include `Authorization`, `Content-Length` or `Host`, which
+    /// [`Client::attempt`] sets. A `User-Agent` here replaces the client's own.
     pub headers: Vec<(HeaderName, HeaderValue)>,
     pub timeout: Duration,
 }
 
+/// Sends signed federation requests from one homeserver, reusing connections
+/// between them.
 pub struct Client {
     signer: Arc<RequestSigner>,
     engine: Engine,
@@ -67,6 +72,10 @@ impl Client {
         }
     }
 
+    /// Signs `request`, sends it once and reads the whole response. An IP literal
+    /// that the IP policy blocks is refused without connecting.
+    ///
+    /// `state` collects what happens on the way, whether or not this succeeds.
     pub async fn attempt(
         &self,
         request: AttemptRequest,
@@ -126,6 +135,7 @@ impl Client {
     }
 }
 
+/// The failure for a request that can't be signed or built.
 fn invalid(error: impl std::fmt::Display) -> AttemptFailure {
     AttemptFailure::Invalid(error.to_string())
 }
@@ -529,8 +539,10 @@ mod tests {
         assert_eq!(server.connects.load(SeqCst), 6);
     }
 
-    /// D13: a request that starts connecting takes a connection returned to the
-    /// pool meanwhile, and its own connect finishes in the background.
+    /// A request that is still connecting takes a connection that another request
+    /// returns to the pool, so it doesn't wait for a handshake it no longer
+    /// needs. Its own connect finishes in the background and joins the pool, so
+    /// a later request can use it.
     #[test]
     fn takes_a_returned_connection_while_connecting() {
         let server = Arc::new(Server::default());
@@ -792,10 +804,14 @@ mod tests {
         }
     }
 
-    /// A connect that loses the pool race still ends at its attempt's timeout.
+    /// A connect left running after its request took another connection still ends
+    /// at that request's timeout. Otherwise a server that stalls the TLS
+    /// handshake would hold the socket open forever.
     #[test]
     fn a_connect_left_over_from_the_pool_race_is_bounded() {
         let server = Arc::new(Server::default());
+        // Connection 0 answers when the test says so, and connection 1 stalls in
+        // the TLS handshake.
         let (first_reply, receive) = oneshot::channel();
         server.reply(Reply::Later(receive));
         server.stalls.lock().unwrap().push(1);
@@ -803,20 +819,26 @@ mod tests {
         let client = client(&server, &time);
         let (first_state, second_state) = (Arc::default(), Arc::default());
         run(async {
+            // The first request occupies connection 0.
             let first = client.attempt(get("example.com"), &first_state);
+            // The second finds no idle connection, so it opens connection 1.
             let second = async {
                 until(|| server.requests().len() == 1).await;
                 client.attempt(get("example.com"), &second_state).await
             };
+            // Once connection 1 is being opened, the first request is answered and
+            // returns connection 0 to the pool.
             let release = async {
                 until(|| server.connects.load(SeqCst) == 2).await;
                 first_reply.send(OK).unwrap();
             };
             let (first, second, ()) = futures::join!(first, second, release);
+            // Both succeed on connection 0, and connection 1 is still stalled.
             first.unwrap();
             second.unwrap();
             assert_eq!(server.closed.load(SeqCst), 0);
 
+            // At the second request's timeout, connection 1 is closed.
             time.set_millis(60_000);
             until(|| server.closed.load(SeqCst) == 1).await;
         });

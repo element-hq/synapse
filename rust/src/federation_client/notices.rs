@@ -22,13 +22,14 @@ use std::{
     },
 };
 
+/// An event for Python to log.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Notice {
-    /// `Blocked %s from DNS resolution to %s`
+    /// `host` resolved to `ip`, which the IP policy blocks.
     AddressBlocked { ip: IpAddr, host: String },
-    /// `Blocking access to %s`
+    /// The destination is the IP literal `ip`, which the IP policy blocks.
     IpBlocked { ip: IpAddr },
-    /// `Failed to connect to %s:%i: %s`
+    /// `host` couldn't be resolved, or no TCP connection to it could be opened.
     ConnectFailed {
         host: String,
         port: u16,
@@ -46,8 +47,9 @@ pub struct AttemptState {
 }
 
 impl AttemptState {
-    /// Ignored once the attempt has finished: a connect that lost hyper's pool
-    /// race (D13) is not part of the attempt's outcome.
+    /// Ignored once the attempt has finished: hyper can leave a connect running
+    /// after its request took another connection, and what happens to it then is
+    /// not part of the attempt's outcome.
     pub fn record(&self, notice: Notice) {
         if !self.finished.load(Ordering::Acquire) {
             self.notices.lock().expect("notices poisoned").push(notice);

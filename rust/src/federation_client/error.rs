@@ -27,6 +27,8 @@ pub enum Phase {
     Body,
 }
 
+/// Why an attempt got no complete response. A response with an error status is
+/// not a failure.
 #[derive(Debug)]
 pub enum AttemptFailure {
     Lookup(LookupFailure),

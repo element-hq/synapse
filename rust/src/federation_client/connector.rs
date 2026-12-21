@@ -113,8 +113,8 @@ tokio::task_local! {
 }
 
 /// Runs `fut` as part of the attempt with `state` and `timeout`. A connection it
-/// opens records notices on `state` and gives up after `timeout`, even if it
-/// finishes in the background after losing hyper's pool race (D13).
+/// opens records notices on `state` and gives up after `timeout`, even if hyper
+/// leaves it to finish in the background because the request took another one.
 pub async fn with_attempt<F: Future>(
     state: Arc<AttemptState>,
     timeout: Duration,
@@ -202,7 +202,8 @@ impl ConnectorInner {
                 ))
             })?;
         let port = server.port().unwrap_or(DEFAULT_PORT);
-        // Without brackets, for the lookup, the notices and the TLS name.
+        // `host_str` has brackets around an IPv6 address (`[::1]`), which the
+        // notices and the TLS name must not have.
         let host = server
             .ip()
             .map_or_else(|| server.host_str().to_owned(), |ip| ip.to_string());
@@ -237,8 +238,10 @@ impl ConnectorInner {
             .await
             .inspect_err(|error| failed(error))
             .map_err(ConnectFailure::Connect)?;
-        // A TLS failure is not a failed connect: Twisted's connect has
-        // succeeded by then.
+        // A TLS failure is returned without a `ConnectFailed` notice, which is
+        // only for a server that can't be reached. The Twisted client logs the
+        // same: its connect succeeds once TCP does, before the handshake, so a
+        // TLS failure never gets its "Failed to connect" line.
         let stream = self
             .tls
             .handshake(io, &host)

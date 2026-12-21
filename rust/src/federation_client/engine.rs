@@ -43,6 +43,7 @@ use crate::{
 const MAX_IDLE_PER_HOST: usize = 5;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 
+/// A response of any status, with its whole body.
 #[derive(Debug)]
 pub struct HttpResponse {
     pub status: StatusCode,
@@ -51,6 +52,8 @@ pub struct HttpResponse {
     pub body: Bytes,
 }
 
+/// An HTTP/1.1 client with a connection pool. It adds nothing about federation
+/// to a request.
 pub struct Engine {
     client: Client<Connector, Full<Bytes>>,
     clock: Clock,
@@ -58,10 +61,12 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(connector: Connector, clock: Clock) -> Self {
-        // hyper-util's legacy pool, which hyper#2720 soft-deprecates
+        // hyper-util's legacy pool, which is soft-deprecated
         // (https://github.com/hyperium/hyper/issues/2720#issuecomment-5371359826).
-        // Switch to `hyper_util::client::pool` once it has idle expiry and an
-        // idle limit, and reqwest has moved to it (D30).
+        // Its successor, `hyper_util::client::pool`, has no idle expiry or idle
+        // limit as of 0.1.22. Without them, sockets to every server contacted
+        // stay open until the other side closes them. Switch once it has both
+        // and reqwest, its main user, has moved to it.
         let client = Client::builder(TokioExecutor::new())
             .pool_max_idle_per_host(MAX_IDLE_PER_HOST)
             .pool_idle_timeout(IDLE_TIMEOUT)
@@ -72,9 +77,10 @@ impl Engine {
             // The caller sets `Host`.
             .set_host(false)
             .http1_title_case_headers(true)
-            // As Twisted's parser accepts it. The other leniency switches stay
-            // at hyper's defaults, which come closest to Twisted (tested in
-            // `client.rs`); a higher header limit allocates on every response.
+            // RFC 9112 section 5.2 has clients accept folded headers. The other
+            // leniency switches stay at hyper's defaults, which come closest to
+            // Twisted (tested in `client.rs`); a higher header limit allocates on
+            // every response.
             .http1_allow_obsolete_multiline_headers_in_responses(true)
             .build(connector);
         Engine { client, clock }
