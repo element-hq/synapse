@@ -6,6 +6,7 @@ from twisted.internet.testing import MemoryReactor
 
 import synapse.rest.admin
 import synapse.rest.client.login
+import synapse.rest.client.register
 import synapse.rest.client.room
 from synapse.api.constants import AccountDataTypes, EventTypes, Membership
 from synapse.api.errors import AuthError, Codes, LimitExceededError, SynapseError
@@ -31,6 +32,7 @@ class TestJoinsLimitedByPerRoomRateLimiter(FederatingHomeserverTestCase):
         synapse.rest.admin.register_servlets,
         synapse.rest.client.login.register_servlets,
         synapse.rest.client.room.register_servlets,
+        synapse.rest.client.register.register_servlets,
     ]
 
     def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
@@ -224,6 +226,7 @@ class TestReplicatedJoinsLimitedByPerRoomRateLimiter(BaseMultiWorkerStreamTestCa
         synapse.rest.admin.register_servlets,
         synapse.rest.client.login.register_servlets,
         synapse.rest.client.room.register_servlets,
+        synapse.rest.client.register.register_servlets,
     ]
 
     def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
@@ -297,6 +300,7 @@ class RoomMemberMasterHandlerTestCase(HomeserverTestCase):
         synapse.rest.admin.register_servlets,
         synapse.rest.client.login.register_servlets,
         synapse.rest.client.room.register_servlets,
+        synapse.rest.client.register.register_servlets,
     ]
 
     def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
@@ -448,6 +452,37 @@ class RoomMemberMasterHandlerTestCase(HomeserverTestCase):
         new_count = rows[0][0]
 
         self.assertEqual(initial_count, new_count)
+
+    @override_config({"allow_guest_access": True})
+    def test_repeat_join_as_guest_does_not_create_state_groups(self) -> None:
+        room_id = self.helper.create_room_as(
+            self.alice, is_public=True, tok=self.alice_token
+        )
+        channel = self.make_request(
+            "POST", "/_matrix/client/v3/register?kind=guest", {}
+        )
+        self.assertEqual(channel.code, 200, channel.result)
+        guest_token = channel.json_body["access_token"]
+        channel = self.make_request(
+            "POST", f"/_matrix/client/v3/rooms/{room_id}/join", {}, access_token=guest_token
+        )
+        self.assertEqual(channel.code, 200, channel.result)
+        store = self.hs.get_datastores().main
+        before = self.get_success(
+            store.db_pool.simple_select_one_onecol(
+                "state_groups", None, "count(*)", allow_none=False
+            )
+        )
+        channel = self.make_request(
+            "POST", f"/_matrix/client/v3/rooms/{room_id}/join", {}, access_token=guest_token
+        )
+        self.assertEqual(channel.code, 200, channel.result)
+        after = self.get_success(
+            store.db_pool.simple_select_one_onecol(
+                "state_groups", None, "count(*)", allow_none=False
+            )
+        )
+        self.assertEqual(after, before)
 
     def test_repeat_join_does_not_create_new_state_groups(self) -> None:
         """Repeated /join requests should not create new state groups.
@@ -657,6 +692,7 @@ class TestMSC4155InviteFiltering(FederatingHomeserverTestCase):
         synapse.rest.admin.register_servlets,
         synapse.rest.client.login.register_servlets,
         synapse.rest.client.room.register_servlets,
+        synapse.rest.client.register.register_servlets,
     ]
 
     def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
@@ -821,6 +857,7 @@ class TestMSC4380InviteBlocking(FederatingHomeserverTestCase):
         synapse.rest.admin.register_servlets,
         synapse.rest.client.login.register_servlets,
         synapse.rest.client.room.register_servlets,
+        synapse.rest.client.register.register_servlets,
     ]
 
     def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:

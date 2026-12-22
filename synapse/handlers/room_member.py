@@ -457,6 +457,8 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
             content = {}
 
         content["membership"] = membership
+        # Keep this in sync with the membership content constructed in
+        # _update_membership below.
         if requester.is_guest:
             content["kind"] = "guest"
 
@@ -1056,6 +1058,9 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
                         errcode=Codes.BAD_STATE,
                     )
 
+                # This check must run before the duplicate membership check below,
+                # so that kicking a user who has already left (or is banned) is
+                # rejected rather than treated as a duplicate leave.
                 if old_membership in ["ban", "leave"] and action == "kick":
                     raise AuthError(403, "The target user is not in the room")
 
