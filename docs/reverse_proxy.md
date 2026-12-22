@@ -401,10 +401,12 @@ $HTTP["url"] =~ "^/\.well-known/matrix/(client|server)\.json$" {
 
 ## Post-quantum key exchange
 
-Synapse's own TLS listeners offer the hybrid post-quantum key exchange
-`X25519MLKEM768` from Synapse 1.165.0 when Synapse uses OpenSSL 3.5 or later. If
-a reverse proxy terminates TLS for Synapse, the proxy's configuration decides
-this instead: see the documentation of your reverse proxy for how to enable it.
+Synapse's own TLS listeners use the default key exchange groups of the OpenSSL
+version they run with, so they support post-quantum key exchange when OpenSSL
+enables it by default (for example, `X25519MLKEM768` since OpenSSL 3.5). If a
+reverse proxy terminates TLS for Synapse, the proxy's TLS library and
+configuration decide this instead: see the documentation of your reverse proxy
+for which groups it supports and how to enable them.
 
 ## Health check endpoint
 
