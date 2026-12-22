@@ -1,1 +1,1 @@
-Document how to enable post-quantum key exchange (`X25519MLKEM768`) in reverse proxies. Contributed by @iarsslen.
+Mention post-quantum key exchange (`X25519MLKEM768`) in the reverse proxy documentation. Contributed by @iarsslen.
