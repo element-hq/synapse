@@ -1,0 +1,1 @@
+Avoid re-serializing events when filtering for clients, improving `/sync` and `/messages` performance. Contributed by @iva-zhu.

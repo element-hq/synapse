@@ -28,6 +28,8 @@ from typing import (
     Sequence,
 )
 
+from pydantic import ValidationError
+
 from synapse.api.constants import Direction, EduTypes, StateDag
 from synapse.api.errors import Codes, SynapseError
 from synapse.api.room_versions import RoomVersions
@@ -55,6 +57,7 @@ from synapse.media._base import DEFAULT_MAX_TIMEOUT_MS, MAXIMUM_ALLOWED_MAX_TIME
 from synapse.media.thumbnailer import ANIMATED_THUMBNAIL_TYPE, ThumbnailProvider
 from synapse.types import JsonDict
 from synapse.util import SYNAPSE_VERSION
+from synapse.util.events import ThirdPartyInviteSigned
 from synapse.util.ratelimitutils import FederationRateLimiter
 
 if TYPE_CHECKING:
@@ -559,7 +562,9 @@ class FederationThirdPartyInviteExchangeServlet(BaseFederationServerServlet):
         query: dict[bytes, list[bytes]],
         room_id: str,
     ) -> tuple[int, JsonDict]:
-        await self.handler.on_exchange_third_party_invite_request(content)
+        await self.handler.on_exchange_third_party_invite_request(
+            origin, room_id, content
+        )
         return 200, {}
 
 
@@ -675,7 +680,9 @@ class On3pidBindServlet(BaseFederationServerServlet):
             last_exception = None
             for invite in content["invites"]:
                 try:
-                    if "signed" not in invite or "token" not in invite["signed"]:
+                    try:
+                        ThirdPartyInviteSigned.model_validate(invite.get("signed"))
+                    except ValidationError:
                         message = (
                             "Rejecting received notification of third-"
                             "party invite without signed: %s" % (invite,)

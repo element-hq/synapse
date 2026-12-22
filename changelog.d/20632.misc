@@ -1,0 +1,1 @@
+Add TLS for the Rust federation client, using rustls with the aws-lc-rs crypto provider.
