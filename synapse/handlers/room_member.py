@@ -458,7 +458,7 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
 
         content["membership"] = membership
         # Keep this in sync with the membership content constructed in
-        # _update_membership below.
+        # update_membership_locked below.
         if requester.is_guest:
             content["kind"] = "guest"
 
