@@ -150,6 +150,7 @@ class EventContext(UnpersistedEventContextBase):
         state_delta_due_to_event: StateMap[str] | None,
         partial_state: bool,
         state_group_deltas: dict[tuple[int, int], StateMap[str]],
+        app_service: ApplicationService | None = None,
     ) -> "EventContext":
         return EventContext(
             storage=storage,
@@ -158,6 +159,7 @@ class EventContext(UnpersistedEventContextBase):
             state_delta_due_to_event=state_delta_due_to_event,
             state_group_deltas=state_group_deltas,
             partial_state=partial_state,
+            app_service=app_service,
         )
 
     @staticmethod
@@ -351,6 +353,10 @@ class UnpersistedEventContext(UnpersistedEventContextBase):
 
         state_map_before_event:
             A map of the state before the event, i.e. the state at `state_group_before_event`
+
+        app_service:
+            The (local) application service sending the event, if any. Copied to the
+            `EventContext` when persisted.
     """
 
     _storage: "StorageControllers"
@@ -361,6 +367,7 @@ class UnpersistedEventContext(UnpersistedEventContextBase):
     delta_ids_to_state_group_before_event: StateMap[str] | None
     partial_state: bool
     state_map_before_event: StateMap[str] | None = None
+    app_service: ApplicationService | None = None
 
     @classmethod
     async def batch_persist_unpersisted_contexts(
@@ -396,6 +403,7 @@ class UnpersistedEventContext(UnpersistedEventContextBase):
                 state_delta_due_to_event=unpersisted_context.state_delta_due_to_event,
                 partial_state=unpersisted_context.partial_state,
                 state_group_deltas=state_group_deltas,
+                app_service=unpersisted_context.app_service,
             )
             events_and_persisted_context.append((event, context))
         return events_and_persisted_context
@@ -470,6 +478,7 @@ class UnpersistedEventContext(UnpersistedEventContextBase):
             state_delta_due_to_event=self.state_delta_due_to_event,
             state_group_deltas=state_group_deltas,
             partial_state=self.partial_state,
+            app_service=self.app_service,
         )
 
     def _build_state_group_deltas(self) -> dict[tuple[int, int], StateMap]:

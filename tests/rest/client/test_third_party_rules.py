@@ -292,6 +292,44 @@ class ThirdPartyRulesTestCase(unittest.FederatingHomeserverTestCase):
         ev = channel.json_body
         self.assertEqual(ev["content"]["x"], "y")
 
+    def test_modify_initial_room_events(self) -> None:
+        """The module can modify the events a new room starts with, and is given
+        the room state before each of them."""
+
+        # The types of the state events the module is given, by event type.
+        state_seen: dict[str, set[str]] = {}
+
+        async def check(
+            ev: EventBase, state: StateMap[EventBase]
+        ) -> tuple[bool, JsonDict | None]:
+            state_seen[ev.type] = {state_ev.type for state_ev in state.values()}
+            d = ev.get_dict()
+            d["content"] = {**ev.content, "x": "y"}
+            return True, d
+
+        self.hs.get_module_api_callbacks().third_party_event_rules._check_event_allowed_callbacks = [
+            check
+        ]
+
+        room_id = self.helper.create_room_as(self.user_id, tok=self.tok)
+
+        state = self.get_success(
+            self.hs.get_storage_controllers().state.get_current_state(room_id)
+        )
+        events = sorted(state.values(), key=lambda ev: ev.depth)
+        for ev in events:
+            self.assertEqual(ev.content["x"], "y")
+
+        # Each event follows on from the one before it.
+        for prev_ev, ev in zip(events, events[1:]):
+            self.assertEqual(ev.prev_event_ids(), [prev_ev.event_id])
+
+        # The join rules come after the power levels.
+        self.assertEqual(
+            state_seen[EventTypes.JoinRules],
+            {EventTypes.Create, EventTypes.Member, EventTypes.PowerLevels},
+        )
+
     def test_message_edit(self) -> None:
         """Ensure that the module doesn't cause issues with edited messages."""
 
