@@ -1,0 +1,1 @@
+Improve push rule evaluation performance by avoiding per-rule allocations and caching compiled glob matchers. Contributed by @iva-zhu.
