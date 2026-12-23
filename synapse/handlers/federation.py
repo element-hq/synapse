@@ -1642,6 +1642,21 @@ class FederationHandler:
                     for stripped_state_event in stripped_room_state_for_client
                 ]
 
+        # Outliers don't get `replaces_state` from the room state. If this invite
+        # answers the user's pending knock (it cites the knock in its auth events),
+        # point at the knock so that clients see it as `prev_content`.
+        (
+            current_membership,
+            current_membership_event_id,
+        ) = await self.store.get_local_current_membership_for_user_in_room(
+            event.state_key, event.room_id
+        )
+        if (
+            current_membership == Membership.KNOCK
+            and current_membership_event_id in event.auth_event_ids()
+        ):
+            event.unsigned["replaces_state"] = current_membership_event_id
+
         event.internal_metadata.outlier = True
         event.internal_metadata.out_of_band_membership = True
 

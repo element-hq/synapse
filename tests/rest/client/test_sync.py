@@ -36,8 +36,10 @@ from synapse.api.constants import (
     ReceiptTypes,
     RelationTypes,
 )
+from synapse.api.room_versions import RoomVersions
 from synapse.config.server_announcements import ServerAnnouncementRoom
 from synapse.events import EventBase
+from synapse.events.snapshot import EventContext
 from synapse.handlers.server_announcements import SYNTHETIC_JOIN_EVENT_ID_PREFIX
 from synapse.rest.client import (
     account_data,
@@ -67,6 +69,7 @@ from tests.federation.transport.test_knocking import (
 )
 from tests.rest.client.test_rooms import make_request_with_cancellation_test
 from tests.server import FakeChannel, TimedOutException
+from tests.test_utils.event_builders import make_test_pdu_event
 from tests.test_utils.event_injection import (
     inject_event,
     inject_member_event,
@@ -425,6 +428,15 @@ class SyncKnockTestCase(KnockingStrippedStateEventHelperMixin):
         for event in room_state_events:
             self.assertNotIn("signatures", event)
 
+        # MSC4319: `state` holds the full knock event
+        knock_room = knock_entry[self.room_id]
+        (knock,) = knock_room["state"]["events"]
+        self.assertEqual(knock["type"], EventTypes.Member)
+        self.assertEqual(knock["state_key"], self.knocker)
+        self.assertEqual(knock["content"]["membership"], Membership.KNOCK)
+        self.assertIn("event_id", knock)
+        self.assertEqual(knock_room["org.matrix.msc4319.state"], knock_room["state"])
+
 
 class SyncCreateEventInPrejoinStateTestCase(unittest.HomeserverTestCase):
     """MSC4311: Tests that m.room.create is present in invite_state and knock_state"""
@@ -487,6 +499,88 @@ class SyncCreateEventInPrejoinStateTestCase(unittest.HomeserverTestCase):
         ]["events"]
         event_types = {stripped_event["type"] for stripped_event in knock_state_events}
         self.assertIn(EventTypes.Create, event_types)
+
+
+class SyncInviteKnockMemberEventTestCase(unittest.FederatingHomeserverTestCase):
+    """MSC4319: invited and knocked rooms carry the full membership event under
+    `state`."""
+
+    servlets = [
+        synapse.rest.admin.register_servlets,
+        login.register_servlets,
+        room.register_servlets,
+        sync.register_servlets,
+        knock.register_servlets,
+    ]
+
+    def test_remote_invite_answering_knock(self) -> None:
+        """An out-of-band invite answering a knock on a remote room has the knock
+        as `prev_content`."""
+        knocker = self.register_user("knocker", "pass")
+        knocker_tok = self.login("knocker", "pass")
+        room_id = "!remote:" + self.OTHER_SERVER_NAME
+        room_version = RoomVersions.V10
+
+        # Persist the knock as an out-of-band membership, as `do_knock` does.
+        store = self.hs.get_datastores().main
+        self.get_success(
+            store.maybe_store_room_on_outlier_membership(
+                room_id=room_id, room_version=room_version
+            )
+        )
+        knock = make_test_pdu_event(
+            {
+                "type": EventTypes.Member,
+                "content": {"membership": Membership.KNOCK},
+                "room_id": room_id,
+                "sender": knocker,
+                "state_key": knocker,
+                "depth": 10,
+                "prev_events": [],
+                "auth_events": [],
+                "origin_server_ts": self.clock.time_msec(),
+            },
+            room_version,
+        )
+        knock.internal_metadata.outlier = True
+        knock.internal_metadata.out_of_band_membership = True
+        self.get_success(
+            self.hs.get_federation_event_handler().persist_events_and_notify(
+                room_id,
+                [(knock, EventContext.for_outlier(self.hs.get_storage_controllers()))],
+            )
+        )
+
+        # The remote room accepts the knock by inviting the knocker.
+        invite = make_test_pdu_event(
+            {
+                "type": EventTypes.Member,
+                "content": {"membership": Membership.INVITE},
+                "room_id": room_id,
+                "sender": "@host:" + self.OTHER_SERVER_NAME,
+                "state_key": knocker,
+                "depth": 11,
+                "prev_events": [],
+                "auth_events": [knock.event_id],
+                "origin_server_ts": self.clock.time_msec(),
+            },
+            room_version,
+        )
+        self.get_success(
+            self.hs.get_federation_handler().on_invite_request(
+                origin=self.OTHER_SERVER_NAME, event=invite, room_version=room_version
+            )
+        )
+
+        channel = self.make_request("GET", "/sync", access_token=knocker_tok)
+        self.assertEqual(channel.code, 200, channel.json_body)
+        invite_room = channel.json_body["rooms"]["invite"][room_id]
+        (synced_invite,) = invite_room["state"]["events"]
+        self.assertEqual(invite_room["org.matrix.msc4319.state"], invite_room["state"])
+        self.assertEqual(synced_invite["event_id"], invite.event_id)
+        self.assertEqual(
+            synced_invite["unsigned"]["prev_content"]["membership"], Membership.KNOCK
+        )
 
 
 class UnreadMessagesTestCase(unittest.HomeserverTestCase):
