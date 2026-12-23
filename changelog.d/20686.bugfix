@@ -1,0 +1,1 @@
+Account for Postgres sequences not being reliable when using HA Postgres, contributed by @jason-famedly @Famedly.
