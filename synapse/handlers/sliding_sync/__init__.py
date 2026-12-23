@@ -274,11 +274,8 @@ class SlidingSyncHandler:
 
         # Get all of the room IDs that the user should be able to see in the sync
         # response
-        has_lists = sync_config.lists is not None and len(sync_config.lists) > 0
-        has_room_subscriptions = (
-            sync_config.room_subscriptions is not None
-            and len(sync_config.room_subscriptions) > 0
-        )
+        has_lists = len(sync_config.lists) > 0
+        has_room_subscriptions = len(sync_config.room_subscriptions) > 0
 
         interested_rooms = await self.room_lists.compute_interested_rooms(
             sync_config=sync_config,
@@ -1594,9 +1591,7 @@ class SlidingSyncHandler:
             The sticky events to return, ordered by the sticky events stream.
         """
 
-        # The room is only in scope when the extension is enabled with a
-        # non-zero `limit`.
-        assert sync_config.extensions is not None
+        # The room is only in scope when the extension is enabled.
         sticky_events_request = sync_config.extensions.sticky_events
         assert sticky_events_request is not Absent
 

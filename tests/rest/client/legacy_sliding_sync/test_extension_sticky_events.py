@@ -651,11 +651,11 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
         response_body, _ = self.do_sync(sync_body, since=from_token, tok=user1_tok)
         self._assert_sticky_events_response(response_body, {room_id: [sticky_event_id]})
 
-    def test_sticky_event_limit_zero_does_not_advance(self) -> None:
+    def test_sticky_event_disabled_does_not_advance(self) -> None:
         """
-        Tests that sending a limit of 0 in the Sticky Events request extension returns no
-        sticky events and omits the extension from the response, rather than erroring,
-        and that doing so doesn't cause any sticky events to be skipped.
+        Tests that disabling the Sticky Events request extension returns no sticky
+        events and omits the extension from the response, and that doing so doesn't
+        cause any sticky events to be skipped.
         """
         user1_id = self.register_user("user1", "pass")
         user1_tok = self.login(user1_id, "pass")
@@ -684,17 +684,17 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
             response_body, {room_id: sticky_event_ids[0:1]}
         )
 
-        # Incremental sync with limit=0
+        # Incremental sync with the extension disabled
         sync_body = {
             "lists": DUMMY_LISTS,
-            "extensions": {STICKY_EVENTS_EXT: {"enabled": True, "limit": 0}},
+            "extensions": {STICKY_EVENTS_EXT: {"enabled": False}},
         }
         response_body, from_token = self.do_sync(
             sync_body, since=from_token, tok=user1_tok
         )
         self._assert_sticky_events_response(response_body, None)
 
-        # The second sticky event is still delivered once the limit allows it
+        # The second sticky event is still delivered once re-enabled
         sync_body = {
             "lists": DUMMY_LISTS,
             "extensions": {STICKY_EVENTS_EXT: {"enabled": True, "limit": 1}},
@@ -704,10 +704,10 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
             response_body, {room_id: sticky_event_ids[1:2]}
         )
 
-    def test_sticky_event_limit_zero_tracks_unsent_events(self) -> None:
+    def test_sticky_event_disabled_tracks_unsent_events(self) -> None:
         """
         Tests that a sticky event sent to a room that is up to date (`LIVE`) is not
-        lost when the client syncs with a limit of 0 in the meantime.
+        lost when the client syncs with the extension disabled in the meantime.
         """
         user1_id = self.register_user("user1", "pass")
         user1_tok = self.login(user1_id, "pass")
@@ -729,17 +729,17 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
         # A sticky event arrives while the client isn't accepting any
         sticky_event_id = self._send_sticky_event(room_id, user2_tok)
 
-        # Incremental sync with limit=0 returns nothing
+        # Incremental sync with the extension disabled returns nothing
         sync_body = {
             "lists": DUMMY_LISTS,
-            "extensions": {STICKY_EVENTS_EXT: {"enabled": True, "limit": 0}},
+            "extensions": {STICKY_EVENTS_EXT: {"enabled": False}},
         }
         response_body, from_token = self.do_sync(
             sync_body, since=from_token, tok=user1_tok
         )
         self._assert_sticky_events_response(response_body, None)
 
-        # The sticky event is delivered once the limit allows it
+        # The sticky event is delivered once the extension is enabled
         sync_body = {
             "lists": DUMMY_LISTS,
             "extensions": {STICKY_EVENTS_EXT: {"enabled": True, "limit": 10}},
@@ -747,11 +747,12 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
         response_body, _ = self.do_sync(sync_body, since=from_token, tok=user1_tok)
         self._assert_sticky_events_response(response_body, {room_id: [sticky_event_id]})
 
-    def test_sticky_event_limit_zero_on_initial_sync(self) -> None:
+    def test_sticky_event_disabled_on_initial_sync(self) -> None:
         """
-        Tests that an initial sync with a limit of 0 returns no sticky events, and
-        that the room's unexpired sticky events are all delivered once the limit
-        allows it (as the room has never been sent down for the extension).
+        Tests that an initial sync with the extension disabled returns no sticky
+        events, and that the room's unexpired sticky events are all delivered once
+        the extension is enabled (as the room has never been sent down for the
+        extension).
         """
         user1_id = self.register_user("user1", "pass")
         user1_tok = self.login(user1_id, "pass")
@@ -763,15 +764,15 @@ class SlidingSyncStickyEventsExtensionTestCase(SlidingSyncBase):
         self.helper.join(room_id, user1_id, tok=user1_tok)
         sticky_event_id = self._send_sticky_event(room_id, user2_tok)
 
-        # Initial sync with limit=0 returns nothing
+        # Initial sync with the extension disabled returns nothing
         sync_body = {
             "lists": DUMMY_LISTS,
-            "extensions": {STICKY_EVENTS_EXT: {"enabled": True, "limit": 0}},
+            "extensions": {STICKY_EVENTS_EXT: {"enabled": False}},
         }
         response_body, from_token = self.do_sync(sync_body, tok=user1_tok)
         self._assert_sticky_events_response(response_body, None)
 
-        # The sticky event is delivered once the limit allows it
+        # The sticky event is delivered once the extension is enabled
         sync_body = {
             "lists": DUMMY_LISTS,
             "extensions": {STICKY_EVENTS_EXT: {"enabled": True, "limit": 10}},
