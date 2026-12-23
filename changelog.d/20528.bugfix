@@ -1,0 +1,1 @@
+Reject reaction annotation keys and state keys containing null bytes with HTTP 400 instead of 500.
