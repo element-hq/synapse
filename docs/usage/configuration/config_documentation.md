@@ -1169,6 +1169,8 @@ This setting has the following sub-options:
 
   This setting has the following sub-options:
 
+  * `min_lifetime`: Minimum message retention time of the default message retention policy. Cannot be greater than `max_lifetime` if both are set. Defaults to `null`.
+
   * `max_lifetime`: Maximum message retention time of the default message retention policy. Defaults to `null`.
 
 * `allowed_lifetime_min`: Retention policy limit: the minimum allowed value for `max_lifetime`. If set, and the `max_lifetime` that applies to a room is below this bound, Synapse will use this value instead when running purge jobs. This applies both to a room's explicit retention policy (its `m.room.retention` state event) and to the default policy used when the room has none. Defaults to `null`.
