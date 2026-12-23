@@ -118,6 +118,46 @@ class EventAuthTestCase(unittest.TestCase):
                 )
             )
 
+    def test_batched_rejected_auth_events(self) -> None:
+        """
+        Events that refer to auth events listed in `batched_rejections` are rejected
+        even when `rejected_reason` is not set on the in-memory event object.
+        """
+        creator = "@creator:example.com"
+        create_event = _create_event(RoomVersions.V9, creator)
+        join_event = _join_event(RoomVersions.V9, creator)
+        power_levels_event = _power_levels_event(
+            RoomVersions.V9, creator, {"users": {creator: 100}}
+        )
+        auth_events = [create_event, join_event, power_levels_event]
+
+        event_store = _StubEventSourceStore()
+        batched_auth_events = {e.event_id: e for e in auth_events}
+        event = _random_state_event(RoomVersions.V9, creator, auth_events)
+
+        # Passes when power_levels_event is not in batched_rejections.
+        get_awaitable_result(
+            event_auth.check_state_independent_auth_rules(
+                event_store,
+                event,
+                batched_auth_events=batched_auth_events,
+                batched_rejections={},
+            )
+        )
+
+        # Rejected when power_levels_event is in batched_rejections.
+        with self.assertRaises(AuthError):
+            get_awaitable_result(
+                event_auth.check_state_independent_auth_rules(
+                    event_store,
+                    event,
+                    batched_auth_events=batched_auth_events,
+                    batched_rejections={
+                        power_levels_event.event_id: RejectedReason.AUTH_ERROR
+                    },
+                )
+            )
+
     def test_create_event_with_prev_events(self) -> None:
         """A create event with prev_events should be rejected
 
