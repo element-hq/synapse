@@ -32,7 +32,6 @@ class TestJoinsLimitedByPerRoomRateLimiter(FederatingHomeserverTestCase):
         synapse.rest.admin.register_servlets,
         synapse.rest.client.login.register_servlets,
         synapse.rest.client.room.register_servlets,
-        synapse.rest.client.register.register_servlets,
     ]
 
     def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
@@ -226,7 +225,6 @@ class TestReplicatedJoinsLimitedByPerRoomRateLimiter(BaseMultiWorkerStreamTestCa
         synapse.rest.admin.register_servlets,
         synapse.rest.client.login.register_servlets,
         synapse.rest.client.room.register_servlets,
-        synapse.rest.client.register.register_servlets,
     ]
 
     def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
@@ -464,22 +462,28 @@ class RoomMemberMasterHandlerTestCase(HomeserverTestCase):
         self.assertEqual(channel.code, 200, channel.result)
         guest_token = channel.json_body["access_token"]
         channel = self.make_request(
-            "POST", f"/_matrix/client/v3/rooms/{room_id}/join", {}, access_token=guest_token
+            "POST",
+            f"/_matrix/client/v3/rooms/{room_id}/join",
+            {},
+            access_token=guest_token,
         )
         self.assertEqual(channel.code, 200, channel.result)
         store = self.hs.get_datastores().main
         before = self.get_success(
             store.db_pool.simple_select_one_onecol(
-                "state_groups", None, "count(*)", allow_none=False
+                "state_groups", {}, "count(*)", allow_none=False
             )
         )
         channel = self.make_request(
-            "POST", f"/_matrix/client/v3/rooms/{room_id}/join", {}, access_token=guest_token
+            "POST",
+            f"/_matrix/client/v3/rooms/{room_id}/join",
+            {},
+            access_token=guest_token,
         )
         self.assertEqual(channel.code, 200, channel.result)
         after = self.get_success(
             store.db_pool.simple_select_one_onecol(
-                "state_groups", None, "count(*)", allow_none=False
+                "state_groups", {}, "count(*)", allow_none=False
             )
         )
         self.assertEqual(after, before)
@@ -692,7 +696,6 @@ class TestMSC4155InviteFiltering(FederatingHomeserverTestCase):
         synapse.rest.admin.register_servlets,
         synapse.rest.client.login.register_servlets,
         synapse.rest.client.room.register_servlets,
-        synapse.rest.client.register.register_servlets,
     ]
 
     def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
@@ -857,7 +860,6 @@ class TestMSC4380InviteBlocking(FederatingHomeserverTestCase):
         synapse.rest.admin.register_servlets,
         synapse.rest.client.login.register_servlets,
         synapse.rest.client.room.register_servlets,
-        synapse.rest.client.register.register_servlets,
     ]
 
     def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
