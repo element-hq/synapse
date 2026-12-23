@@ -11,6 +11,7 @@ from synapse.api.constants import AccountDataTypes, EventTypes, Membership
 from synapse.api.errors import AuthError, Codes, LimitExceededError, SynapseError
 from synapse.api.room_versions import RoomVersions
 from synapse.crypto.event_signing import add_hashes_and_signatures
+from synapse.events import EventBase
 from synapse.federation.federation_client import SendJoinResult
 from synapse.server import HomeServer
 from synapse.types import JsonDict, UserID, create_requester
@@ -894,3 +895,119 @@ class TestMSC4380InviteBlocking(FederatingHomeserverTestCase):
         ).value
         self.assertEqual(f.code, 403)
         self.assertEqual(f.errcode, "M_INVITE_BLOCKED")
+
+
+class TestInvitingDeactivatedUsers(FederatingHomeserverTestCase):
+    """Tests that invites for deactivated local users are refused."""
+
+    servlets = [
+        synapse.rest.admin.register_servlets,
+        synapse.rest.client.login.register_servlets,
+        synapse.rest.client.room.register_servlets,
+    ]
+
+    def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
+        self.handler = hs.get_room_member_handler()
+        self.fed_handler = hs.get_federation_handler()
+        self.store = hs.get_datastores().main
+
+        self.alice = self.register_user("alice", "pass")
+        self.alice_token = self.login("alice", "pass")
+        self.bob = self.register_user("bob", "pass")
+        self.carol = self.register_user("carol", "pass")
+
+        self.get_success(
+            hs.get_deactivate_account_handler().deactivate_account(
+                self.bob,
+                erase_data=False,
+                requester=create_requester(self.alice),
+                by_admin=True,
+            )
+        )
+
+    def test_block_invite_local(self) -> None:
+        """A deactivated local user cannot be invited by a local user."""
+        room_id = self.helper.create_room_as(self.alice, tok=self.alice_token)
+
+        # Inviting a user whose account is still active keeps working.
+        self.get_success(
+            self.handler.update_membership(
+                requester=create_requester(self.alice),
+                target=UserID.from_string(self.carol),
+                room_id=room_id,
+                action=Membership.INVITE,
+            )
+        )
+
+        f = self.get_failure(
+            self.handler.update_membership(
+                requester=create_requester(self.alice),
+                target=UserID.from_string(self.bob),
+                room_id=room_id,
+                action=Membership.INVITE,
+            ),
+            SynapseError,
+        ).value
+        self.assertEqual(f.code, 403)
+        self.assertEqual(f.errcode, Codes.FORBIDDEN)
+
+    def test_allow_invite_for_unknown_user(self) -> None:
+        """Users which don't exist can still be invited, e.g. appservice ghosts."""
+        room_id = self.helper.create_room_as(self.alice, tok=self.alice_token)
+
+        self.get_success(
+            self.handler.update_membership(
+                requester=create_requester(self.alice),
+                target=UserID.from_string("@ghost:test"),
+                room_id=room_id,
+                action=Membership.INVITE,
+            )
+        )
+
+    def test_block_invite_remote(self) -> None:
+        """A deactivated local user cannot be invited over federation either."""
+        remote_server = "otherserver"
+        remote_user = "@otheruser:" + remote_server
+
+        room_id = self.helper.create_room_as(
+            room_creator=self.alice, tok=self.alice_token
+        )
+        room_version = self.get_success(self.store.get_room_version(room_id))
+
+        def make_invite(target: str) -> EventBase:
+            return make_test_pdu_event(
+                {
+                    "type": EventTypes.Member,
+                    "content": {"membership": "invite"},
+                    "room_id": room_id,
+                    "sender": remote_user,
+                    "state_key": target,
+                    "depth": 32,
+                    "prev_events": [],
+                    "auth_events": [],
+                    "origin_server_ts": self.clock.time_msec(),
+                },
+                room_version,
+            )
+
+        # Inviting a user whose account is still active keeps working.
+        active_invite = make_invite(self.carol)
+        self.get_success(
+            self.fed_handler.on_invite_request(
+                origin=remote_server,
+                event=active_invite,
+                room_version=active_invite.room_version,
+            )
+        )
+
+        deactivated_invite = make_invite(self.bob)
+        f = self.get_failure(
+            self.fed_handler.on_invite_request(
+                origin=remote_server,
+                event=deactivated_invite,
+                room_version=deactivated_invite.room_version,
+            ),
+            SynapseError,
+        ).value
+        self.assertEqual(f.code, 403)
+        self.assertEqual(f.errcode, Codes.FORBIDDEN)
