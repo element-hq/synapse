@@ -133,7 +133,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
                     "ranges": [[0, 99]],
                     "required_state": [],
                     "timeline_limit": 1,
-                    "filters": {"is_dm": False, "is_invite": True},
+                    "filters": {"is_dm": False, "is_invited": True},
                 },
             }
         }
@@ -968,9 +968,9 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             exact=True,
         )
 
-    def test_filters_is_invite_rooms(self) -> None:
+    def test_filters_is_invited_rooms(self) -> None:
         """
-        Test `filters.is_invite` for rooms that the user has been invited to
+        Test `filters.is_invited` for rooms that the user has been invited to
         """
         user1_id = self.register_user("user1", "pass")
         user1_tok = self.login(user1_id, "pass")
@@ -985,7 +985,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
         invite_room_id = self.helper.create_room_as(user2_id, tok=user2_tok)
         self.helper.invite(invite_room_id, src=user2_id, targ=user1_id, tok=user2_tok)
 
-        # Try with `is_invite=True`
+        # Try with `is_invited=True`
         sync_body = {
             "lists": {
                 "foo-list": {
@@ -993,7 +993,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
-                        "is_invite": True,
+                        "is_invited": True,
                     },
                 },
             }
@@ -1005,7 +1005,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
             exact=True,
         )
 
-        # Try with `is_invite=False`
+        # Try with `is_invited=False`
         sync_body = {
             "lists": {
                 "foo-list": {
@@ -1013,7 +1013,7 @@ class SlidingSyncFiltersTestCase(SlidingSyncBase):
                     "required_state": [],
                     "timeline_limit": 0,
                     "filters": {
-                        "is_invite": False,
+                        "is_invited": False,
                     },
                 },
             }

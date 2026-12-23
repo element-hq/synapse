@@ -2041,7 +2041,7 @@ class SlidingSyncRoomLists:
                         filtered_room_id_set.remove(room_id)
 
         # Filter for rooms that the user has been invited to
-        if filters.is_invite is not Absent:
+        if filters.is_invited is not Absent:
             with start_active_span("filters.is_invite"):
                 # Make a copy so we don't run into an error: `Set changed size during
                 # iteration`, when we filter out and remove items
@@ -2050,10 +2050,10 @@ class SlidingSyncRoomLists:
                     # If we're looking for invite rooms, filter out rooms that the user is
                     # not invited to and vice versa
                     if (
-                        filters.is_invite
+                        filters.is_invited
                         and room_for_user.membership != Membership.INVITE
                     ) or (
-                        not filters.is_invite
+                        not filters.is_invited
                         and room_for_user.membership == Membership.INVITE
                     ):
                         filtered_room_id_set.remove(room_id)
@@ -2204,7 +2204,7 @@ class SlidingSyncRoomLists:
             }
 
         # Filter for rooms that the user has been invited to
-        if filters.is_invite is not Absent:
+        if filters.is_invited is not Absent:
             with start_active_span("filters.is_invite"):
                 # Make a copy so we don't run into an error: `Set changed size during
                 # iteration`, when we filter out and remove items
@@ -2213,10 +2213,10 @@ class SlidingSyncRoomLists:
                     # If we're looking for invite rooms, filter out rooms that the user is
                     # not invited to and vice versa
                     if (
-                        filters.is_invite
+                        filters.is_invited
                         and room_for_user.membership != Membership.INVITE
                     ) or (
-                        not filters.is_invite
+                        not filters.is_invited
                         and room_for_user.membership == Membership.INVITE
                     ):
                         filtered_room_id_set.remove(room_id)
