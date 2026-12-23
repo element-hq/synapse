@@ -387,6 +387,74 @@ class RoomMemberStoreTestCase(unittest.HomeserverTestCase):
             self.get_success(self.store.is_locally_forgotten_room(room_id))
         )
 
+    def test_do_users_share_a_room_joined_or_invited_cache_false_invalidated(
+        self,
+    ) -> None:
+        """
+        Sanity check that `do_users_share_a_room_joined_or_invited` cache is invalidated
+        when membership changes.
+
+        (initially cached as false, not sharing a room)
+        """
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+        user2_id = self.register_user("user2", "pass")
+        user2_tok = self.login(user2_id, "pass")
+
+        room_id = self.helper.create_room_as(user1_id, tok=user1_tok)
+
+        def shares_a_room() -> bool:
+            return user2_id in self.get_success(
+                self.store.do_users_share_a_room_joined_or_invited(user1_id, [user2_id])
+            )
+
+        # Primes the cache with False (not sharing a room yet)
+        self.assertFalse(shares_a_room())
+
+        # An invite counts as sharing a room.
+        self.helper.invite(room_id, src=user1_id, targ=user2_id, tok=user1_tok)
+        self.assertTrue(shares_a_room())
+        # Join for good measure though
+        self.helper.join(room_id, user2_id, tok=user2_tok)
+        self.assertTrue(shares_a_room())
+
+        # Once user2 leaves they no longer share a room.
+        self.helper.leave(room_id, user2_id, tok=user2_tok)
+        self.assertFalse(shares_a_room())
+
+    def test_do_users_share_a_room_joined_or_invited_cache_true_invalidated(
+        self,
+    ) -> None:
+        """
+        Sanity check that `do_users_share_a_room_joined_or_invited` cache is invalidated
+        when membership changes.
+
+        (initially cached as true, sharing a room)
+        """
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+        user2_id = self.register_user("user2", "pass")
+        user2_tok = self.login(user2_id, "pass")
+
+        room_id = self.helper.create_room_as(user1_id, tok=user1_tok)
+
+        def shares_a_room() -> bool:
+            return user2_id in self.get_success(
+                self.store.do_users_share_a_room_joined_or_invited(user1_id, [user2_id])
+            )
+
+        # An invite counts as sharing a room.
+        self.helper.invite(room_id, src=user1_id, targ=user2_id, tok=user1_tok)
+        # Join for good measure though
+        self.helper.join(room_id, user2_id, tok=user2_tok)
+
+        # Primes the cache with True (sharing a room)
+        self.assertTrue(shares_a_room())
+
+        # Once user2 leaves they no longer share a room.
+        self.helper.leave(room_id, user2_id, tok=user2_tok)
+        self.assertFalse(shares_a_room())
+
 
 class RoomSummaryTestCase(unittest.HomeserverTestCase):
     """
