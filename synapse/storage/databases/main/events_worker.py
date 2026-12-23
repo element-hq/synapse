@@ -1725,19 +1725,20 @@ class EventsWorkerStore(SQLBaseStore):
 
             # check for MSC4293 redactions
             to_check = []
-            events: list[_EventRow] = []
+            events_by_room_and_user: dict[tuple[Any, Any], list[_EventRow]] = {}
             for e in evs:
                 try:
                     event = event_dict.get(e)
                     if not event:
                         continue
-                    events.append(event)
                     event_json = json.loads(event.json)
                     room_id = event_json.get("room_id")
                     user_id = event_json.get("sender")
-                    to_check.append((room_id, user_id))
                 except Exception as exc:
                     raise InvalidEventError(f"Invalid event {event_id}") from exc
+
+                to_check.append((room_id, user_id))
+                events_by_room_and_user.setdefault((room_id, user_id), []).append(event)
 
             # likely that some of these events may be for the same room/user combo, in
             # which case we don't need to do redundant queries
@@ -1756,14 +1757,9 @@ class EventsWorkerStore(SQLBaseStore):
                 redacting_event_id,
                 redact_end_ordering,
             ) in txn:
-                for e_row in events:
-                    e_json = json.loads(e_row.json)
-                    room_id = e_json.get("room_id")
-                    user_id = e_json.get("sender")
-                    room_and_user = (returned_room_id, returned_user_id)
-                    # check if we have a redaction match for this room, user combination
-                    if room_and_user != (room_id, user_id):
-                        continue
+                for e_row in events_by_room_and_user.get(
+                    (returned_room_id, returned_user_id), ()
+                ):
                     if redact_end_ordering:
                         # Avoid redacting any events arriving *after* the membership event which
                         # ends an active redaction - note that this will always redact
