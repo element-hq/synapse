@@ -1,0 +1,1 @@
+Add HTTP connection pooling and signed request attempts for the Rust federation client.
