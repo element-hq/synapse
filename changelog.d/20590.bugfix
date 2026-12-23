@@ -1,0 +1,1 @@
+Improve spec compliance of Sliding Sync request body validation, by not wrongly accepting `null`.
