@@ -278,6 +278,10 @@ class StateHandler:
         Calulates the contents of an unpersisted event context, other than the current
         state group (which is either provided or calculated when the event context is persisted)
 
+        If `state_ids_before_event` is not provided, the state before the event is
+        resolved from the prev events that we have a state group for: any that are
+        missing or outliers are ignored.
+
         state_ids_before_event:
             The event ids of the full state before the event if
             it can't be calculated from existing events. This is normally
@@ -295,10 +299,6 @@ class StateHandler:
             the current state group at the time of event, if known
         Returns:
             The event context.
-
-        Raises:
-            RuntimeError if `state_ids_before_event` is not provided and one or more
-                prev events are missing or outliers.
         """
         assert not event.internal_metadata.is_outlier()
 
@@ -458,6 +458,10 @@ class StateHandler:
         This works out what the current state should be for the event, and
         generates a new state group if necessary.
 
+        If `state_ids_before_event` is not provided, the state before the event is
+        resolved from the prev events that we have a state group for: any that are
+        missing or outliers are ignored.
+
         Args:
             event:
             state_ids_before_event: The event ids of the state before the event if
@@ -475,10 +479,6 @@ class StateHandler:
                 have already calculated this, so if it's available pass it in
         Returns:
             The event context.
-
-        Raises:
-            RuntimeError if `state_ids_before_event` is not provided and one or more
-                prev events are missing or outliers.
         """
 
         unpersisted_context = await self.calculate_context_info(
@@ -500,6 +500,9 @@ class StateHandler:
         """Given a list of event_ids this method fetches the state at each
         event, resolves conflicts between them and returns them.
 
+        Events that we don't have a state group for (ie. they are outliers or
+        unknown) are ignored.
+
         Args:
             room_id
             event_ids
@@ -508,10 +511,6 @@ class StateHandler:
 
         Returns:
             The resolved state
-
-        Raises:
-            RuntimeError if we don't have a state group for one or more of the events
-               (ie. they are outliers or unknown)
         """
         logger.debug("resolve_state_groups event_ids %s", event_ids)
 

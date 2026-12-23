@@ -168,7 +168,7 @@ class PurgeTests(HomeserverTestCase):
 
         # Get references to the state groups
         event_to_groups = self.get_success(
-            self.store._get_state_group_for_events(
+            self._storage_controllers.state.get_state_group_for_events(
                 [
                     first["event_id"],
                     second["event_id"],
