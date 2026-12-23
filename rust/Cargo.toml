@@ -7,7 +7,7 @@ name = "synapse"
 version = "0.1.0"
 
 edition = "2021"
-rust-version = "1.85.0"
+rust-version = "1.88.0"
 
 [lib]
 name = "synapse"
@@ -83,6 +83,8 @@ rustls-native-certs = "0.8.3"
 tokio-rustls = { version = "0.26.2", default-features = false }
 ipnet = "2.11.0"
 postgres-protocol = "0.6.10"
+hickory-resolver = { version = "0.26.3", default-features = false, features = ["system-config", "tokio"] }
+rand = "0.10.0"
 
 [build-dependencies]
 blake2 = "0.11.0"
