@@ -142,6 +142,8 @@ class ApplicationServicesHandler:
                     for event in events:
                         events_by_room.setdefault(event.room_id, []).append(event)
 
+                    notified_services: dict[str, ApplicationService] = {}
+
                     async def handle_event(event: EventBase) -> None:
                         # Gather interested services
                         services = await self._get_services_for_event(event)
@@ -174,6 +176,7 @@ class ApplicationServicesHandler:
                             self.scheduler.enqueue_for_appservice(
                                 service, events=[event]
                             )
+                            notified_services[service.id] = service
 
                         now = self.clock.time_msec()
                         ts = event_to_received_ts[event.event_id]
@@ -196,6 +199,13 @@ class ApplicationServicesHandler:
                             ],
                             consumeErrors=True,
                         )
+                    )
+
+                    # The scheduler queues events in memory. Only move the position
+                    # forward once they are stored in transactions, otherwise a
+                    # restart loses the events still queued.
+                    await self.scheduler.wait_for_events_stored(
+                        notified_services.values()
                     )
 
                     await self.store.set_appservice_last_pos(upper_bound)

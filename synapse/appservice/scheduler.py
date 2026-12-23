@@ -65,6 +65,8 @@ from typing import (
     Sequence,
 )
 
+from twisted.internet import defer
+
 from synapse.appservice import (
     ApplicationService,
     ApplicationServiceState,
@@ -73,7 +75,7 @@ from synapse.appservice import (
 )
 from synapse.appservice.api import ApplicationServiceApi
 from synapse.events import EventBase
-from synapse.logging.context import run_in_background
+from synapse.logging.context import make_deferred_yieldable, run_in_background
 from synapse.storage.databases.main import DataStore
 from synapse.types import DeviceListUpdates, JsonMapping
 from synapse.util.clock import Clock, DelayedCallWrapper
@@ -166,6 +168,24 @@ class ApplicationServiceScheduler:
         # Kick off a new application service transaction
         self.queuer.start_background_request(appservice)
 
+    async def wait_for_events_stored(
+        self, services: Iterable[ApplicationService]
+    ) -> None:
+        """
+        Wait until the persistent events enqueued for the given services so far
+        are no longer only in memory: each has been written to a transaction in the
+        database and the transaction has been sent (if the service is down, it is
+        kept for the recoverer).
+
+        Callers use this to move a stream position forward only past events that
+        survive a restart.
+
+        Raises:
+            Exception: if events could not be stored in a transaction.
+        """
+        for service in services:
+            await self.queuer.wait_for_events_stored(service)
+
 
 class _ServiceQueuer:
     """Queue of events waiting to be sent to appservices.
@@ -187,6 +207,15 @@ class _ServiceQueuer:
 
         # the appservices which currently have a transaction in flight
         self.requests_in_flight: set[str] = set()
+        # the appservices with persistent events taken from the queue, but not yet
+        # stored in a transaction and sent
+        self._events_in_flight: set[str] = set()
+        # the appservices with persistent events that were taken from the queue,
+        # but could not be stored in a transaction (until a caller has been told)
+        self._events_lost: set[str] = set()
+        # dict of {service_id: [deferred]}: callers waiting for the events of the
+        # service to be stored
+        self._stored_waiters: dict[str, list["defer.Deferred[None]"]] = {}
         self.txn_ctrl = txn_ctrl
         self._msc3202_transaction_extensions_enabled: bool = (
             hs.config.experimental.msc3202_transaction_extensions
@@ -203,17 +232,41 @@ class _ServiceQueuer:
 
         self.hs.run_as_background_process("as-sender", self._send_request, service)
 
+    async def wait_for_events_stored(self, service: ApplicationService) -> None:
+        """Wait until no persistent event for this service is only in memory.
+
+        Raises:
+            Exception: if events for this service could not be stored.
+        """
+        if self.queued_events.get(service.id) or service.id in self._events_in_flight:
+            waiter: "defer.Deferred[None]" = defer.Deferred()
+            self._stored_waiters.setdefault(service.id, []).append(waiter)
+            await make_deferred_yieldable(waiter)
+
+        if service.id in self._events_lost:
+            self._events_lost.discard(service.id)
+            raise RuntimeError(
+                "Events for AS ID %s could not be stored in a transaction" % service.id
+            )
+
+    def _wake_waiters(self, service: ApplicationService) -> None:
+        for waiter in self._stored_waiters.pop(service.id, []):
+            waiter.callback(None)
+
     async def _send_request(self, service: ApplicationService) -> None:
         # sanity-check: we shouldn't get here if this service already has a sender
         # running.
         assert service.id not in self.requests_in_flight
 
         self.requests_in_flight.add(service.id)
+        drained = False
         try:
             while True:
                 all_events = self.queued_events.get(service.id, [])
                 events = all_events[:MAX_PERSISTENT_EVENTS_PER_TRANSACTION]
                 del all_events[:MAX_PERSISTENT_EVENTS_PER_TRANSACTION]
+                if events:
+                    self._events_in_flight.add(service.id)
 
                 all_events_ephemeral = self.queued_ephemeral.get(service.id, [])
                 ephemeral = all_events_ephemeral[:MAX_EPHEMERAL_EVENTS_PER_TRANSACTION]
@@ -256,6 +309,7 @@ class _ServiceQueuer:
                     # at least one entry, otherwise False
                     and not device_list_summary
                 ):
+                    drained = True
                     return
 
                 one_time_keys_count: TransactionOneTimeKeysCount | None = None
@@ -276,7 +330,7 @@ class _ServiceQueuer:
                     )
 
                 try:
-                    await self.txn_ctrl.send(
+                    stored = await self.txn_ctrl.send(
                         service,
                         events,
                         ephemeral,
@@ -285,10 +339,27 @@ class _ServiceQueuer:
                         unused_fallback_keys,
                         device_list_summary,
                     )
+                    if events and not stored:
+                        self._events_lost.add(service.id)
                 except Exception:
                     logger.exception("AS request failed")
+                    if events:
+                        self._events_lost.add(service.id)
+
+                self._events_in_flight.discard(service.id)
+                if not self.queued_events.get(service.id):
+                    self._wake_waiters(service)
         finally:
             self.requests_in_flight.discard(service.id)
+            if not drained:
+                # The sender stopped with an error, taking events out of the queue
+                # (or leaving them in it) that no transaction holds.
+                if service.id in self._events_in_flight or self.queued_events.get(
+                    service.id
+                ):
+                    self._events_lost.add(service.id)
+                self._events_in_flight.discard(service.id)
+                self._wake_waiters(service)
 
     async def _compute_msc3202_otk_counts_and_fallback_keys(
         self,
@@ -372,7 +443,7 @@ class _TransactionController:
         one_time_keys_count: TransactionOneTimeKeysCount | None = None,
         unused_fallback_keys: TransactionUnusedFallbackKeys | None = None,
         device_list_summary: DeviceListUpdates | None = None,
-    ) -> None:
+    ) -> bool:
         """
         Create a transaction with the given data and send to the provided
         application service.
@@ -387,12 +458,18 @@ class _TransactionController:
             unused_fallback_keys: Lists of unused fallback keys for relevant
                 appservice devices in the transaction.
             device_list_summary: The device list summary to include in the transaction.
+
+        Returns:
+            False if the transaction could not be created in the database, so its
+            events are stored nowhere; True otherwise, also if sending failed (a
+            recoverer then retries the stored transaction).
         """
+        stored = False
         try:
             service_is_up = await self._is_service_up(service)
             # Don't create empty txns when in recovery mode (ephemeral events are dropped)
             if not service_is_up and not events:
-                return
+                return True
 
             txn = await self.store.create_appservice_txn(
                 service=service,
@@ -403,6 +480,7 @@ class _TransactionController:
                 unused_fallback_keys=unused_fallback_keys or {},
                 device_list_summary=device_list_summary or DeviceListUpdates(),
             )
+            stored = True
             if service_is_up:
                 sent = await txn.send(self.as_api)
                 if sent:
@@ -412,6 +490,7 @@ class _TransactionController:
         except Exception:
             logger.exception("Error creating appservice transaction")
             run_in_background(self._on_txn_fail, service)
+        return stored
 
     async def on_recovered(self, recoverer: "_Recoverer") -> None:
         logger.info(
