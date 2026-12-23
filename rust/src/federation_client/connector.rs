@@ -14,18 +14,42 @@
 
 //! New connections: which address to connect to, and when.
 
-use std::{io, net::SocketAddr, pin::pin, time::Duration};
+use std::{
+    fmt,
+    future::Future,
+    io,
+    net::SocketAddr,
+    pin::{pin, Pin},
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use futures::{
-    future::{select, Either},
+    future::{select, BoxFuture, Either},
     stream::FuturesUnordered,
     StreamExt,
 };
+use http::Uri;
+use hyper_util::{
+    client::legacy::connect::{Connected, Connection},
+    rt::TokioIo,
+};
+use tokio_rustls::client::TlsStream;
 
 use crate::{
     clock::Clock,
-    federation_client::transport::{BoxedIo, Transport},
+    federation_client::{
+        dns::{LookupFailure, Resolver},
+        error::AttemptFailure,
+        notices::Notice,
+        server_name::ServerName,
+        tls::{TlsError, TlsPolicy},
+        transport::{BoxedIo, Transport},
+    },
 };
+
+const DEFAULT_PORT: u16 = 8448;
 
 /// How long after starting one attempt `connect` starts the next.
 const ATTEMPT_DELAY: Duration = Duration::from_millis(300);
@@ -80,6 +104,234 @@ pub async fn connect(
         }
     }
     Err(last_error)
+}
+
+tokio::task_local! {
+    /// The timeout of the request being sent: hyper hands a connector only the
+    /// URI.
+    static REQUEST_TIMEOUT: Duration;
+}
+
+/// Runs `fut`. A connection it opens gives up after `timeout`, even if hyper
+/// leaves it to finish in the background because the request took another one.
+pub async fn with_connect_timeout<F: Future>(timeout: Duration, fut: F) -> F::Output {
+    REQUEST_TIMEOUT.scope(timeout, fut).await
+}
+
+/// Opens TLS connections for hyper's pool. The URI's authority is the server
+/// name as written, which is also the pool key; the port defaults to 8448.
+#[derive(Clone)]
+pub struct Connector {
+    inner: Arc<ConnectorInner>,
+}
+
+struct ConnectorInner {
+    transport: Arc<dyn Transport>,
+    resolver: Resolver,
+    tls: TlsPolicy,
+    clock: Clock,
+}
+
+impl Connector {
+    pub fn new(
+        transport: Arc<dyn Transport>,
+        resolver: Resolver,
+        tls: TlsPolicy,
+        clock: Clock,
+    ) -> Self {
+        Connector {
+            inner: Arc::new(ConnectorInner {
+                transport,
+                resolver,
+                tls,
+                clock,
+            }),
+        }
+    }
+}
+
+impl tower_service::Service<Uri> for Connector {
+    type Response = TlsConnection;
+    type Error = ConnectFailure;
+    type Future = BoxFuture<'static, Result<TlsConnection, ConnectFailure>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), ConnectFailure>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let inner = Arc::clone(&self.inner);
+        let timeout = REQUEST_TIMEOUT
+            .try_with(|timeout| *timeout)
+            .unwrap_or(CONNECT_TIMEOUT);
+        Box::pin(async move {
+            let mut notices = Vec::new();
+            let result = match select(
+                pin!(inner.connect(&uri, &mut notices)),
+                pin!(inner.clock.sleep(timeout)),
+            )
+            .await
+            {
+                Either::Left((result, _)) => result,
+                Either::Right(_) => Err(ConnectError::Connect(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("connecting to {uri} timed out"),
+                ))),
+            };
+            result.map_err(|error| ConnectFailure { error, notices })
+        })
+    }
+}
+
+impl ConnectorInner {
+    async fn connect(
+        &self,
+        uri: &Uri,
+        notices: &mut Vec<Notice>,
+    ) -> Result<TlsConnection, ConnectError> {
+        let server = uri
+            .authority()
+            .and_then(|authority| ServerName::parse(authority.as_str()).ok())
+            .ok_or_else(|| {
+                ConnectError::Connect(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("no server name in {uri}"),
+                ))
+            })?;
+        let port = server.port().unwrap_or(DEFAULT_PORT);
+        // `host_str` has brackets around an IPv6 address (`[::1]`), which the
+        // notices and the TLS name must not have.
+        let host = server
+            .ip()
+            .map_or_else(|| server.host_str().to_owned(), |ip| ip.to_string());
+        let failed = |error: &dyn fmt::Display| Notice::ConnectFailed {
+            host: host.clone(),
+            port,
+            error: error.to_string(),
+        };
+
+        let addrs = match server.ip() {
+            Some(ip) => vec![SocketAddr::new(ip, port)],
+            None => self
+                .resolver
+                .addresses(&host, port)
+                .await
+                .inspect_err(|failure| {
+                    if let LookupFailure::Blocked(ips) = failure {
+                        for &ip in ips {
+                            notices.push(Notice::AddressBlocked {
+                                ip,
+                                host: host.clone(),
+                            });
+                        }
+                    }
+                    notices.push(failed(failure));
+                })
+                .map_err(ConnectError::Lookup)?,
+        };
+        let io = connect(&*self.transport, &addrs, &self.clock)
+            .await
+            .inspect_err(|error| notices.push(failed(error)))
+            .map_err(ConnectError::Connect)?;
+        let stream = self
+            .tls
+            .handshake(io, &host)
+            .await
+            .map_err(ConnectError::Tls)?;
+        Ok(TlsConnection(TokioIo::new(stream)))
+    }
+}
+
+/// A connection that couldn't be opened. hyper returns it boxed inside its own
+/// error if the request fails with it, and drops it if the request took another
+/// connection.
+#[derive(Debug)]
+pub struct ConnectFailure {
+    pub error: ConnectError,
+    pub notices: Vec<Notice>,
+}
+
+impl fmt::Display for ConnectFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for ConnectFailure {}
+
+/// Why a new connection couldn't be opened.
+#[derive(Debug)]
+pub enum ConnectError {
+    Lookup(LookupFailure),
+    Connect(io::Error),
+    Tls(TlsError),
+}
+
+impl ConnectError {
+    /// An owned copy, as hyper only lends its error's source.
+    pub fn to_attempt_failure(&self) -> AttemptFailure {
+        let copy = |error: &io::Error| io::Error::new(error.kind(), error.to_string());
+        match self {
+            ConnectError::Lookup(LookupFailure::Failed(error)) => {
+                AttemptFailure::Lookup(LookupFailure::Failed(copy(error)))
+            }
+            ConnectError::Lookup(LookupFailure::NoAddresses) => {
+                AttemptFailure::Lookup(LookupFailure::NoAddresses)
+            }
+            ConnectError::Lookup(LookupFailure::Blocked(ips)) => {
+                AttemptFailure::Lookup(LookupFailure::Blocked(ips.clone()))
+            }
+            ConnectError::Connect(error) => AttemptFailure::Connect(copy(error)),
+            ConnectError::Tls(error) => AttemptFailure::Tls(error.clone()),
+        }
+    }
+}
+
+impl fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConnectError::Lookup(failure) => failure.fmt(f),
+            ConnectError::Connect(error) => error.fmt(f),
+            ConnectError::Tls(error) => error.fmt(f),
+        }
+    }
+}
+
+/// A TLS connection in the form hyper's pool takes.
+pub struct TlsConnection(TokioIo<TlsStream<BoxedIo>>);
+
+impl Connection for TlsConnection {
+    fn connected(&self) -> Connected {
+        Connected::new()
+    }
+}
+
+impl hyper::rt::Read for TlsConnection {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl hyper::rt::Write for TlsConnection {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
 }
 
 #[cfg(test)]
