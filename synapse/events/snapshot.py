@@ -19,7 +19,7 @@
 #
 #
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, TypeVar
 
 import attr
 from immutabledict import immutabledict
@@ -27,13 +27,15 @@ from immutabledict import immutabledict
 from synapse.appservice import ApplicationService
 from synapse.events import EventBase
 from synapse.logging.opentracing import tag_args, trace
-from synapse.types import JsonDict, StateMap
+from synapse.types import JsonDict, StateMap, StateMapDelta
 
 if TYPE_CHECKING:
     from synapse.storage.controllers import StorageControllers
     from synapse.storage.databases import StateGroupDataStore
     from synapse.storage.databases.main import DataStore
     from synapse.types.state import StateFilter
+
+_V = TypeVar("_V")
 
 
 class UnpersistedEventContextBase(ABC):
@@ -116,8 +118,8 @@ class EventContext(UnpersistedEventContextBase):
             difference between state groups.
 
             The keys are a tuple of two integers: the initial group and final state group.
-            The corresponding value is a state map representing the state delta between
-            these state groups.
+            The corresponding value is the state delta between these state groups. A
+            key that maps to `None` is removed.
 
             The dictionary is expected to have at most two entries with state groups of:
 
@@ -133,7 +135,7 @@ class EventContext(UnpersistedEventContextBase):
     """
 
     _storage: "StorageControllers"
-    state_group_deltas: dict[tuple[int, int], StateMap[str]]
+    state_group_deltas: dict[tuple[int, int], StateMapDelta]
     rejected: str | None = None
     _state_group: int | None = None
     state_group_before_event: int | None = None
@@ -149,7 +151,7 @@ class EventContext(UnpersistedEventContextBase):
         state_group_before_event: int | None,
         state_delta_due_to_event: StateMap[str] | None,
         partial_state: bool,
-        state_group_deltas: dict[tuple[int, int], StateMap[str]],
+        state_group_deltas: dict[tuple[int, int], StateMapDelta],
     ) -> "EventContext":
         return EventContext(
             storage=storage,
@@ -358,7 +360,7 @@ class UnpersistedEventContext(UnpersistedEventContextBase):
     state_group_after_event: int | None
     state_delta_due_to_event: StateMap[str] | None
     prev_group_for_state_group_before_event: int | None
-    delta_ids_to_state_group_before_event: StateMap[str] | None
+    delta_ids_to_state_group_before_event: StateMapDelta | None
     partial_state: bool
     state_map_before_event: StateMap[str] | None = None
 
@@ -472,11 +474,11 @@ class UnpersistedEventContext(UnpersistedEventContextBase):
             partial_state=self.partial_state,
         )
 
-    def _build_state_group_deltas(self) -> dict[tuple[int, int], StateMap]:
+    def _build_state_group_deltas(self) -> dict[tuple[int, int], StateMapDelta]:
         """
         Collect deltas between the state groups associated with this context
         """
-        state_group_deltas = {}
+        state_group_deltas: dict[tuple[int, int], StateMapDelta] = {}
 
         # if we know the state group before the event and after the event, add them and the
         # state delta between them to state_group_deltas
@@ -510,8 +512,8 @@ class UnpersistedEventContext(UnpersistedEventContextBase):
 
 
 def _encode_state_group_delta(
-    state_group_delta: dict[tuple[int, int], StateMap[str]],
-) -> list[tuple[int, int, list[tuple[str, str, str]] | None]]:
+    state_group_delta: dict[tuple[int, int], StateMapDelta],
+) -> list[tuple[int, int, list[tuple[str, str, str | None]] | None]]:
     if not state_group_delta:
         return []
 
@@ -523,8 +525,8 @@ def _encode_state_group_delta(
 
 
 def _decode_state_group_delta(
-    input: list[tuple[int, int, list[tuple[str, str, str]]]],
-) -> dict[tuple[int, int], StateMap[str]]:
+    input: list[tuple[int, int, list[tuple[str, str, str | None]]]],
+) -> dict[tuple[int, int], StateMapDelta]:
     if not input:
         return {}
 
@@ -538,8 +540,8 @@ def _decode_state_group_delta(
 
 
 def _encode_state_dict(
-    state_dict: StateMap[str] | None,
-) -> list[tuple[str, str, str]] | None:
+    state_dict: StateMap[_V] | None,
+) -> list[tuple[str, str, _V]] | None:
     """Since dicts of (type, state_key) -> event_id cannot be serialized in
     JSON we need to convert them to a form that can.
     """
@@ -550,8 +552,8 @@ def _encode_state_dict(
 
 
 def _decode_state_dict(
-    input: list[tuple[str, str, str]] | None,
-) -> StateMap[str] | None:
+    input: list[tuple[str, str, _V]] | None,
+) -> StateMap[_V] | None:
     """Decodes a state dict encoded using `_encode_state_dict` above"""
     if input is None:
         return None

@@ -41,8 +41,8 @@ from synapse.state import (
     _make_state_cache_entry,
     _state_map_size,
 )
-from synapse.types import JsonDict, MutableStateMap, StateMap
-from synapse.types.state import StateFilter
+from synapse.types import JsonDict, MutableStateMap, StateMap, StateMapDelta
+from synapse.types.state import StateFilter, StateMapWithDelta
 from synapse.util import MutableOverlayMapping
 from synapse.util.macaroons import MacaroonGenerator
 
@@ -123,7 +123,7 @@ class _DummyStore:
         event_id: str,
         room_id: str,
         prev_group: int | None,
-        delta_ids: StateMap[str] | None,
+        delta_ids: StateMapDelta | None,
         current_state_ids: StateMap[str] | None,
     ) -> int:
         state_group = self._next_group
@@ -132,8 +132,9 @@ class _DummyStore:
         if current_state_ids is None:
             assert prev_group is not None
             assert delta_ids is not None
-            current_state_ids = dict(self._group_to_state[prev_group])
-            current_state_ids.update(delta_ids)
+            current_state_ids = StateMapWithDelta(
+                self._group_to_state[prev_group], delta_ids
+            )
 
         self._group_to_state[state_group] = dict(current_state_ids)
 
@@ -155,7 +156,7 @@ class _DummyStore:
 
     async def get_state_group_delta(
         self, name: str
-    ) -> tuple[int | None, StateMap[str] | None]:
+    ) -> tuple[int | None, StateMapDelta | None]:
         return None, None
 
     def register_events(self, events: Iterable[EventBase]) -> None:
@@ -906,9 +907,8 @@ class StateTestCase(unittest.TestCase):
             ("d", ""): "E",
         }
 
-        # old_state_1 has fewer differences to new_state than old_state_2, but
-        # the delta involves deleting a key, which isn't allowed in the deltas,
-        # so we should pick old_state_2 as the prev_group.
+        # old_state_1 has fewer differences to new_state than old_state_2, so
+        # we should pick it as the prev_group, although the delta removes a key.
 
         # `old_state_1` has two differences: `a` and `e`
         old_state_1 = {
@@ -929,9 +929,8 @@ class StateTestCase(unittest.TestCase):
 
         entry = _make_state_cache_entry(new_state, {1: old_state_1, 2: old_state_2})
 
-        self.assertEqual(entry.prev_group, 2)
+        self.assertEqual(entry.prev_group, 1)
 
-        # There are three changes from `old_state_2` to `new_state`
-        self.assertEqual(
-            entry.delta_ids, {("a", ""): "E", ("c", ""): "E", ("d", ""): "E"}
-        )
+        # There are two changes from `old_state_1` to `new_state`, and the
+        # removed key maps to `None`.
+        self.assertEqual(entry.delta_ids, {("a", ""): "E", ("e", ""): None})

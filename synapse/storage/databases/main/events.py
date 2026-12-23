@@ -78,6 +78,7 @@ from synapse.types import (
     JsonDict,
     MutableStateMap,
     StateMap,
+    StateMapDelta,
     StrCollection,
     UserID,
     get_domain_from_id,
@@ -153,6 +154,17 @@ class DeltaState:
     to_delete: list[tuple[str, str]]
     to_insert: StateMap[str]
     no_longer_in_room: bool = False
+
+    @staticmethod
+    def from_state_map_delta(delta: StateMapDelta) -> "DeltaState":
+        """Build the update to current state from a delta between two state
+        groups."""
+        return DeltaState(
+            to_delete=[key for key, event_id in delta.items() if event_id is None],
+            to_insert={
+                key: event_id for key, event_id in delta.items() if event_id is not None
+            },
+        )
 
     def is_noop(self) -> bool:
         """Whether this state delta is actually empty"""
