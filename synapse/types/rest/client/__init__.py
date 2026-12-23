@@ -473,3 +473,476 @@ class SlidingSyncBody(RequestBodyModel):
         if value is not None:
             assert len(value) <= 100, f"Max lists: 100 but saw {len(value)}"
         return value
+
+
+class LegacySlidingSyncBody(RequestBodyModel):
+    """
+    Legacy old-draft MSC4186 Sliding Sync API request body.
+    (See documentation on LegacySlidingSyncRestServlet)
+
+    Should be considered frozen; don't change the definition.
+    To be removed in: https://github.com/element-hq/synapse/issues/20605
+
+    Attributes:
+        conn_id: An optional string to identify this connection to the server.
+            Only one sliding sync connection is allowed per given conn_id (empty
+            or not).
+        lists: Sliding window API. A map of list key to list information
+            (:class:`SlidingSyncList`). Max lists: 100. The list keys should be
+            arbitrary strings which the client is using to refer to the list. Keep this
+            small as it needs to be sent a lot. Max length: 64 bytes.
+        room_subscriptions: Room subscription API. A map of room ID to room subscription
+            information. Used to subscribe to a specific room. Sometimes clients know
+            exactly which room they want to get information about e.g by following a
+            permalink or by refreshing a webapp currently viewing a specific room. The
+            sliding window API alone is insufficient for this use case because there's
+            no way to say "please track this room explicitly".
+        extensions: Extensions API. A map of extension key to extension config.
+    """
+
+    def convert(self) -> SlidingSyncBody:
+        return SlidingSyncBody.model_construct(
+            conn_id=self.conn_id,
+            lists=(
+                {
+                    list_key: sliding_sync_list.convert()
+                    for list_key, sliding_sync_list in self.lists.items()
+                }
+                if self.lists is not None
+                else None
+            ),
+            room_subscriptions=(
+                {
+                    room_id: room_subscription.convert()
+                    for room_id, room_subscription in self.room_subscriptions.items()
+                }
+                if self.room_subscriptions is not None
+                else None
+            ),
+            extensions=(
+                self.extensions.convert() if self.extensions is not None else None
+            ),
+        )
+
+    class CommonRoomParameters(RequestBodyModel):
+        """
+        Common parameters shared between the sliding window and room subscription APIs.
+
+        Attributes:
+            required_state: Required state for each room returned. An array of event
+                type and state key tuples. Elements in this array are ORd together to
+                produce the final set of state events to return. One unique exception is
+                when you request all state events via `["*", "*"]`. When used, all state
+                events are returned by default, and additional entries FILTER OUT the
+                returned set of state events. These additional entries cannot use `*`
+                themselves. For example, `["*", "*"], ["m.room.member",
+                "@alice:example.com"]` will *exclude* every `m.room.member` event
+                *except* for `@alice:example.com`, and include every other state event.
+                In addition, `["*", "*"], ["m.space.child", "*"]` is an error, the
+                `m.space.child` filter is not required as it would have been returned
+                anyway.
+            timeline_limit: The maximum number of timeline events to return per response.
+                (Max 1000 messages)
+        """
+
+        required_state: list[
+            Annotated[tuple[StrictStr, StrictStr], Field(strict=False)]
+        ]
+        timeline_limit: Annotated[int, Field(le=1000, strict=True)]
+
+    class SlidingSyncList(CommonRoomParameters):
+        """
+        Attributes:
+            ranges: Sliding window ranges. If this field is missing, no sliding window
+                is used and all rooms are returned in this list. Integers are
+                *inclusive*.
+            slow_get_all_rooms: Just get all rooms (for clients that don't want to deal with
+                sliding windows). When true, the `ranges` field is ignored.
+            required_state: Required state for each room returned. An array of event
+                type and state key tuples. Elements in this array are ORd together to
+                produce the final set of state events to return.
+
+                One unique exception is when you request all state events via `["*",
+                "*"]`. When used, all state events are returned by default, and
+                additional entries FILTER OUT the returned set of state events. These
+                additional entries cannot use `*` themselves. For example, `["*", "*"],
+                ["m.room.member", "@alice:example.com"]` will *exclude* every
+                `m.room.member` event *except* for `@alice:example.com`, and include
+                every other state event. In addition, `["*", "*"], ["m.space.child",
+                "*"]` is an error, the `m.space.child` filter is not required as it
+                would have been returned anyway.
+
+                Room members can be lazily-loaded by using the special `$LAZY` state key
+                (`["m.room.member", "$LAZY"]`). Typically, when you view a room, you
+                want to retrieve all state events except for m.room.member events which
+                you want to lazily load. To get this behaviour, clients can send the
+                following::
+
+                    {
+                        "required_state": [
+                            // activate lazy loading
+                            ["m.room.member", "$LAZY"],
+                            // request all state events _except_ for m.room.member
+                            events which are lazily loaded
+                            ["*", "*"]
+                        ]
+                    }
+
+            timeline_limit: The maximum number of timeline events to return per response.
+            filters: Filters to apply to the list before sorting.
+        """
+
+        def convert(self) -> SlidingSyncBody.SlidingSyncList:
+            return SlidingSyncBody.SlidingSyncList.model_construct(
+                required_state=self.required_state,
+                timeline_limit=self.timeline_limit,
+                ranges=self.ranges,
+                slow_get_all_rooms=self.slow_get_all_rooms,
+                filters=self.filters.convert() if self.filters is not None else None,
+            )
+
+        class Filters(RequestBodyModel):
+            """
+            All fields are applied with AND operators, hence if `is_dm: True` and
+            `is_encrypted: True` then only Encrypted DM rooms will be returned. The
+            absence of fields implies no filter on that criteria: it does NOT imply
+            `False`. These fields may be expanded through use of extensions.
+
+            Attributes:
+                is_dm: Flag which only returns rooms present (or not) in the DM section
+                    of account data. If unset, both DM rooms and non-DM rooms are returned.
+                    If False, only non-DM rooms are returned. If True, only DM rooms are
+                    returned.
+                spaces: Filter the room based on the space they belong to according to
+                    `m.space.child` state events. If multiple spaces are present, a room can
+                    be part of any one of the listed spaces (OR'd). The server will inspect
+                    the `m.space.child` state events for the JOINED space room IDs given.
+                    Servers MUST NOT navigate subspaces. It is up to the client to give a
+                    complete list of spaces to navigate. Only rooms directly mentioned as
+                    `m.space.child` events in these spaces will be returned. Unknown spaces
+                    or spaces the user is not joined to will be ignored.
+                is_encrypted: Flag which only returns rooms which have an
+                    `m.room.encryption` state event. If unset, both encrypted and
+                    unencrypted rooms are returned. If `False`, only unencrypted rooms are
+                    returned. If `True`, only encrypted rooms are returned.
+                is_invite: Flag which only returns rooms the user is currently invited
+                    to. If unset, both invited and joined rooms are returned. If `False`, no
+                    invited rooms are returned. If `True`, only invited rooms are returned.
+                room_types: If specified, only rooms where the `m.room.create` event has
+                    a `type` matching one of the strings in this array will be returned. If
+                    this field is unset, all rooms are returned regardless of type. This can
+                    be used to get the initial set of spaces for an account. For rooms which
+                    do not have a room type, use `null`/`None` to include them.
+                not_room_types: Same as `room_types` but inverted. This can be used to
+                    filter out spaces from the room list. If a type is in both `room_types`
+                    and `not_room_types`, then `not_room_types` wins and they are not included
+                    in the result.
+                room_name_like: Filter the room name. Case-insensitive partial matching
+                    e.g 'foo' matches 'abFooab'. The term 'like' is inspired by SQL 'LIKE',
+                    and the text here is similar to '%foo%'.
+                tags: Filter the room based on its room tags. If multiple tags are
+                    present, a room can have any one of the listed tags (OR'd).
+                not_tags: Filter the room based on its room tags. Takes priority over
+                    `tags`. For example, a room with tags A and B with filters `tags: [A]`
+                    `not_tags: [B]` would NOT be included because `not_tags` takes priority over
+                    `tags`. This filter is useful if your rooms list does NOT include the
+                    list of favourite rooms again.
+            """
+
+            def convert(self) -> SlidingSyncBody.SlidingSyncList.Filters:
+                return SlidingSyncBody.SlidingSyncList.Filters.model_construct(
+                    is_dm=self.is_dm,
+                    spaces=self.spaces,
+                    is_encrypted=self.is_encrypted,
+                    is_invite=self.is_invite,
+                    room_types=self.room_types,
+                    not_room_types=self.not_room_types,
+                    room_name_like=self.room_name_like,
+                    tags=self.tags,
+                    not_tags=self.not_tags,
+                )
+
+            is_dm: StrictBool | None = None
+            spaces: list[StrictStr] | None = None
+            is_encrypted: StrictBool | None = None
+            is_invite: StrictBool | None = None
+            room_types: list[StrictStr | None] | None = None
+            not_room_types: list[StrictStr | None] | None = None
+            room_name_like: StrictStr | None = None
+            tags: list[StrictStr] | None = None
+            not_tags: list[StrictStr] | None = None
+
+        ranges: (
+            list[
+                Annotated[
+                    tuple[
+                        Annotated[int, Field(ge=0, strict=True)],
+                        Annotated[int, Field(ge=0, strict=True)],
+                    ],
+                    Field(strict=False),
+                ]
+            ]
+            | None
+        ) = None
+        slow_get_all_rooms: StrictBool | None = False
+        filters: Filters | None = None
+
+    class RoomSubscription(CommonRoomParameters):
+        def convert(self) -> SlidingSyncBody.RoomSubscription:
+            return SlidingSyncBody.RoomSubscription.model_construct(
+                required_state=self.required_state,
+                timeline_limit=self.timeline_limit,
+            )
+
+    class Extensions(RequestBodyModel):
+        """The extensions section of the request.
+
+        Extensions MUST have an `enabled` flag which defaults to `false`. If a client
+        sends an unknown extension name, the server MUST ignore it (or else backwards
+        compatibility between clients and servers is broken when a newer client tries to
+        communicate with an older server).
+        """
+
+        def convert(self) -> SlidingSyncBody.Extensions:
+            return SlidingSyncBody.Extensions.model_construct(
+                to_device=(
+                    SlidingSyncBody.Extensions.ToDeviceExtension.model_construct(
+                        enabled=self.to_device.enabled,
+                        limit=self.to_device.limit,
+                        since=self.to_device.since,
+                    )
+                    if self.to_device is not None
+                    else None
+                ),
+                e2ee=(
+                    SlidingSyncBody.Extensions.E2eeExtension.model_construct(
+                        enabled=self.e2ee.enabled,
+                    )
+                    if self.e2ee is not None
+                    else None
+                ),
+                account_data=(
+                    SlidingSyncBody.Extensions.AccountDataExtension.model_construct(
+                        enabled=self.account_data.enabled,
+                        lists=self.account_data.lists,
+                        rooms=self.account_data.rooms,
+                    )
+                    if self.account_data is not None
+                    else None
+                ),
+                receipts=(
+                    SlidingSyncBody.Extensions.ReceiptsExtension.model_construct(
+                        enabled=self.receipts.enabled,
+                        lists=self.receipts.lists,
+                        rooms=self.receipts.rooms,
+                    )
+                    if self.receipts is not None
+                    else None
+                ),
+                typing=(
+                    SlidingSyncBody.Extensions.TypingExtension.model_construct(
+                        enabled=self.typing.enabled,
+                        lists=self.typing.lists,
+                        rooms=self.typing.rooms,
+                    )
+                    if self.typing is not None
+                    else None
+                ),
+                thread_subscriptions=(
+                    SlidingSyncBody.Extensions.ThreadSubscriptionsExtension.model_construct(
+                        enabled=self.thread_subscriptions.enabled,
+                        limit=self.thread_subscriptions.limit,
+                    )
+                    if self.thread_subscriptions is not None
+                    else None
+                ),
+                sticky_events=(
+                    SlidingSyncBody.Extensions.StickyEventsExtension.model_construct(
+                        enabled=self.sticky_events.enabled,
+                        limit=self.sticky_events.limit,
+                        lists=self.sticky_events.lists,
+                        rooms=self.sticky_events.rooms,
+                    )
+                    if self.sticky_events is not Absent
+                    else Absent
+                ),
+                profiles=(
+                    SlidingSyncBody.Extensions.ProfilesExtension.model_construct(
+                        enabled=self.profiles.enabled,
+                        fields=self.profiles.fields,
+                    )
+                    if self.profiles is not Absent
+                    else Absent
+                ),
+            )
+
+        class ToDeviceExtension(RequestBodyModel):
+            """The to-device extension (MSC3885)
+
+            Attributes:
+                enabled
+                limit: Maximum number of to-device messages to return
+                since: The `next_batch` from the previous sync response
+            """
+
+            enabled: StrictBool | None = False
+            limit: StrictInt = 100
+            since: StrictStr | None = None
+
+            @field_validator("since")
+            @classmethod
+            def since_token_check(cls, value: StrictStr | None) -> StrictStr | None:
+                # `since` comes in as an opaque string token but we know that it's just
+                # an integer representing the position in the device inbox stream. We
+                # want to pre-validate it to make sure it works fine in downstream code.
+                if value is None:
+                    return value
+
+                try:
+                    int(value)
+                except ValueError:
+                    raise ValueError(
+                        "'extensions.to_device.since' is invalid (should look like an int)"
+                    )
+
+                return value
+
+        class E2eeExtension(RequestBodyModel):
+            """The E2EE device extension (MSC3884)
+
+            Attributes:
+                enabled
+            """
+
+            enabled: StrictBool = False
+
+        class AccountDataExtension(RequestBodyModel):
+            """The Account Data extension (MSC4548, previously MSC3959)
+
+            Attributes:
+                enabled
+                lists: List of list keys (from the Sliding Window API) to apply this
+                    extension to.
+                rooms: List of room IDs (from the Room Subscription API) to apply this
+                    extension to.
+            """
+
+            enabled: StrictBool = False
+            # Process all lists defined in the Sliding Window API. (This is the default.)
+            lists: list[StrictStr] = [SlidingSync.EXTENSION_WILDCARD]
+            # Process all room subscriptions defined in the Room Subscription API. (This is the default.)
+            rooms: list[StrictStr] = [SlidingSync.EXTENSION_WILDCARD]
+
+        class ReceiptsExtension(RequestBodyModel):
+            """The Receipts extension (MSC4551, previously MSC3960)
+
+            Attributes:
+                enabled
+                lists: List of list keys (from the Sliding Window API) to apply this
+                    extension to.
+                rooms: List of room IDs (from the Room Subscription API) to apply this
+                    extension to.
+            """
+
+            enabled: StrictBool = False
+            # Process all lists defined in the Sliding Window API. (This is the default.)
+            lists: list[StrictStr] = [SlidingSync.EXTENSION_WILDCARD]
+            # Process all room subscriptions defined in the Room Subscription API. (This is the default.)
+            rooms: list[StrictStr] = [SlidingSync.EXTENSION_WILDCARD]
+
+        class TypingExtension(RequestBodyModel):
+            """The Typing Notification extension (MSC4508, previously MSC3961)
+
+            Attributes:
+                enabled
+                lists: List of list keys (from the Sliding Window API) to apply this
+                    extension to.
+                rooms: List of room IDs (from the Room Subscription API) to apply this
+                    extension to.
+            """
+
+            enabled: StrictBool = False
+            # Process all lists defined in the Sliding Window API. (This is the default.)
+            lists: list[StrictStr] = [SlidingSync.EXTENSION_WILDCARD]
+            # Process all room subscriptions defined in the Room Subscription API. (This is the default.)
+            rooms: list[StrictStr] = [SlidingSync.EXTENSION_WILDCARD]
+
+        class ThreadSubscriptionsExtension(RequestBodyModel):
+            """The Thread Subscriptions extension (MSC4308)
+
+            Attributes:
+                enabled
+                limit: maximum number of subscription changes to return (default 100)
+            """
+
+            enabled: StrictBool = False
+            limit: StrictInt = 100
+
+        class StickyEventsExtension(RequestBodyModel):
+            """The Sticky Events extension (MSC4354 / MSC4480)
+
+            Attributes:
+                enabled
+                limit: maximum number of sticky events to return per room. Defaults
+                    to, and is capped at, `StickyEvent.MAX_EVENTS_PER_ROOM_IN_SLIDING_SYNC`.
+                lists: List of list keys (from the Sliding Window API) to apply this
+                    extension to.
+                rooms: List of room IDs (from the Room Subscription API) to apply this
+                    extension to.
+            """
+
+            enabled: StrictBool = False
+            limit: NonNegativeStrictInt = (
+                StickyEvent.MAX_EVENTS_PER_ROOM_IN_SLIDING_SYNC
+            )
+            # Process all lists defined in the Sliding Window API. (This is the default.)
+            lists: list[StrictStr] = [SlidingSync.EXTENSION_WILDCARD]
+            # Process all room subscriptions defined in the Room Subscription API. (This is the default.)
+            rooms: list[StrictStr] = [SlidingSync.EXTENSION_WILDCARD]
+
+        class ProfilesExtension(RequestBodyModel):
+            """The Profile Updates extension (MSC4262)
+
+            Attributes:
+                enabled
+                fields: List of fields to filter upon (optional)
+            """
+
+            enabled: StrictBool = False
+            # Optionally filter on specific fields
+            fields: list[StrictStr] | AbsentType = Absent
+
+        to_device: ToDeviceExtension | None = None
+        e2ee: E2eeExtension | None = None
+        account_data: AccountDataExtension | None = None
+        receipts: ReceiptsExtension | None = None
+        typing: TypingExtension | None = None
+        thread_subscriptions: ThreadSubscriptionsExtension | None = Field(
+            None, alias="io.element.msc4308.thread_subscriptions"
+        )
+        sticky_events: StickyEventsExtension | AbsentType = Field(
+            Absent, alias="org.matrix.msc4354.sticky_events"
+        )
+        profiles: ProfilesExtension | AbsentType = Field(
+            Absent, alias="org.matrix.msc4262.profiles"
+        )
+
+    conn_id: StrictStr | None = None
+    lists: (
+        dict[
+            Annotated[str, StringConstraints(max_length=64, strict=True)],
+            SlidingSyncList,
+        ]
+        | None
+    ) = None
+    room_subscriptions: dict[StrictStr, RoomSubscription] | None = None
+    extensions: Extensions | None = None
+
+    @field_validator("lists")
+    @classmethod
+    def lists_length_check(
+        cls, value: dict[str, SlidingSyncList] | None
+    ) -> dict[str, SlidingSyncList] | None:
+        if value is not None:
+            assert len(value) <= 100, f"Max lists: 100 but saw {len(value)}"
+        return value
