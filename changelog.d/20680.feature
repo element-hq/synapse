@@ -1,0 +1,1 @@
+Add stable support for the rendezvous API used to sign in with a QR code, as per [MSC4388](https://github.com/matrix-org/matrix-spec-proposals/pull/4388), enabled by default when the MAS integration is enabled. It can now also be enabled without the MAS integration. The unstable endpoint is retained for backwards compatibility.
