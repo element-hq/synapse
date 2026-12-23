@@ -16,14 +16,11 @@
 
 use std::{
     net::IpAddr,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex,
-    },
+    sync::{atomic::AtomicBool, Mutex},
 };
 
 /// An event for Python to log.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
     /// `host` resolved to `ip`, which the IP policy blocks.
     AddressBlocked { ip: IpAddr, host: String },
@@ -37,27 +34,21 @@ pub enum Notice {
     },
 }
 
-/// What Python reads about an attempt besides its result.
+/// What Python reads about an attempt whatever its outcome, including
+/// cancellation, which returns no result.
 #[derive(Default)]
 pub struct AttemptState {
     /// Set once response headers arrive.
     pub headers_reached: AtomicBool,
-    finished: AtomicBool,
     notices: Mutex<Vec<Notice>>,
 }
 
 impl AttemptState {
-    /// Ignored once the attempt has finished: hyper can leave a connect running
-    /// after its request took another connection, and what happens to it then is
-    /// not part of the attempt's outcome.
-    pub fn record(&self, notice: Notice) {
-        if !self.finished.load(Ordering::Acquire) {
-            self.notices.lock().expect("notices poisoned").push(notice);
-        }
-    }
-
-    pub fn finish(&self) {
-        self.finished.store(true, Ordering::Release);
+    pub fn record(&self, notices: impl IntoIterator<Item = Notice>) {
+        self.notices
+            .lock()
+            .expect("notices poisoned")
+            .extend(notices);
     }
 
     pub fn take_notices(&self) -> Vec<Notice> {

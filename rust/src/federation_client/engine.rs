@@ -14,12 +14,7 @@
 
 //! HTTP/1.1 requests over pooled connections.
 
-use std::{
-    error::Error as _,
-    pin::pin,
-    sync::{atomic::Ordering, Arc},
-    time::Duration,
-};
+use std::{error::Error as _, pin::pin, sync::atomic::Ordering, time::Duration};
 
 use bytes::Bytes;
 use futures::future::{select, Either};
@@ -33,7 +28,7 @@ use hyper_util::{
 use crate::{
     clock::Clock,
     federation_client::{
-        connector::{with_attempt, ConnectFailure, Connector},
+        connector::{with_connect_timeout, ConnectFailure, Connector},
         error::{AttemptFailure, Phase},
         notices::AttemptState,
     },
@@ -92,12 +87,12 @@ impl Engine {
         &self,
         request: Request<Full<Bytes>>,
         timeout: Duration,
-        state: &Arc<AttemptState>,
+        state: &AttemptState,
     ) -> Result<HttpResponse, AttemptFailure> {
         let exchange = async {
-            let response = with_attempt(Arc::clone(state), timeout, self.client.request(request))
+            let response = with_connect_timeout(timeout, self.client.request(request))
                 .await
-                .map_err(request_failure)?;
+                .map_err(|error| request_failure(error, state))?;
             state.headers_reached.store(true, Ordering::Release);
             let (parts, body) = response.into_parts();
             let body = body
@@ -119,7 +114,7 @@ impl Engine {
                 body,
             })
         };
-        let result = match select(pin!(exchange), pin!(self.clock.sleep(timeout))).await {
+        match select(pin!(exchange), pin!(self.clock.sleep(timeout))).await {
             Either::Left((result, _)) => result,
             Either::Right(_) => Err(AttemptFailure::Timeout(
                 if state.headers_reached.load(Ordering::Acquire) {
@@ -128,19 +123,24 @@ impl Engine {
                     Phase::BeforeHeaders
                 },
             )),
-        };
-        state.finish();
-        result
+        }
     }
 }
 
-/// A failure before response headers.
-fn request_failure(error: hyper_util::client::legacy::Error) -> AttemptFailure {
+/// A failure before response headers. If the request failed because its connect
+/// did, the connect's notices are recorded on `state`.
+fn request_failure(
+    error: hyper_util::client::legacy::Error,
+    state: &AttemptState,
+) -> AttemptFailure {
     match error
         .source()
         .and_then(|source| source.downcast_ref::<ConnectFailure>())
     {
-        Some(failure) => failure.to_attempt_failure(),
+        Some(failure) => {
+            state.record(failure.notices.iter().cloned());
+            failure.error.to_attempt_failure()
+        }
         None => AttemptFailure::ConnectionLost(Phase::BeforeHeaders, error.into()),
     }
 }

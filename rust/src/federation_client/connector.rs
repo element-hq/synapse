@@ -42,7 +42,7 @@ use crate::{
     federation_client::{
         dns::{LookupFailure, Resolver},
         error::AttemptFailure,
-        notices::{AttemptState, Notice},
+        notices::Notice,
         server_name::ServerName,
         tls::{TlsError, TlsPolicy},
         transport::{BoxedIo, Transport},
@@ -107,20 +107,15 @@ pub async fn connect(
 }
 
 tokio::task_local! {
-    /// The attempt a request belongs to and its timeout: hyper hands a connector
-    /// only the URI.
-    static ATTEMPT: (Arc<AttemptState>, Duration);
+    /// The timeout of the request being sent: hyper hands a connector only the
+    /// URI.
+    static REQUEST_TIMEOUT: Duration;
 }
 
-/// Runs `fut` as part of the attempt with `state` and `timeout`. A connection it
-/// opens records notices on `state` and gives up after `timeout`, even if hyper
+/// Runs `fut`. A connection it opens gives up after `timeout`, even if hyper
 /// leaves it to finish in the background because the request took another one.
-pub async fn with_attempt<F: Future>(
-    state: Arc<AttemptState>,
-    timeout: Duration,
-    fut: F,
-) -> F::Output {
-    ATTEMPT.scope((state, timeout), fut).await
+pub async fn with_connect_timeout<F: Future>(timeout: Duration, fut: F) -> F::Output {
+    REQUEST_TIMEOUT.scope(timeout, fut).await
 }
 
 /// Opens TLS connections for hyper's pool. The URI's authority is the server
@@ -166,22 +161,24 @@ impl tower_service::Service<Uri> for Connector {
 
     fn call(&mut self, uri: Uri) -> Self::Future {
         let inner = Arc::clone(&self.inner);
-        let (state, timeout) = ATTEMPT
-            .try_with(|(state, timeout)| (Arc::clone(state), *timeout))
-            .unwrap_or_else(|_| (Arc::default(), CONNECT_TIMEOUT));
+        let timeout = REQUEST_TIMEOUT
+            .try_with(|timeout| *timeout)
+            .unwrap_or(CONNECT_TIMEOUT);
         Box::pin(async move {
-            match select(
-                pin!(inner.connect(&uri, &state)),
+            let mut notices = Vec::new();
+            let result = match select(
+                pin!(inner.connect(&uri, &mut notices)),
                 pin!(inner.clock.sleep(timeout)),
             )
             .await
             {
                 Either::Left((result, _)) => result,
-                Either::Right(_) => Err(ConnectFailure::Connect(io::Error::new(
+                Either::Right(_) => Err(ConnectError::Connect(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("connecting to {uri} timed out"),
                 ))),
-            }
+            };
+            result.map_err(|error| ConnectFailure { error, notices })
         })
     }
 }
@@ -190,13 +187,13 @@ impl ConnectorInner {
     async fn connect(
         &self,
         uri: &Uri,
-        state: &AttemptState,
-    ) -> Result<TlsConnection, ConnectFailure> {
+        notices: &mut Vec<Notice>,
+    ) -> Result<TlsConnection, ConnectError> {
         let server = uri
             .authority()
             .and_then(|authority| ServerName::parse(authority.as_str()).ok())
             .ok_or_else(|| {
-                ConnectFailure::Connect(io::Error::new(
+                ConnectError::Connect(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("no server name in {uri}"),
                 ))
@@ -207,12 +204,10 @@ impl ConnectorInner {
         let host = server
             .ip()
             .map_or_else(|| server.host_str().to_owned(), |ip| ip.to_string());
-        let failed = |error: &dyn fmt::Display| {
-            state.record(Notice::ConnectFailed {
-                host: host.clone(),
-                port,
-                error: error.to_string(),
-            })
+        let failed = |error: &dyn fmt::Display| Notice::ConnectFailed {
+            host: host.clone(),
+            port,
+            error: error.to_string(),
         };
 
         let addrs = match server.ip() {
@@ -224,69 +219,83 @@ impl ConnectorInner {
                 .inspect_err(|failure| {
                     if let LookupFailure::Blocked(ips) = failure {
                         for &ip in ips {
-                            state.record(Notice::AddressBlocked {
+                            notices.push(Notice::AddressBlocked {
                                 ip,
                                 host: host.clone(),
                             });
                         }
                     }
-                    failed(failure)
+                    notices.push(failed(failure));
                 })
-                .map_err(ConnectFailure::Lookup)?,
+                .map_err(ConnectError::Lookup)?,
         };
         let io = connect(&*self.transport, &addrs, &self.clock)
             .await
-            .inspect_err(|error| failed(error))
-            .map_err(ConnectFailure::Connect)?;
+            .inspect_err(|error| notices.push(failed(error)))
+            .map_err(ConnectError::Connect)?;
         let stream = self
             .tls
             .handshake(io, &host)
             .await
-            .map_err(ConnectFailure::Tls)?;
+            .map_err(ConnectError::Tls)?;
         Ok(TlsConnection(TokioIo::new(stream)))
     }
 }
 
-/// Why a new connection couldn't be opened. hyper returns it boxed inside its
-/// own error.
+/// A connection that couldn't be opened. hyper returns it boxed inside its own
+/// error if the request fails with it, and drops it if the request took another
+/// connection.
 #[derive(Debug)]
-pub enum ConnectFailure {
+pub struct ConnectFailure {
+    pub error: ConnectError,
+    pub notices: Vec<Notice>,
+}
+
+impl fmt::Display for ConnectFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for ConnectFailure {}
+
+/// Why a new connection couldn't be opened.
+#[derive(Debug)]
+pub enum ConnectError {
     Lookup(LookupFailure),
     Connect(io::Error),
     Tls(TlsError),
 }
 
-impl ConnectFailure {
+impl ConnectError {
     /// An owned copy, as hyper only lends its error's source.
     pub fn to_attempt_failure(&self) -> AttemptFailure {
         let copy = |error: &io::Error| io::Error::new(error.kind(), error.to_string());
         match self {
-            ConnectFailure::Lookup(LookupFailure::Failed(error)) => {
+            ConnectError::Lookup(LookupFailure::Failed(error)) => {
                 AttemptFailure::Lookup(LookupFailure::Failed(copy(error)))
             }
-            ConnectFailure::Lookup(LookupFailure::NoAddresses) => {
+            ConnectError::Lookup(LookupFailure::NoAddresses) => {
                 AttemptFailure::Lookup(LookupFailure::NoAddresses)
             }
-            ConnectFailure::Lookup(LookupFailure::Blocked(ips)) => {
+            ConnectError::Lookup(LookupFailure::Blocked(ips)) => {
                 AttemptFailure::Lookup(LookupFailure::Blocked(ips.clone()))
             }
-            ConnectFailure::Connect(error) => AttemptFailure::Connect(copy(error)),
-            ConnectFailure::Tls(error) => AttemptFailure::Tls(error.clone()),
+            ConnectError::Connect(error) => AttemptFailure::Connect(copy(error)),
+            ConnectError::Tls(error) => AttemptFailure::Tls(error.clone()),
         }
     }
 }
 
-impl fmt::Display for ConnectFailure {
+impl fmt::Display for ConnectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ConnectFailure::Lookup(failure) => failure.fmt(f),
-            ConnectFailure::Connect(error) => error.fmt(f),
-            ConnectFailure::Tls(error) => error.fmt(f),
+            ConnectError::Lookup(failure) => failure.fmt(f),
+            ConnectError::Connect(error) => error.fmt(f),
+            ConnectError::Tls(error) => error.fmt(f),
         }
     }
 }
-
-impl std::error::Error for ConnectFailure {}
 
 /// A TLS connection in the form hyper's pool takes.
 pub struct TlsConnection(TokioIo<TlsStream<BoxedIo>>);

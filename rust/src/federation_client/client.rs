@@ -84,7 +84,7 @@ impl Client {
         let destination = request.destination.as_str();
         if let Some(ip) = request.destination.ip() {
             if self.ip_policy.blocks(ip) {
-                state.record(Notice::IpBlocked { ip });
+                state.record([Notice::IpBlocked { ip }]);
                 return Err(AttemptFailure::IpBlocked);
             }
         }
@@ -199,8 +199,11 @@ mod tests {
         /// Connections the server saw closed.
         closed: AtomicUsize,
         refuse_connects: bool,
-        /// Connect number n waits for its gate.
+        /// Connect number n waits for its gate, and is refused if the gate's
+        /// sender is dropped.
         gates: Mutex<HashMap<usize, oneshot::Receiver<()>>>,
+        /// Connects refused by their gate.
+        gate_refusals: AtomicUsize,
         /// Connections that never answer the TLS handshake.
         stalls: Mutex<Vec<usize>>,
         /// The address of each connect.
@@ -282,7 +285,10 @@ mod tests {
             }
             let gate = self.0.gates.lock().unwrap().remove(&n);
             if let Some(gate) = gate {
-                gate.await.unwrap();
+                if gate.await.is_err() {
+                    self.0.gate_refusals.fetch_add(1, SeqCst);
+                    return Err(io::ErrorKind::ConnectionRefused.into());
+                }
             }
             let (client, server) = duplex(1 << 16);
             tokio::spawn(Arc::clone(&self.0).serve(n, server));
@@ -579,6 +585,45 @@ mod tests {
                 .unwrap();
         });
         assert_eq!(server.connects.load(SeqCst), 2);
+    }
+
+    /// A connect left in the background fails while its request is still waiting
+    /// for a response on the connection it took instead.
+    #[test]
+    fn a_failed_background_connect_is_not_logged() {
+        let server = Arc::new(Server::default());
+        let (first_reply, receive) = oneshot::channel();
+        server.reply(Reply::Later(receive));
+        let (second_reply, receive) = oneshot::channel();
+        server.reply(Reply::Later(receive));
+        let (gate_sender, gate) = oneshot::channel();
+        server.gates.lock().unwrap().insert(1, gate);
+        let client = client(&server, &VirtualTime::new(0));
+        let (first_state, second_state) = (Arc::default(), Arc::default());
+        run(async {
+            let first = client.attempt(get("example.com"), &first_state);
+            let second = async {
+                until(|| server.requests().len() == 1).await;
+                client.attempt(get("example.com"), &second_state).await
+            };
+            let steps = async {
+                // The second request starts its own connect, then takes the
+                // first's connection.
+                until(|| server.connects.load(SeqCst) == 2).await;
+                first_reply.send(OK).unwrap();
+                until(|| server.requests().len() == 2).await;
+                // Its connect fails before its response arrives.
+                drop(gate_sender);
+                until(|| server.gate_refusals.load(SeqCst) == 1).await;
+                second_reply.send(OK).unwrap();
+            };
+            let (first, second, ()) = futures::join!(first, second, steps);
+            first.unwrap();
+            second.unwrap();
+        });
+        let connections: Vec<_> = server.requests().iter().map(|(n, _)| *n).collect();
+        assert_eq!(connections, [0, 0]);
+        assert_eq!(second_state.take_notices(), []);
     }
 
     #[test]
