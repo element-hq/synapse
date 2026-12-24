@@ -1,0 +1,148 @@
+# Cases for the rule in `rules/pyo3-dunder-key-not-pyany.yml`: the rule must flag
+# each `invalid` case and leave each `valid` case alone. Run them with
+# `ast-grep test --config .config/ast-grep/sgconfig.yml --skip-snapshot-tests`.
+id: pyo3-dunder-key-not-pyany
+valid:
+  # Keys of any type, which the methods convert themselves.
+  - |
+    impl AnyKeys {
+        fn __contains__(&self, key: &Bound<'_, PyAny>) -> bool {
+            unimplemented!()
+        }
+    }
+  - |
+    impl AnyKeys {
+        fn __getitem__<'py>(&self, key: Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+            unimplemented!()
+        }
+    }
+  - |
+    impl AnyKeys {
+        fn __delitem__(&mut self, py: Python<'_>, key: Borrowed<'_, '_, PyAny>) -> PyResult<()> {
+            unimplemented!()
+        }
+    }
+  - |
+    impl AnyKeys {
+        fn __getitem__(slf: PyRef<'_, Self>, key: Py<PyAny>) -> PyResult<Py<PyAny>> {
+            unimplemented!()
+        }
+    }
+  - |
+    impl AnyKeys {
+        fn __contains__(&self, key: PyObject) -> bool {
+            unimplemented!()
+        }
+    }
+  - |
+    impl AnyKeys {
+        fn __delitem__(&mut self, key: &pyo3::Bound<'_, pyo3::PyAny>) -> PyResult<()> {
+            unimplemented!()
+        }
+    }
+  - |
+    impl AnyKeys {
+        fn __contains__(
+            slf: PyRef<'_, Self>,
+            key: &Bound<'_, PyAny>,
+        ) -> bool {
+            unimplemented!()
+        }
+    }
+  # Methods the rule leaves alone.
+  - |
+    impl OutOfScope {
+        fn __setitem__(&mut self, key: &str, value: &str) -> PyResult<()> {
+            unimplemented!()
+        }
+    }
+  - |
+    impl OutOfScope {
+        fn __eq__(&self, other: &Self) -> bool {
+            unimplemented!()
+        }
+    }
+  - |
+    impl OutOfScope {
+        fn contains(&self, key: &str) -> bool {
+            unimplemented!()
+        }
+    }
+  - |
+    impl OutOfScope {
+        fn get(&self, key: &str) -> Option<String> {
+            unimplemented!()
+        }
+    }
+invalid:
+  # Keys of a concrete type, which PyO3 fails to convert from other objects.
+  - |
+    impl ConcreteKeys {
+        fn __contains__(&self, key: &str) -> bool {
+            unimplemented!()
+        }
+    }
+  - |
+    impl ConcreteKeys {
+        fn __contains__(&self, key: String) -> bool {
+            unimplemented!()
+        }
+    }
+  - |
+    impl ConcreteKeys {
+        fn __contains__(&self, key: &Bound<'_, PyString>) -> bool {
+            unimplemented!()
+        }
+    }
+  - |
+    impl ConcreteKeys {
+        fn __getitem__(&self, key: &str) -> PyResult<String> {
+            unimplemented!()
+        }
+    }
+  - |
+    impl ConcreteKeys {
+        fn __getitem__(&self, key: String) -> PyResult<String> {
+            unimplemented!()
+        }
+    }
+  - |
+    impl ConcreteKeys {
+        fn __getitem__(&self, key: &Bound<'_, PyString>) -> PyResult<String> {
+            unimplemented!()
+        }
+    }
+  - |
+    impl ConcreteKeys {
+        fn __delitem__(&mut self, key: &str) -> PyResult<()> {
+            unimplemented!()
+        }
+    }
+  - |
+    impl ConcreteKeys {
+        fn __delitem__(&mut self, key: String) -> PyResult<()> {
+            unimplemented!()
+        }
+    }
+  - |
+    impl ConcreteKeys {
+        fn __delitem__(&mut self, key: &Bound<'_, PyString>) -> PyResult<()> {
+            unimplemented!()
+        }
+    }
+  - |
+    impl ConcreteKeys {
+        fn __contains__(
+            slf: PyRef<'_, Self>,
+            key: i64,
+        ) -> bool {
+            unimplemented!()
+        }
+    }
+  # The form of `Event.__getitem__` in `rust/src/events/mod.rs`.
+  - |
+    impl ConcreteKeys {
+        fn __getitem__<'py>(&self, py: Python<'py>, key: &str) -> PyResult<Bound<'py, PyAny>> {
+            unimplemented!()
+        }
+    }
