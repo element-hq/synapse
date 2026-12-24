@@ -60,8 +60,11 @@ reverse proxy is using.
 due to exceeding maximum upload size) must return a
 [standard Matrix error response](https://spec.matrix.org/latest/client-server-api/#standard-error-response)
 in JSON format rather than the proxy's default HTML error page. Ensure your
-reverse proxy is configured to return an appropriate Matrix `errcode` (such as
-`M_TOO_LARGE` for HTTP 413 responses) on `/_matrix` and `/_synapse/client` routes.
+reverse proxy is configured to return
+[an appropriate Matrix `errcode`](https://spec.matrix.org/latest/client-server-api/#common-error-codes)
+on `/_matrix` and `/_synapse/client` routes. If a suitable errcode
+does not exist (note that endpoints in the Matrix spec can define
+their own `errcode` values as well) then one should use `M_UNKNOWN`.
 
 ### nginx
 
@@ -93,13 +96,15 @@ server {
 
         # Return a standard Matrix JSON error instead of nginx's default HTML 413 page
         error_page 413 = @matrix_too_large;
-    
-    # Synapse responses may be chunked, which is an HTTP/1.1 feature.
-    proxy_http_version 1.1;
+
+        # Synapse responses may be chunked, which is an HTTP/1.1 feature.
+        proxy_http_version 1.1;
     }
 
     location @matrix_too_large {
         default_type application/json;
+        # `always` is required for nginx to add the header to error responses
+        add_header Access-Control-Allow-Origin * always;
         return 413 '{"errcode":"M_TOO_LARGE","error":"Upload exceeds maximum allowed size"}';
     }
 }
@@ -122,7 +127,12 @@ Add New Proxy-Host
 		- Forward Hostname / IP: localhost # IP address or hostname where Synapse is hosted. Bare-metal or Container.
 		- Forward Port: 8008
 		- Click on the gear icon to display a custom configuration field. Increase client_max_body_size to match max_upload_size defined in homeserver.yaml
-			- Enter this in the Custom Field: client_max_body_size 50M;
+			- Enter this in the Custom Field:
+      ```nginx
+      client_max_body_size 50M;
+      # Return a standard Matrix JSON error instead of nginx's default HTML 413 page
+      error_page 413 = @matrix_too_large;
+      ```
 
 	- Tab SSL/TLS
 		- Choose your SSL/TLS certificate and preferred settings.
@@ -140,6 +150,13 @@ Add New Proxy-Host
       		  return 200 '{"m.homeserver": {"base_url": "https://matrix.example.com"}}';
       		  add_header Content-Type application/json;
       		  add_header "Access-Control-Allow-Origin" *;
+			}
+
+			location @matrix_too_large {
+			    default_type application/json;
+			    # `always` is required for nginx to add the header to error responses
+			    add_header Access-Control-Allow-Origin * always;
+			    return 413 '{"errcode":"M_TOO_LARGE","error":"Request content is too large"}';
 			}
 
 ```
