@@ -97,6 +97,7 @@ from synapse.handlers.event_auth import EventAuthHandler
 from synapse.handlers.events import EventHandler, EventStreamHandler
 from synapse.handlers.federation import FederationHandler
 from synapse.handlers.federation_event import FederationEventHandler
+from synapse.handlers.fermion_arbiter import FermionArbiterHandler
 from synapse.handlers.identity import IdentityHandler
 from synapse.handlers.initial_sync import InitialSyncHandler
 from synapse.handlers.matrixrtc_livekit import MatrixRtcLiveKitHandler
@@ -1073,6 +1074,10 @@ class HomeServer(metaclass=abc.ABCMeta):
     @cache_in_self
     def get_federation_registry(self) -> FederationHandlerRegistry:
         return FederationHandlerRegistry(self)
+
+    @cache_in_self
+    def get_fermion_arbiter_handler(self) -> FermionArbiterHandler:
+        return FermionArbiterHandler(self)
 
     @cache_in_self
     def get_server_announcements_handler(self) -> ServerAnnouncementsHandler:

@@ -454,3 +454,17 @@ class ExperimentalConfig(Config):
         self.photon_shared_to_device_enabled: bool = experimental.get(
             "photon_shared_to_device_enabled", False
         )
+
+        # Fermion: this server acts as the arbiter of the rooms that name it,
+        # ordering their MLS commits (see `synapse.handlers.fermion_arbiter`),
+        # and relays its users' reports to the arbiters of other rooms.
+        # Advertised in `/versions` as
+        # `org.matrix.experimental.fermion.arbiter`.
+        #
+        # The arbiter runs on the main process only: its endpoints
+        # (`/_matrix/client/unstable/org.matrix.experimental.fermion.v1/` and
+        # `/_matrix/federation/unstable/org.matrix.experimental.fermion.v1/`)
+        # must not be routed to workers.
+        self.fermion_arbiter_enabled: bool = experimental.get(
+            "fermion_arbiter_enabled", False
+        )

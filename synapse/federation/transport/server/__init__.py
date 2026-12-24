@@ -38,6 +38,9 @@ from synapse.federation.transport.server.federation import (
     FederationUnstableClientKeysClaimServlet,
     FederationUnstableGetExtremitiesServlet,
 )
+from synapse.federation.transport.server.fermion import (
+    FERMION_ARBITER_SERVLET_CLASSES,
+)
 from synapse.http.server import HttpServer, JsonResource
 from synapse.http.servlet import (
     parse_boolean_from_args,
@@ -344,6 +347,21 @@ def register_servlets(
             ):
                 continue
 
+            servletclass(
+                hs=hs,
+                authenticator=authenticator,
+                ratelimiter=ratelimiter,
+                server_name=hs.hostname,
+            ).register(resource)
+
+    # The arbiter keeps state in memory, so it is only served by the main
+    # process (see `synapse.handlers.fermion_arbiter`).
+    if (
+        "federation" in servlet_groups
+        and hs.config.experimental.fermion_arbiter_enabled
+        and hs.config.worker.worker_app is None
+    ):
+        for servletclass in FERMION_ARBITER_SERVLET_CLASSES:
             servletclass(
                 hs=hs,
                 authenticator=authenticator,

@@ -58,6 +58,7 @@ from .event_push_actions import EventPushActionsStore
 from .events_bg_updates import EventsBackgroundUpdatesStore
 from .events_forward_extremities import EventForwardExtremitiesStore
 from .experimental_features import ExperimentalFeaturesStore
+from .fermion_arbiter import FermionArbiterStore
 from .filtering import FilteringWorkerStore
 from .keys import KeyStore
 from .lock import LockStore
@@ -167,6 +168,7 @@ class DataStore(
     TaskSchedulerWorkerStore,
     SlidingSyncStore,
     DelayedEventsStore,
+    FermionArbiterStore,
 ):
     def __init__(
         self,
