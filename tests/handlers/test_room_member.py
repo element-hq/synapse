@@ -456,6 +456,12 @@ class RoomMemberMasterHandlerTestCase(HomeserverTestCase):
         room_id = self.helper.create_room_as(
             self.alice, is_public=True, tok=self.alice_token
         )
+        self.helper.send_state(
+            room_id,
+            EventTypes.GuestAccess,
+            {"guest_access": "can_join"},
+            tok=self.alice_token,
+        )
         channel = self.make_request(
             "POST", "/_matrix/client/v3/register?kind=guest", {}
         )
