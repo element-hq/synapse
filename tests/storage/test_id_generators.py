@@ -131,6 +131,9 @@ class MultiWriterIdGeneratorBase(HomeserverTestCase):
         """Similate a replication event for the given instance."""
 
         writer = self.instances[instance_name]
+        if writer._instance_name not in writer._writers:
+            # Not all generators instances are writers
+            return
         token = writer.get_current_token_for_writer(instance_name)
         for generator in self.instances.values():
             if writer != generator:
@@ -467,6 +470,526 @@ class MultiWriterIdGeneratorTestCase(MultiWriterIdGeneratorBase):
         self.assertEqual(id_gen.get_positions(), {"master": 9})
         id_gen_worker.advance("master", 9)
         self.assertEqual(id_gen_worker.get_positions(), {"master": 9})
+
+
+class SequenceGeneratorDriftTestCase(MultiWriterIdGeneratorBase):
+    """
+    Postgres High Availability can cause sequences to drift on failover and switchback.
+    Test that this behavior does not break Synapse. Failover causes sequences to jump
+    forward, switchback causes sequences to rewind.
+    """
+
+    if not USE_POSTGRES_FOR_TESTS:
+        skip = "Requires Postgres"
+
+    def _bump_sequence(self, stream_id: int) -> None:
+        """Tweak the Postgres sequence directly"""
+
+        def _bump_sequence_txn(txn: LoggingTransaction) -> None:
+            txn.execute("SELECT setval('foobar_seq', ?)", (stream_id,))
+
+        self.get_success(
+            self.db_pool.runInteraction("_bump_sequence", _bump_sequence_txn)
+        )
+
+    def _get_actual_sequence_value(self) -> int:
+        """
+        Use the pgview for Postgres sequences, which is more reliable than the
+        sequence data row.
+        """
+
+        def _get_actual_sequence_inner(txn: LoggingTransaction) -> int:
+            txn.execute(
+                "SELECT last_value FROM pg_sequences WHERE sequencename = 'foobar_seq'",
+            )
+            row = txn.fetchone()
+            assert row is not None
+            return row[0]
+
+        return self.get_success(
+            self.db_pool.runInteraction(
+                "_get_actual_sequence_value", _get_actual_sequence_inner
+            )
+        )
+
+    def get_next_token(self, stream_gen: MultiWriterIdGenerator) -> None:
+        """Advance the sequence"""
+        # Return value not needed for these tests
+        self.get_success(
+            self.db_pool.runInteraction("get_next_token", stream_gen.get_next_txn)
+        )
+
+    def test_sequence_after_failover_post_restart(self) -> None:
+        """
+        Test that a Postgres sequence can be repaired after a failover during Synapse
+        bootstrap. This tests that a sequence unexpectedly larger correctly prepares
+        positions during startup. The correct behavior is a checkpoint increment of the
+        sequence.
+        """
+        # Prefill table with 5 rows written by 'master'
+        self._insert_rows("master", 5)
+
+        # Creating an ID generator is how we test-simulate starting Synapse
+        id_gen_1 = self._create_id_generator()
+
+        self.assertEqual(id_gen_1.get_positions(), {"master": 5})
+        self.assertEqual(id_gen_1.get_current_token_for_writer("master"), 5)
+
+        # Bump the sequence in Postgres directly. This will not change Synapse's known
+        # position
+        self._bump_sequence(5 + 30)
+
+        # We bumped the sequence, that does not update the Positions...
+        self.assertEqual(id_gen_1.get_positions(), {"master": 5})
+        self.assertEqual(id_gen_1.get_current_token_for_writer("master"), 5)
+        # ...but does change the sequence as expected.
+        self.assertEqual(self._get_actual_sequence_value(), 35)
+
+        # Creating a new id generator is as close to restarting Synapse as we can get.
+        # Continue using the "master" as the writer.
+        id_gen_2 = self._create_id_generator()
+
+        # Recall that initializing a new writer while the sequence is not as expected
+        # will generate a stream checkpoint by incrementing the value. So, +1 of the 35
+        # expected.
+        self.assertEqual(id_gen_2.get_positions(), {"master": 36})
+        self.assertEqual(id_gen_2.get_current_token_for_writer("master"), 36)
+
+        self.assertEqual(self._get_actual_sequence_value(), 36)
+
+    def test_sequence_after_switchback_post_restart(self) -> None:
+        """
+        Test that a Postgres sequence can be repaired after a switchback during Synapse
+        bootstrap. This test that a sequence unexpectedly changed to a smaller value
+        does not prevent or hide new data entries inside that gap by disallowing using
+        values inside such a gap.
+        """
+        # Prefill table with 35 rows written by 'master'
+        self._insert_rows("master", 35)
+
+        # Creating an ID generator is how we test-simulate starting Synapse
+        id_gen_1 = self._create_id_generator()
+
+        self.assertEqual(id_gen_1.get_positions(), {"master": 35})
+        self.assertEqual(id_gen_1.get_current_token_for_writer("master"), 35)
+
+        # Drop the sequence in Postgres directly. This will not change Synapse's known
+        # position
+        self._bump_sequence(5)
+
+        # We bumped the sequence, that does not update the Positions...
+        self.assertEqual(id_gen_1.get_positions(), {"master": 35})
+        self.assertEqual(id_gen_1.get_current_token_for_writer("master"), 35)
+        # ...but does change the sequence as expected.
+        self.assertEqual(self._get_actual_sequence_value(), 5)
+
+        # Creating a new id generator is as close to restarting Synapse as we can get.
+        # Continue using the "master" as the writer.
+        id_gen_2 = self._create_id_generator()
+
+        # Sequences are reset to the last known correct value. No checkpoint here
+        self.assertEqual(id_gen_2.get_positions(), {"master": 35})
+        self.assertEqual(id_gen_2.get_current_token_for_writer("master"), 35)
+        self.assertEqual(self._get_actual_sequence_value(), 35)
+
+    def test_sequence_after_failover_live_run(self) -> None:
+        """
+        Test that a Postgres sequence can be repaired after a failover while Synapse is
+        running. This tests that a sequence unexpectedly larger than it was a moment ago
+        updates Synapse's Positions correctly instead of accidently using the new
+        sequence value.
+        """
+        # Prefill table with 5 rows written by 'master'
+        self._insert_rows("master", 5)
+
+        # Creating an ID generator is how we test-simulate starting Synapse
+        id_gen_1 = self._create_id_generator()
+
+        self.assertEqual(id_gen_1.get_positions(), {"master": 5})
+        self.assertEqual(id_gen_1.get_current_token_for_writer("master"), 5)
+
+        # Bump the sequence in Postgres directly. This will not change Synapse's known
+        # Position
+        self._bump_sequence(5 + 30)
+
+        # We bumped the sequence, that does not update the Positions...
+        self.assertEqual(id_gen_1.get_positions(), {"master": 5})
+        self.assertEqual(id_gen_1.get_current_token_for_writer("master"), 5)
+        # ...but does change the sequence as expected.
+        self.assertEqual(self._get_actual_sequence_value(), 35)
+
+        # Get the next token, this advances the sequence and updates the Position
+        self.get_next_token(id_gen_1)
+
+        # No gaps in the sequence or Position is expected. Just the increment.
+        self.assertEqual(id_gen_1.get_positions(), {"master": 36})
+        self.assertEqual(id_gen_1.get_current_token_for_writer("master"), 36)
+        self.assertEqual(self._get_actual_sequence_value(), 36)
+
+    def test_sequence_after_switchback_live_run(self) -> None:
+        """
+        Test that a Postgres sequence can be repaired after a switchback while Synapse
+        is running. Dropping the sequence unexpectedly during live serving can cause
+        gaps in data being noticed and acted on. This tests that this gap of invisible
+        data does not happen.
+        """
+        # Prefill table with 35 rows written by 'master'
+        self._insert_rows("master", 35)
+
+        # Creating an ID generator is how we test-simulate starting Synapse
+        id_gen_1 = self._create_id_generator()
+
+        self.assertEqual(id_gen_1.get_positions(), {"master": 35})
+        self.assertEqual(id_gen_1.get_current_token_for_writer("master"), 35)
+
+        # Drop the sequence in Postgres directly. This will not change Synapse's known
+        # Position
+        self._bump_sequence(5)
+
+        # We bumped the sequence, that does not update the Positions...
+        self.assertEqual(id_gen_1.get_positions(), {"master": 35})
+        self.assertEqual(id_gen_1.get_current_token_for_writer("master"), 35)
+        # ...but does change the sequence as expected.
+        self.assertEqual(self._get_actual_sequence_value(), 5)
+
+        # Get the next token, this advances the sequence and updates the Position
+        self.get_next_token(id_gen_1)
+
+        # All values should have incremented from the largest last known value.
+        self.assertEqual(id_gen_1.get_positions(), {"master": 36})
+        self.assertEqual(id_gen_1.get_current_token_for_writer("master"), 36)
+        self.assertEqual(self._get_actual_sequence_value(), 36)
+
+    def test_sequence_after_failover_post_restart_multi(self) -> None:
+        """
+        Test that a Postgres sequence can be repaired after a failover during Synapse
+        bootstrap. This tests that a sequence unexpectedly larger correctly prepares
+        positions during startup. The correct behavior is a checkpoint increment of the
+        sequence. This variation is to simulate multiple workers, some writers and one
+        reader.
+        """
+        # Prefill table with 5 rows.
+        self._insert_rows("worker1", 3)
+        self._insert_rows("worker2", 2)
+
+        # Creating an ID generator is how we test-simulate starting Synapse. Two
+        # writers, one reader.
+        worker1_id_gen_1 = self._create_id_generator("worker1", ["worker1", "worker2"])
+        worker2_id_gen_1 = self._create_id_generator("worker2", ["worker1", "worker2"])
+        worker3_id_gen_1 = self._create_id_generator("worker3", ["worker1", "worker2"])
+
+        self._replicate_all()
+        self.assertEqual(worker1_id_gen_1.get_positions(), {"worker1": 5, "worker2": 5})
+        self.assertEqual(worker2_id_gen_1.get_positions(), {"worker1": 5, "worker2": 5})
+        self.assertEqual(worker3_id_gen_1.get_positions(), {"worker1": 5, "worker2": 5})
+        self.assertEqual(worker1_id_gen_1.get_current_token_for_writer("worker1"), 5)
+        self.assertEqual(worker2_id_gen_1.get_current_token_for_writer("worker2"), 5)
+        self.assertEqual(worker3_id_gen_1.get_current_token_for_writer("worker3"), 5)
+        self.assertEqual(worker1_id_gen_1.get_minimal_local_current_token(), 5)
+        self.assertEqual(worker2_id_gen_1.get_minimal_local_current_token(), 5)
+        self.assertEqual(worker3_id_gen_1.get_minimal_local_current_token(), 5)
+
+        # Bump the sequence in Postgres directly. This will not change Synapse's known
+        # Position
+        self._bump_sequence(5 + 30)
+
+        # We bumped the sequence, that does not update the Positions...
+        self.assertEqual(worker1_id_gen_1.get_positions(), {"worker1": 5, "worker2": 5})
+        self.assertEqual(worker2_id_gen_1.get_positions(), {"worker1": 5, "worker2": 5})
+        self.assertEqual(worker3_id_gen_1.get_positions(), {"worker1": 5, "worker2": 5})
+        self.assertEqual(worker1_id_gen_1.get_current_token_for_writer("worker1"), 5)
+        self.assertEqual(worker2_id_gen_1.get_current_token_for_writer("worker2"), 5)
+        self.assertEqual(worker3_id_gen_1.get_current_token_for_writer("worker3"), 5)
+        self.assertEqual(worker1_id_gen_1.get_minimal_local_current_token(), 5)
+        self.assertEqual(worker2_id_gen_1.get_minimal_local_current_token(), 5)
+        self.assertEqual(worker3_id_gen_1.get_minimal_local_current_token(), 5)
+        # ...but does change the sequence as expected.
+        self.assertEqual(self._get_actual_sequence_value(), 35)
+
+        # Creating a new id generator is as close to restarting Synapse as we can get.
+        # Same layout as before.
+        worker1_id_gen_2 = self._create_id_generator("worker1", ["worker1", "worker2"])
+        worker2_id_gen_2 = self._create_id_generator("worker2", ["worker1", "worker2"])
+        worker3_id_gen_2 = self._create_id_generator("worker3", ["worker1", "worker2"])
+
+        # Recall that initializing a new writer while the sequence is not as expected
+        # will generate a stream checkpoint by incrementing the value. 3 generators
+        # equals 3 stream checkpoints, so 38 is the actual sequence.
+        self.assertEqual(self._get_actual_sequence_value(), 38)
+
+        self._replicate_all()
+        self.assertEqual(self._get_actual_sequence_value(), 38)
+        self.assertEqual(
+            worker1_id_gen_2.get_positions(), {"worker1": 36, "worker2": 36}
+        )
+        self.assertEqual(
+            worker2_id_gen_2.get_positions(), {"worker1": 36, "worker2": 5}
+        )
+        self.assertEqual(
+            worker3_id_gen_2.get_positions(), {"worker1": 36, "worker2": 36}
+        )
+        self.assertEqual(worker1_id_gen_2.get_current_token_for_writer("worker1"), 36)
+        self.assertEqual(worker2_id_gen_2.get_current_token_for_writer("worker2"), 36)
+        self.assertEqual(worker3_id_gen_2.get_current_token_for_writer("worker3"), 36)
+        self.assertEqual(worker1_id_gen_2.get_minimal_local_current_token(), 36)
+        self.assertEqual(worker2_id_gen_2.get_minimal_local_current_token(), 5)
+        self.assertEqual(worker3_id_gen_2.get_minimal_local_current_token(), 36)
+
+    def test_sequence_after_switchback_post_restart_multi(self) -> None:
+        """
+        Test that a Postgres sequence can be repaired after a switchback during Synapse
+        bootstrap. This test that a sequence unexpectedly changed to a smaller value
+        does not prevent or hide new data entries inside that gap by disallowing using
+        values inside such a gap. This variation is to simulate multiple workers, some
+        writers and one reader.
+        """
+        # Prefill table with 35 rows.
+        self._insert_rows("worker1", 10)
+        self._insert_rows("worker2", 25)
+
+        # Creating an ID generator is how we test-simulate starting Synapse. Two
+        # writers, one reader.
+        worker1_id_gen_1 = self._create_id_generator("worker1", ["worker1", "worker2"])
+        worker2_id_gen_1 = self._create_id_generator("worker2", ["worker1", "worker2"])
+        worker3_id_gen_1 = self._create_id_generator("worker3", ["worker1", "worker2"])
+
+        self._replicate_all()
+        self.assertEqual(
+            worker1_id_gen_1.get_positions(), {"worker1": 35, "worker2": 35}
+        )
+        self.assertEqual(
+            worker2_id_gen_1.get_positions(), {"worker1": 35, "worker2": 35}
+        )
+        self.assertEqual(
+            worker3_id_gen_1.get_positions(), {"worker1": 35, "worker2": 35}
+        )
+        self.assertEqual(worker1_id_gen_1.get_current_token_for_writer("worker1"), 35)
+        self.assertEqual(worker2_id_gen_1.get_current_token_for_writer("worker2"), 35)
+        self.assertEqual(worker3_id_gen_1.get_current_token_for_writer("worker3"), 35)
+        self.assertEqual(worker1_id_gen_1.get_minimal_local_current_token(), 35)
+        self.assertEqual(worker2_id_gen_1.get_minimal_local_current_token(), 35)
+        self.assertEqual(worker3_id_gen_1.get_minimal_local_current_token(), 35)
+
+        # Drop the sequence in Postgres directly. This will not change Synapse's known
+        # Position
+        self._bump_sequence(5)
+
+        # We bumped the sequence, that does not update the Positions...
+        self.assertEqual(
+            worker1_id_gen_1.get_positions(), {"worker1": 35, "worker2": 35}
+        )
+        self.assertEqual(
+            worker2_id_gen_1.get_positions(), {"worker1": 35, "worker2": 35}
+        )
+        self.assertEqual(
+            worker3_id_gen_1.get_positions(), {"worker1": 35, "worker2": 35}
+        )
+        self.assertEqual(worker1_id_gen_1.get_current_token_for_writer("worker1"), 35)
+        self.assertEqual(worker2_id_gen_1.get_current_token_for_writer("worker2"), 35)
+        self.assertEqual(worker3_id_gen_1.get_current_token_for_writer("worker3"), 35)
+        self.assertEqual(worker1_id_gen_1.get_minimal_local_current_token(), 35)
+        self.assertEqual(worker2_id_gen_1.get_minimal_local_current_token(), 35)
+        self.assertEqual(worker3_id_gen_1.get_minimal_local_current_token(), 35)
+        # ...but does change the sequence as expected.
+        self.assertEqual(self._get_actual_sequence_value(), 5)
+
+        # Creating a new id generator is as close to restarting Synapse as we can get.
+        worker1_id_gen_2 = self._create_id_generator("worker1", ["worker1", "worker2"])
+        worker2_id_gen_2 = self._create_id_generator("worker2", ["worker1", "worker2"])
+        worker3_id_gen_2 = self._create_id_generator("worker3", ["worker1", "worker2"])
+
+        # Lower sequence values will be increased to last known good value, based on the
+        # backing tables
+        self.assertEqual(self._get_actual_sequence_value(), 35)
+
+        self._replicate_all()
+        # There should have been no gap, value should be the same as before.
+        self.assertEqual(
+            worker1_id_gen_2.get_positions(), {"worker1": 35, "worker2": 35}
+        )
+        self.assertEqual(
+            worker2_id_gen_2.get_positions(), {"worker1": 35, "worker2": 35}
+        )
+        self.assertEqual(
+            worker3_id_gen_2.get_positions(), {"worker1": 35, "worker2": 35}
+        )
+        self.assertEqual(worker1_id_gen_2.get_current_token_for_writer("worker1"), 35)
+        self.assertEqual(worker2_id_gen_2.get_current_token_for_writer("worker2"), 35)
+        self.assertEqual(worker3_id_gen_2.get_current_token_for_writer("worker3"), 35)
+        self.assertEqual(worker1_id_gen_2.get_minimal_local_current_token(), 35)
+        self.assertEqual(worker2_id_gen_2.get_minimal_local_current_token(), 35)
+        self.assertEqual(worker3_id_gen_2.get_minimal_local_current_token(), 35)
+
+    def test_sequence_after_failover_live_run_multi(self) -> None:
+        """
+        Test that a Postgres sequence can be repaired after a failover while Synapse is
+        running. This tests that a sequence unexpectedly larger than it was a moment ago
+        updates Synapse's Positions correctly instead of accidentally using the new
+        sequence value. This variation is to simulate multiple workers, some writers and
+        one reader.
+        """
+        # Prefill table with 5 rows.
+        self._insert_rows("worker1", 3)
+        self._insert_rows("worker2", 2)
+
+        # Creating an ID generator is how we test-simulate starting Synapse. Two
+        # writers, one reader.
+        worker1_id_gen_1 = self._create_id_generator("worker1", ["worker1", "worker2"])
+        worker2_id_gen_1 = self._create_id_generator("worker2", ["worker1", "worker2"])
+        worker3_id_gen_1 = self._create_id_generator("worker3", ["worker1", "worker2"])
+
+        self._replicate_all()
+        self.assertEqual(worker1_id_gen_1.get_positions(), {"worker1": 5, "worker2": 5})
+        self.assertEqual(worker2_id_gen_1.get_positions(), {"worker1": 5, "worker2": 5})
+        self.assertEqual(worker3_id_gen_1.get_positions(), {"worker1": 5, "worker2": 5})
+        self.assertEqual(worker1_id_gen_1.get_current_token_for_writer("worker1"), 5)
+        self.assertEqual(worker2_id_gen_1.get_current_token_for_writer("worker2"), 5)
+        self.assertEqual(worker3_id_gen_1.get_current_token_for_writer("worker3"), 5)
+        self.assertEqual(worker1_id_gen_1.get_minimal_local_current_token(), 5)
+        self.assertEqual(worker2_id_gen_1.get_minimal_local_current_token(), 5)
+        self.assertEqual(worker3_id_gen_1.get_minimal_local_current_token(), 5)
+
+        # Bump the sequence in Postgres directly. This will not change Synapse's known
+        # position
+        self._bump_sequence(5 + 30)
+
+        # We bumped the sequence, that does not update the Positions...
+        self.assertEqual(worker1_id_gen_1.get_positions(), {"worker1": 5, "worker2": 5})
+        self.assertEqual(worker2_id_gen_1.get_positions(), {"worker1": 5, "worker2": 5})
+        self.assertEqual(worker3_id_gen_1.get_positions(), {"worker1": 5, "worker2": 5})
+        self.assertEqual(worker1_id_gen_1.get_current_token_for_writer("worker1"), 5)
+        self.assertEqual(worker2_id_gen_1.get_current_token_for_writer("worker2"), 5)
+        self.assertEqual(worker3_id_gen_1.get_current_token_for_writer("worker3"), 5)
+        self.assertEqual(worker1_id_gen_1.get_minimal_local_current_token(), 5)
+        self.assertEqual(worker2_id_gen_1.get_minimal_local_current_token(), 5)
+        self.assertEqual(worker3_id_gen_1.get_minimal_local_current_token(), 5)
+        # ...but does change the sequence as expected.
+        self.assertEqual(self._get_actual_sequence_value(), 35)
+
+        # Advance the stream in the normal way, should repair the sequence
+        self.get_next_token(worker1_id_gen_1)
+        self._replicate_all()
+
+        # No gaps in the sequence or Position is expected. Just the increment.
+        self.assertEqual(
+            worker1_id_gen_1.get_positions(), {"worker1": 36, "worker2": 36}
+        )
+        self.assertEqual(
+            worker2_id_gen_1.get_positions(), {"worker1": 36, "worker2": 5}
+        )
+        self.assertEqual(
+            worker3_id_gen_1.get_positions(), {"worker1": 36, "worker2": 36}
+        )
+        self.assertEqual(worker1_id_gen_1.get_current_token_for_writer("worker1"), 36)
+        self.assertEqual(worker2_id_gen_1.get_current_token_for_writer("worker2"), 36)
+        self.assertEqual(worker3_id_gen_1.get_current_token_for_writer("worker3"), 36)
+        self.assertEqual(worker1_id_gen_1.get_minimal_local_current_token(), 36)
+        self.assertEqual(worker2_id_gen_1.get_minimal_local_current_token(), 5)
+        self.assertEqual(worker3_id_gen_1.get_minimal_local_current_token(), 36)
+        self.assertEqual(self._get_actual_sequence_value(), 36)
+
+    def test_sequence_after_switchback_live_run_multi(self) -> None:
+        """
+        Test that a Postgres sequence can be repaired after a switchback while Synapse
+        is running. Dropping the sequence unexpectedly during live serving can cause
+        gaps in data being noticed and acted on. This tests that this gap of invisible
+        data does not happen. This variation is to simulate multiple workers, some
+        writers and one reader.
+        """
+        # Prefill table with 35 rows.
+        self._insert_rows("worker1", 10)
+        self._insert_rows("worker2", 25)
+
+        # Creating an ID generator is how we test-simulate starting Synapse. Two
+        # writers, one reader.
+        worker1_id_gen_1 = self._create_id_generator("worker1", ["worker1", "worker2"])
+        worker2_id_gen_1 = self._create_id_generator("worker2", ["worker1", "worker2"])
+        worker3_id_gen_1 = self._create_id_generator("worker3", ["worker1", "worker2"])
+
+        self._replicate_all()
+        self.assertEqual(
+            worker1_id_gen_1.get_positions(), {"worker1": 35, "worker2": 35}
+        )
+        self.assertEqual(
+            worker2_id_gen_1.get_positions(), {"worker1": 35, "worker2": 35}
+        )
+        self.assertEqual(
+            worker3_id_gen_1.get_positions(), {"worker1": 35, "worker2": 35}
+        )
+        self.assertEqual(worker1_id_gen_1.get_current_token_for_writer("worker1"), 35)
+        self.assertEqual(worker2_id_gen_1.get_current_token_for_writer("worker2"), 35)
+        self.assertEqual(worker3_id_gen_1.get_current_token_for_writer("worker3"), 35)
+        self.assertEqual(worker1_id_gen_1.get_minimal_local_current_token(), 35)
+        self.assertEqual(worker2_id_gen_1.get_minimal_local_current_token(), 35)
+        self.assertEqual(worker3_id_gen_1.get_minimal_local_current_token(), 35)
+
+        # Drop the sequence in Postgres directly. This will not change Synapse's known
+        # position
+        self._bump_sequence(5)
+
+        # We bumped the sequence, that does not update the Positions...
+        self.assertEqual(
+            worker1_id_gen_1.get_positions(), {"worker1": 35, "worker2": 35}
+        )
+        self.assertEqual(
+            worker2_id_gen_1.get_positions(), {"worker1": 35, "worker2": 35}
+        )
+        self.assertEqual(
+            worker3_id_gen_1.get_positions(), {"worker1": 35, "worker2": 35}
+        )
+        self.assertEqual(worker1_id_gen_1.get_current_token_for_writer("worker1"), 35)
+        self.assertEqual(worker2_id_gen_1.get_current_token_for_writer("worker2"), 35)
+        self.assertEqual(worker3_id_gen_1.get_current_token_for_writer("worker3"), 35)
+        self.assertEqual(worker1_id_gen_1.get_minimal_local_current_token(), 35)
+        self.assertEqual(worker2_id_gen_1.get_minimal_local_current_token(), 35)
+        self.assertEqual(worker3_id_gen_1.get_minimal_local_current_token(), 35)
+        # ...but does change the sequence as expected.
+        self.assertEqual(self._get_actual_sequence_value(), 5)
+
+        # Advance the stream in the normal way, should repair the sequence
+        self.get_next_token(worker1_id_gen_1)
+        self._replicate_all()
+
+        # All values should have incremented from the largest last known value.
+        self.assertEqual(
+            worker1_id_gen_1.get_positions(), {"worker1": 36, "worker2": 36}
+        )
+        self.assertEqual(
+            worker2_id_gen_1.get_positions(), {"worker1": 36, "worker2": 35}
+        )
+        self.assertEqual(
+            worker3_id_gen_1.get_positions(), {"worker1": 36, "worker2": 36}
+        )
+        self.assertEqual(worker1_id_gen_1.get_current_token_for_writer("worker1"), 36)
+        self.assertEqual(worker2_id_gen_1.get_current_token_for_writer("worker2"), 36)
+        self.assertEqual(worker3_id_gen_1.get_current_token_for_writer("worker3"), 36)
+        self.assertEqual(worker1_id_gen_1.get_minimal_local_current_token(), 36)
+        self.assertEqual(worker2_id_gen_1.get_minimal_local_current_token(), 35)
+        self.assertEqual(worker3_id_gen_1.get_minimal_local_current_token(), 36)
+        self.assertEqual(self._get_actual_sequence_value(), 36)
+
+        # Good. Do it again with the other generator
+        self._bump_sequence(5)
+
+        self.get_next_token(worker2_id_gen_1)
+        self._replicate_all()
+
+        self.assertEqual(
+            worker1_id_gen_1.get_positions(), {"worker1": 36, "worker2": 37}
+        )
+        self.assertEqual(
+            worker2_id_gen_1.get_positions(), {"worker1": 36, "worker2": 37}
+        )
+        self.assertEqual(
+            worker3_id_gen_1.get_positions(), {"worker1": 36, "worker2": 37}
+        )
+        self.assertEqual(worker1_id_gen_1.get_current_token_for_writer("worker1"), 37)
+        self.assertEqual(worker2_id_gen_1.get_current_token_for_writer("worker2"), 37)
+        self.assertEqual(worker3_id_gen_1.get_current_token_for_writer("worker3"), 37)
+        self.assertEqual(worker1_id_gen_1.get_minimal_local_current_token(), 36)
+        self.assertEqual(worker2_id_gen_1.get_minimal_local_current_token(), 37)
+        self.assertEqual(worker3_id_gen_1.get_minimal_local_current_token(), 37)
+        self.assertEqual(self._get_actual_sequence_value(), 37)
 
 
 class WorkerMultiWriterIdGeneratorTestCase(MultiWriterIdGeneratorBase):
