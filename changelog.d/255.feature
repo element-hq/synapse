@@ -1,0 +1,1 @@
+Add experimental support for `/sendToDevice` requests that carry their content once, with the recipient devices given as a delta against a set the server has cached. Enabled with `experimental_features.photon_shared_to_device_enabled`.
