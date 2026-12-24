@@ -198,6 +198,55 @@ class UserRegisterTestCase(unittest.HomeserverTestCase):
         self.assertEqual(200, channel.code, msg=channel.json_body)
         self.assertEqual("@bob:test", channel.json_body["user_id"])
 
+    def _register_body(self, username: str, **extra: object) -> dict[str, object]:
+        channel = self.make_request("GET", self.url)
+        nonce = channel.json_body["nonce"]
+
+        want_mac = hmac.new(key=b"shared", digestmod=hashlib.sha1)
+        want_mac.update(
+            nonce.encode("ascii")
+            + b"\x00"
+            + username.encode("ascii")
+            + b"\x00abc123\x00notadmin"
+        )
+
+        body: dict[str, object] = {
+            "nonce": nonce,
+            "username": username,
+            "password": "abc123",
+            "admin": False,
+            "mac": want_mac.hexdigest(),
+        }
+        body.update(extra)
+        return body
+
+    def test_register_with_device_id(self) -> None:
+        channel = self.make_request(
+            "POST",
+            self.url,
+            self._register_body("bob", device_id="MYDEVICE"),
+        )
+
+        self.assertEqual(200, channel.code, msg=channel.json_body)
+        self.assertEqual("@bob:test", channel.json_body["user_id"])
+        self.assertEqual("MYDEVICE", channel.json_body["device_id"])
+        self.assertIn("access_token", channel.json_body)
+
+    @parameterized.expand([(123,), ("x" * 513,)])
+    def test_register_with_invalid_device_id(self, device_id: object) -> None:
+        channel = self.make_request(
+            "POST",
+            self.url,
+            self._register_body("bob", device_id=device_id),
+        )
+
+        self.assertEqual(400, channel.code, msg=channel.json_body)
+        self.assertEqual(Codes.INVALID_PARAM, channel.json_body["errcode"])
+        self.assertEqual(
+            "device_id must be a string no longer than 512 characters.",
+            channel.json_body["error"],
+        )
+
     def test_nonce_reuse(self) -> None:
         """
         A valid unrecognised nonce.
