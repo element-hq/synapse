@@ -20,6 +20,7 @@
 #
 import contextlib
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -209,22 +210,20 @@ class MediaStorage:
         """Async Context manager used to get a file like object to write into, as
         described by file_info.
 
-        Actually yields a 2-tuple (file, media_filepath,), where file is a file
-        like object that can be written to and media_filepath is the absolute path
-        of the file on disk.
-
-        media_filepath can be used to read the contents from after upload, e.g. to
-        generate thumbnails.
-
         Args:
             file_info: Info about the file to store
+
+        Returns:
+            A 2-tuple (file, media_filepath,), where `file` is a file like object
+            that can be written to and `media_filepath` is the absolute path of
+            the file on disk. `media_filepath` can be used to read the contents
+            from after upload, e.g. to generate thumbnails.
 
         Example:
 
             async with media_storage.store_into_file(info) as (f, media_filepath,):
                 # .. write into f ...
         """
-
         path = self._file_info_to_path(file_info)
         is_temp_file = False
         media_filepath: str | None = None
@@ -283,7 +282,8 @@ class MediaStorage:
             raise e from None
 
     async def fetch_media(self, file_info: FileInfo) -> Responder | None:
-        """Attempts to fetch media described by file_info from the configured storage providers.
+        """Attempts to fetch media described by file_info from the configured
+        storage providers.
 
         Args:
             file_info: Metadata about the media file
@@ -318,22 +318,16 @@ class MediaStorage:
             )
 
         # Check local provider first, then other storage providers
+        providers: list[StorageProvider] = list(self.storage_providers)
         if self.local_provider:
-            for path in paths:
-                res: Any = await self.local_provider.fetch(path, file_info)
-                if res:
-                    logger.debug("Streaming %s from %s", path, self.local_provider)
-                    return res
-                logger.debug("%s not found on %s", path, self.local_provider)
+            providers.insert(0, self.local_provider)
 
-        for provider in self.storage_providers:
-            for path in paths:
-                res = await provider.fetch(path, file_info)
-                if res:
-                    logger.debug("Streaming %s from %s", path, provider)
-                    return res
-                logger.debug("%s not found on %s", path, provider)
-
+        for provider, path in itertools.product(providers, paths):
+            res: Any = await provider.fetch(path, file_info)
+            if res:
+                logger.debug("Streaming %s from %s", path, provider)
+                return res
+            logger.debug("%s not found on %s", path, provider)
         return None
 
     @trace
