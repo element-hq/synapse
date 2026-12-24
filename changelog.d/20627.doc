@@ -1,0 +1,1 @@
+Document returning standard Matrix error responses when requests are rejected by a reverse proxy. Contributed by Bharath Krishnamurthy.
