@@ -334,25 +334,31 @@ impl Event {
 
     /// Returns the list of prev event IDs. The order matches the order
     /// specified in the event, though there is no meaning to it.
-    fn prev_event_ids(&self) -> Vec<String> {
+    fn prev_event_ids<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         match &*self.parsed_event.specific_fields {
-            EventFormatEnum::V1(format) => format.prev_event_ids(),
-            EventFormatEnum::V2V3(format) => format.prev_events.clone(),
-            EventFormatEnum::V4(format) => format.prev_events.clone(),
-            EventFormatEnum::VMSC4242(format) => format.prev_events.clone(),
+            EventFormatEnum::V1(format) => PyList::new(py, format.prev_event_ids()),
+            EventFormatEnum::V2V3(format) => PyList::new(py, &format.prev_events),
+            EventFormatEnum::V4(format) => PyList::new(py, &format.prev_events),
+            EventFormatEnum::VMSC4242(format) => PyList::new(py, &format.prev_events),
         }
     }
 
     /// Returns the list of auth event IDs. The order matches the order
     /// specified in the event, though there is no meaning to it.
-    fn auth_event_ids(&self) -> PyResult<Vec<String>> {
+    fn auth_event_ids<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         match &*self.parsed_event.specific_fields {
-            EventFormatEnum::V1(format) => Ok(format.auth_event_ids()),
-            EventFormatEnum::V2V3(format) => Ok(format.auth_event_ids()),
+            EventFormatEnum::V1(format) => PyList::new(py, format.auth_event_ids()),
+            EventFormatEnum::V2V3(format) => PyList::new(py, format.auth_event_ids()),
             EventFormatEnum::V4(format) => {
-                Ok(format.auth_event_ids(&self.parsed_event.common_fields)?)
+                let auth_event_ids = format.auth_event_ids(&self.parsed_event.common_fields)?;
+                PyList::new(py, &*auth_event_ids)
             }
-            EventFormatEnum::VMSC4242(format) => Ok(format.auth_event_ids(self)?),
+            EventFormatEnum::VMSC4242(format) => {
+                // MSC4242 auth event IDs are stored in mutable internal
+                // metadata, so they must be read fresh on every call.
+                let auth_event_ids = format.auth_event_ids(self)?;
+                PyList::new(py, &auth_event_ids)
+            }
         }
     }
 
@@ -833,10 +839,10 @@ mod tests {
         assert_eq!(&*event.specific_fields.event_id, "$event1:localhost");
 
         // Check auth/prev event extraction
-        let auth_ids = event.specific_fields.auth_event_ids();
+        let auth_ids: Vec<&str> = event.specific_fields.auth_event_ids().collect();
         assert_eq!(auth_ids, vec!["$auth1:localhost", "$auth2:localhost"]);
 
-        let prev_ids = event.specific_fields.prev_event_ids();
+        let prev_ids: Vec<&str> = event.specific_fields.prev_event_ids().collect();
         assert_eq!(prev_ids, vec!["$prev1:localhost"]);
 
         assert_eq!(event_value, parsed_value);
@@ -905,11 +911,12 @@ mod tests {
             .auth_event_ids(&event.common_fields)
             .unwrap();
         assert_eq!(
-            auth_ids,
-            vec![
+            &*auth_ids,
+            [
                 "$auth1".to_string(),
                 "$BeXKh925K_M46DwsuJFR0EyBpE1P7CFUDGuWW4xw55Y".to_string(),
             ]
+            .as_slice()
         );
     }
 
@@ -1024,6 +1031,79 @@ mod tests {
             .contains_key("some_unknown_field"));
 
         assert_eq!(event_value, parsed_value);
+    }
+
+    #[test]
+    fn test_event_auth_and_prev_ids_return_fresh_lists() {
+        Python::initialize();
+        Python::attach(|py| {
+            let json = r#"{"auth_events":["$auth1"],"prev_events":["$prev1"],"type":"m.room.message","sender":"@user:localhost","content":{"body":"hi","msgtype":"m.text"},"depth":5,"room_id":"!BeXKh925K_M46DwsuJFR0EyBpE1P7CFUDGuWW4xw55Y","origin_server_ts":1234567890,"hashes":{"sha256":"h"},"signatures":{"localhost":{"ed25519:k":"s"}},"unsigned":{}}"#;
+            let room_version = (&RoomVersion::V12).into_pyobject(py).unwrap();
+            let event = Event::new_from_py(py, json, room_version.as_any(), &PyDict::new(py), None)
+                .unwrap();
+
+            let prev_ids = event.prev_event_ids(py).unwrap();
+            assert_eq!(
+                prev_ids.as_any().extract::<Vec<String>>().unwrap(),
+                vec!["$prev1".to_string()]
+            );
+            let prev_ids_again = event.prev_event_ids(py).unwrap();
+            assert_ne!(prev_ids.as_any().as_ptr(), prev_ids_again.as_any().as_ptr());
+
+            prev_ids
+                .as_any()
+                .call_method1("append", ("$mutated",))
+                .unwrap();
+            assert_eq!(
+                event
+                    .prev_event_ids(py)
+                    .unwrap()
+                    .as_any()
+                    .extract::<Vec<String>>()
+                    .unwrap(),
+                vec!["$prev1".to_string()]
+            );
+
+            let expected_auth_ids = vec![
+                "$auth1".to_string(),
+                "$BeXKh925K_M46DwsuJFR0EyBpE1P7CFUDGuWW4xw55Y".to_string(),
+            ];
+            let auth_ids = event.auth_event_ids(py).unwrap();
+            assert_eq!(
+                auth_ids.as_any().extract::<Vec<String>>().unwrap(),
+                expected_auth_ids
+            );
+            let auth_ids_again = event.auth_event_ids(py).unwrap();
+            assert_ne!(auth_ids.as_any().as_ptr(), auth_ids_again.as_any().as_ptr());
+
+            auth_ids
+                .as_any()
+                .call_method1("append", ("$mutated",))
+                .unwrap();
+            assert_eq!(
+                event
+                    .auth_event_ids(py)
+                    .unwrap()
+                    .as_any()
+                    .extract::<Vec<String>>()
+                    .unwrap(),
+                expected_auth_ids
+            );
+        });
+    }
+
+    #[test]
+    fn test_event_v4_auth_event_ids_rejects_explicit_create_event_id() {
+        Python::initialize();
+        Python::attach(|py| {
+            let json = r#"{"auth_events":["$BeXKh925K_M46DwsuJFR0EyBpE1P7CFUDGuWW4xw55Y"],"prev_events":["$prev1"],"type":"m.room.message","sender":"@user:localhost","content":{"body":"hi","msgtype":"m.text"},"depth":5,"room_id":"!BeXKh925K_M46DwsuJFR0EyBpE1P7CFUDGuWW4xw55Y","origin_server_ts":1234567890,"hashes":{"sha256":"h"},"signatures":{"localhost":{"ed25519:k":"s"}},"unsigned":{}}"#;
+            let room_version = (&RoomVersion::V12).into_pyobject(py).unwrap();
+            let event = Event::new_from_py(py, json, room_version.as_any(), &PyDict::new(py), None)
+                .unwrap();
+
+            assert!(event.auth_event_ids(py).is_err());
+            assert!(event.auth_event_ids(py).is_err());
+        });
     }
 
     #[test]

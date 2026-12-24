@@ -1,0 +1,1 @@
+Avoid cloning event auth and prev event IDs in Rust by building the Python lists directly from borrowed slices. Contributed by @iva-zhu.

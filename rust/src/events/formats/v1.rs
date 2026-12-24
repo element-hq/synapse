@@ -44,11 +44,11 @@ impl EventFormatV1 {
         Ok(())
     }
 
-    pub fn auth_event_ids(&self) -> Vec<String> {
-        self.auth_events.iter().map(|(id, _)| id.clone()).collect()
+    pub fn auth_event_ids(&self) -> impl Iterator<Item = &str> {
+        self.auth_events.iter().map(|(id, _)| id.as_str())
     }
 
-    pub fn prev_event_ids(&self) -> Vec<String> {
-        self.prev_events.iter().map(|(id, _)| id.clone()).collect()
+    pub fn prev_event_ids(&self) -> impl Iterator<Item = &str> {
+        self.prev_events.iter().map(|(id, _)| id.as_str())
     }
 }
