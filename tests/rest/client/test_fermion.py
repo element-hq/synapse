@@ -32,7 +32,7 @@ from synapse.handlers.fermion_arbiter import (
     ruling_name,
 )
 from synapse.rest import admin
-from synapse.rest.client import fermion, login
+from synapse.rest.client import fermion, login, logout
 from synapse.server import HomeServer
 from synapse.types import JsonDict
 from synapse.util.clock import Clock
@@ -53,6 +53,7 @@ class FermionArbiterTestCase(FederatingHomeserverTestCase):
     servlets = [
         admin.register_servlets,
         login.register_servlets,
+        logout.register_servlets,
         fermion.register_servlets,
     ]
 
@@ -419,3 +420,39 @@ class FermionArbiterTestCase(FederatingHomeserverTestCase):
         self.assertEqual(self.get_success(first), self.get_success(second))
         answer = self.get_success(handler.get_rulings("!r:test", -1))
         self.assertEqual(len(answer["rulings"]), 1)
+
+    def test_a_witness_is_signed_counted_per_user_and_needs_a_session(self) -> None:
+        """A witness is signed, counted per user, and only given to a session
+        that is logged in."""
+        path = "/_matrix/client/unstable/org.matrix.experimental.hadron.v1/witness"
+        other = self.register_user("other", "pass")
+        other_token = self.login("other", "pass")
+
+        def ask(statement: object, token: str | None) -> tuple[int, JsonDict]:
+            channel = self.make_request(
+                "POST", path, {"statement": statement}, access_token=token
+            )
+            return channel.code, channel.json_body
+
+        code, body = ask("hadron.leaf_link|a", self.tok)
+        self.assertEqual(code, 200, body)
+        first = body["witness"]
+        self.assertEqual(first["user_id"], "@a:test")
+        self.assertEqual(first["statement"], "hadron.leaf_link|a")
+        verify_signed_json(first, self.hs.hostname, get_verify_key(self.hs.signing_key))
+        # Counted per user: a later one is by a session logged in later.
+        second = ask("hadron.leaf_link|b", self.tok)[1]["witness"]
+        self.assertEqual(second["index"], first["index"] + 1)
+        theirs = ask("hadron.leaf_link|a", other_token)[1]["witness"]
+        self.assertEqual(theirs["user_id"], other)
+        self.assertEqual(theirs["index"], 0)
+        # Nothing for a session that is not logged in, or a long statement.
+        self.assertEqual(ask("x", None)[0], 401)
+        self.assertEqual(ask("x" * 600, self.tok)[0], 400)
+        self.assertEqual(ask(7, self.tok)[0], 400)
+        # A session that was logged out gets none.
+        channel = self.make_request(
+            "POST", "/_matrix/client/v3/logout", {}, access_token=other_token
+        )
+        self.assertEqual(channel.code, 200, channel.json_body)
+        self.assertEqual(ask("x", other_token)[0], 401)

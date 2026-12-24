@@ -52,6 +52,17 @@ class FermionArbiterStore(SQLBaseStore):
             desc="get_fermion_arbiter_state",
         )
 
+    async def set_fermion_arbiter_state(self, key: str, state_json: str) -> None:
+        """Replace the state stored under `key` in `fermion_arbiter_rooms`,
+        for state that is not a room's (see `add_fermion_arbiter_ruling` for
+        that)."""
+        await self.db_pool.simple_upsert(
+            table="fermion_arbiter_rooms",
+            keyvalues={"room_id": key},
+            values={"state": state_json},
+            desc="set_fermion_arbiter_state",
+        )
+
     async def add_fermion_arbiter_ruling(
         self,
         room_id: str,

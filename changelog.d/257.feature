@@ -1,0 +1,1 @@
+Add experimental support for claiming a one-time key from any one of a user's devices, and for the server to witness that a logged-in session made a statement, for MLS rooms in which a user's devices share a leaf.

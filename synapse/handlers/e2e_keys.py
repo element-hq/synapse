@@ -62,6 +62,11 @@ logger = logging.getLogger(__name__)
 
 ONE_TIME_KEY_UPLOAD = "one_time_key_upload_lock"
 
+# In a claim of one-time keys from a local user, the device ID that stands for
+# "any one of the user's devices", as `*` stands for all of them in
+# `/sendToDevice`.
+ANY_DEVICE_ID = "*"
+
 # The maximum number of one-time keys, per algorithm, to keep for a device. Uploads
 # which would exceed it are rejected, which protects against clients that keep
 # uploading keys they will never be able to use.
@@ -651,6 +656,48 @@ class E2eKeysHandler:
 
         return {"device_keys": res, **cross_signing_keys}
 
+    async def _claim_one_time_keys_from_any_device(
+        self, user_id: str, algorithm: str, count: int
+    ) -> dict[str, JsonDict]:
+        """Claim one-time keys from whichever of a local user's devices has
+        some, for a claim that names the device as `ANY_DEVICE_ID`.
+
+        This is for users whose devices are interchangeable to the claimant:
+        ones that share a single MLS leaf, for which each device publishes
+        key packages. The claimant neither needs nor learns which device a
+        key came from.
+
+        Args:
+            user_id: The local user whose keys to claim.
+            algorithm: The key algorithm wanted.
+            count: The number of keys wanted.
+
+        Returns:
+            A map of key ID -> key JSON: up to `count` one-time keys of the
+            first device found to have any or, if none has, the fallback key
+            of the first device found to have one (which is then marked as
+            used). Empty if there are neither.
+        """
+        device_ids = list(await self.store.get_devices_by_user(user_id))
+
+        for device_id in device_ids:
+            otks, _ = await self.store.claim_e2e_one_time_keys(
+                [(user_id, device_id, algorithm, count)]
+            )
+            keys = otks.get(user_id, {}).get(device_id)
+            if keys:
+                return keys
+
+        for device_id in device_ids:
+            fallback_keys = await self.store.claim_e2e_fallback_keys(
+                [(user_id, device_id, algorithm, True)]
+            )
+            keys = fallback_keys.get(user_id, {}).get(device_id)
+            if keys:
+                return keys
+
+        return {}
+
     async def claim_local_one_time_keys(
         self,
         local_query: list[tuple[str, str, str, int]],
@@ -661,6 +708,10 @@ class E2eKeysHandler:
         1. Attempt to claim OTKs from the database.
         2. Ask application services if they provide OTKs.
         3. Attempt to fetch fallback keys from the database.
+
+        A device ID of `ANY_DEVICE_ID` claims from any one of the user's
+        devices instead (see `_claim_one_time_keys_from_any_device`), which
+        skips step 2 and is answered under that same device ID.
 
         Args:
             local_query: An iterable of tuples of (user ID, device ID, algorithm, number of keys).
@@ -675,6 +726,28 @@ class E2eKeysHandler:
             (user_id, device_id, algorithm, min(count, 5))
             for user_id, device_id, algorithm, count in local_query
         ]
+
+        # Claims from any device of a user are answered apart from the rest,
+        # which name their devices.
+        any_device_query = [query for query in local_query if query[1] == ANY_DEVICE_ID]
+        if any_device_query:
+            local_query = [query for query in local_query if query[1] != ANY_DEVICE_ID]
+            results = (
+                list(
+                    await self.claim_local_one_time_keys(
+                        local_query, always_include_fallback_keys
+                    )
+                )
+                if local_query
+                else []
+            )
+            for user_id, _, algorithm, count in any_device_query:
+                keys = await self._claim_one_time_keys_from_any_device(
+                    user_id, algorithm, count
+                )
+                if keys:
+                    results.append({user_id: {ANY_DEVICE_ID: keys}})
+            return results
 
         otk_results, not_found = await self.store.claim_e2e_one_time_keys(local_query)
 

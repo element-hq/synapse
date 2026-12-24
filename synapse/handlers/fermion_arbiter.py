@@ -100,6 +100,9 @@ LOG_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 # with the size of the group and the number of proposals it covers; this
 # allows for groups of a few thousand members.
 MAX_COMMIT_BYTES = 256 * 1024
+# The longest statement witnessed. The statements that clients have witnessed
+# (a hash and a key under a fixed label) are under 200 characters.
+MAX_WITNESS_STATEMENT_LENGTH = 512
 # The longest `base` or `epoch` accepted. Either is a hash or, for the base
 # of a log's first commit, a room ID, whose maximum length this is.
 MAX_NAME_LENGTH = 255
@@ -328,6 +331,46 @@ class FermionArbiterHandler:
             origin,
         )
         return {"ruling": ruling}
+
+    async def witness(self, user_id: str, statement: str) -> JsonDict:
+        """Sign that a session of a user's, logged in now, made a statement.
+
+        A user's devices share one MLS leaf, which any of them may move to a
+        new key. A device that has been logged out keeps the leaf's key and
+        could make the same move; what it cannot get is this server's word
+        that it was logged in when it did. Members order two competing moves
+        by the `index` of their witnesses, which counts those issued for the
+        user: the later one is by a session that was logged in later.
+
+        The server does not interpret the statement.
+
+        Args:
+            user_id: The authenticated user making the statement.
+            statement: The statement, of at most
+                `MAX_WITNESS_STATEMENT_LENGTH` characters.
+
+        Returns:
+            `{"user_id", "statement", "index", "ts", "signatures"}`, signed
+            with this server's signing key.
+        """
+        # The count is kept with the arbiter's room state, under the user ID,
+        # which cannot collide with a room ID as their sigils differ.
+        async with self._linearizer.queue(user_id):
+            state = await self._get_state(user_id)
+            witness = sign_json(
+                {
+                    "user_id": user_id,
+                    "statement": statement,
+                    "index": state.index,
+                    "ts": self._clock.time_msec(),
+                },
+                self._server_name,
+                self._signing_key,
+            )
+            new_state = ArbiterRoomState(rulings={}, index=state.index + 1)
+            await self._store.set_fermion_arbiter_state(user_id, new_state.to_json())
+            self._rooms.set(user_id, new_state)
+        return witness
 
     async def get_rulings(self, room_id: str, since: int | None) -> JsonDict:
         """Serve a room's rulings to a member.

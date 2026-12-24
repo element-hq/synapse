@@ -456,6 +456,50 @@ class E2eKeysHandlerTestCase(unittest.HomeserverTestCase):
             set(keys), {("alg1", f"k{i}") for i in range(1, 6)} | {("alg2", "k1")}
         )
 
+    def test_claim_from_any_device(self) -> None:
+        """A claim from the device `*` takes a one-time key of whichever of
+        the user's devices has one, else a fallback key, and is answered
+        under `*`, alongside any claims that name their device."""
+        user = "@boris:" + self.hs.hostname
+        for device_id in ("first", "second"):
+            self.get_success(
+                self.hs.get_device_handler().check_device_registered(
+                    user_id=user, device_id=device_id, initial_device_display_name=None
+                )
+            )
+        upload = self.handler.upload_keys_for_user
+        self.get_success(upload(user, "second", {"one_time_keys": {"alg1:k1": "one"}}))
+        self.get_success(
+            upload(user, "first", {"fallback_keys": {"alg1:k2": "fallback"}})
+        )
+
+        def claim() -> JsonDict:
+            return self.get_success(
+                self.handler.claim_one_time_keys(
+                    {user: {"*": {"alg1": 1}}},
+                    self.requester,
+                    timeout=None,
+                    always_include_fallback_keys=False,
+                )
+            )["one_time_keys"]
+
+        self.assertEqual(claim(), {user: {"*": {"alg1:k1": "one"}}})
+        self.assertEqual(claim(), {user: {"*": {"alg1:k2": "fallback"}}})
+
+        self.get_success(upload(user, "second", {"one_time_keys": {"alg1:k3": "two"}}))
+        self.get_success(upload(user, "first", {"one_time_keys": {"alg1:k4": "three"}}))
+        claimed = self.get_success(
+            self.handler.claim_one_time_keys(
+                {user: {"*": {"alg1": 1}, "first": {"alg1": 1}}},
+                self.requester,
+                timeout=None,
+                always_include_fallback_keys=False,
+            )
+        )["one_time_keys"]
+        self.assertEqual(
+            claimed, {user: {"first": {"alg1:k4": "three"}, "*": {"alg1:k3": "two"}}}
+        )
+
     def test_fallback_key(self) -> None:
         local_user = "@boris:" + self.hs.hostname
         device_id = "xyz"
