@@ -138,6 +138,45 @@ class MediaStorageTests(unittest.HomeserverTestCase):
         # actually done :/
         self.get_success(test_ensure_media())
 
+    def test_remove_file_removes_file_from_all_providers(self) -> None:
+        media_id = "some_media_id"
+        file_info = FileInfo(None, media_id)
+        thumbnail_info = ThumbnailInfo(
+            width=32,
+            height=32,
+            method="scale",
+            type="image/png",
+            length=4,
+        )
+        thumbnail_file_info = FileInfo(None, media_id, thumbnail=thumbnail_info)
+
+        async def store_and_remove() -> None:
+            await self.media_storage.store_file(BytesIO(b"file"), file_info)
+            await self.media_storage.store_file(BytesIO(b"thumb"), thumbnail_file_info)
+
+            paths = [
+                self.filepaths.local_media_filepath_rel(media_id),
+                self.filepaths.local_media_thumbnail_rel(
+                    media_id=media_id,
+                    width=thumbnail_info.width,
+                    height=thumbnail_info.height,
+                    content_type=thumbnail_info.type,
+                    method=thumbnail_info.method,
+                ),
+            ]
+            for base_path in (self.primary_base_path, self.secondary_base_path):
+                for path in paths:
+                    self.assertTrue(os.path.exists(os.path.join(base_path, path)))
+
+            await self.media_storage.remove_file(file_info)
+            await self.media_storage.remove_file(thumbnail_file_info)
+
+            for base_path in (self.primary_base_path, self.secondary_base_path):
+                for path in paths:
+                    self.assertFalse(os.path.exists(os.path.join(base_path, path)))
+
+        self.get_success(store_and_remove())
+
     @parameterized.expand([("local_provider", True), ("temp_file", False)])
     def test_store_into_file_removes_file_on_write_failure(
         self, _name: str, use_local_provider: bool
