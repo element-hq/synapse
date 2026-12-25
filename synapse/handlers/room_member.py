@@ -937,8 +937,21 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
                     additional_fields=block_invite_result[1],
                 )
 
-            # check the invitee's configuration and apply rules. Admins on the server can bypass.
+            # Apply the rules which depend on the invitee. Admins on the server,
+            # as well as the server's own internal identities, can bypass these.
             if not is_requester_admin:
+                # A deactivated user can neither accept nor reject an invite, so
+                # the membership would be stuck in `invite` forever (or until reactivated).
+                # Refuse the invite instead.
+                if self.hs.is_mine_id(target_id):
+                    target_info = await self.store.get_user_by_id(target_id)
+                    if target_info is not None and target_info.is_deactivated:
+                        raise SynapseError(
+                            HTTPStatus.FORBIDDEN,
+                            "Cannot invite a deactivated user",
+                            errcode=Codes.FORBIDDEN,
+                        )
+
                 invite_config = await self.store.get_invite_config_for_user(target_id)
                 rule = invite_config.get_invite_rule(requester.user.to_string())
                 if rule == InviteRule.BLOCK:
