@@ -6,6 +6,7 @@ from twisted.internet.testing import MemoryReactor
 
 import synapse.rest.admin
 import synapse.rest.client.login
+import synapse.rest.client.register
 import synapse.rest.client.room
 from synapse.api.constants import AccountDataTypes, EventTypes, Membership
 from synapse.api.errors import AuthError, Codes, LimitExceededError, SynapseError
@@ -298,6 +299,7 @@ class RoomMemberMasterHandlerTestCase(HomeserverTestCase):
         synapse.rest.admin.register_servlets,
         synapse.rest.client.login.register_servlets,
         synapse.rest.client.room.register_servlets,
+        synapse.rest.client.register.register_servlets,
     ]
 
     def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
@@ -449,6 +451,115 @@ class RoomMemberMasterHandlerTestCase(HomeserverTestCase):
         new_count = rows[0][0]
 
         self.assertEqual(initial_count, new_count)
+
+    @override_config({"allow_guest_access": True})
+    def test_repeat_join_as_guest_does_not_create_state_groups(self) -> None:
+        room_id = self.helper.create_room_as(
+            self.alice, is_public=True, tok=self.alice_token
+        )
+        self.helper.send_state(
+            room_id,
+            EventTypes.GuestAccess,
+            {"guest_access": "can_join"},
+            tok=self.alice_token,
+        )
+        channel = self.make_request(
+            "POST", "/_matrix/client/v3/register?kind=guest", {}
+        )
+        self.assertEqual(channel.code, 200, channel.result)
+        guest_token = channel.json_body["access_token"]
+        channel = self.make_request(
+            "POST",
+            f"/_matrix/client/v3/rooms/{room_id}/join",
+            {},
+            access_token=guest_token,
+        )
+        self.assertEqual(channel.code, 200, channel.result)
+        store = self.hs.get_datastores().main
+        before = self.get_success(
+            store.db_pool.simple_select_one_onecol(
+                "state_groups", {}, "count(*)", allow_none=False
+            )
+        )
+        channel = self.make_request(
+            "POST",
+            f"/_matrix/client/v3/rooms/{room_id}/join",
+            {},
+            access_token=guest_token,
+        )
+        self.assertEqual(channel.code, 200, channel.result)
+        after = self.get_success(
+            store.db_pool.simple_select_one_onecol(
+                "state_groups", {}, "count(*)", allow_none=False
+            )
+        )
+        self.assertEqual(after, before)
+
+    def test_repeat_join_does_not_create_new_state_groups(self) -> None:
+        """Repeated /join requests should not create new state groups.
+
+        Unlike the membership endpoint, /join does not include the
+        membership in the request content.
+        """
+        channel = self.make_request(
+            "POST",
+            f"/_matrix/client/v3/join/{self.room_id}",
+            {},
+            access_token=self.bob_token,
+        )
+        self.assertEqual(channel.code, 200, channel.json_body)
+
+        sql = "SELECT COUNT(*) FROM state_groups WHERE room_id = ?"
+        rows = self.get_success(
+            self.store.db_pool.execute(
+                "test_repeat_join_does_not_create_new_state_groups",
+                sql,
+                self.room_id,
+            )
+        )
+        initial_count = rows[0][0]
+
+        for _ in range(3):
+            channel = self.make_request(
+                "POST",
+                f"/_matrix/client/v3/join/{self.room_id}",
+                {},
+                access_token=self.bob_token,
+            )
+            self.assertEqual(channel.code, 200, channel.json_body)
+
+        rows = self.get_success(
+            self.store.db_pool.execute(
+                "test_repeat_join_does_not_create_new_state_groups",
+                sql,
+                self.room_id,
+            )
+        )
+        new_count = rows[0][0]
+
+        self.assertEqual(initial_count, new_count)
+
+    def test_kick_user_who_has_already_left(self) -> None:
+        """Kicking a user who is no longer in the room is refused, even
+        when the request is identical to the original kick.
+        """
+        self.helper.join(self.room_id, user=self.bob, tok=self.bob_token)
+
+        channel = self.make_request(
+            "POST",
+            f"/_matrix/client/v3/rooms/{self.room_id}/kick",
+            {"user_id": self.bob, "reason": "testing"},
+            access_token=self.alice_token,
+        )
+        self.assertEqual(channel.code, 200, channel.json_body)
+
+        channel = self.make_request(
+            "POST",
+            f"/_matrix/client/v3/rooms/{self.room_id}/kick",
+            {"user_id": self.bob, "reason": "testing"},
+            access_token=self.alice_token,
+        )
+        self.assertEqual(channel.code, 403, channel.json_body)
 
     def _receive_invite_from_remote_server(self) -> str:
         """

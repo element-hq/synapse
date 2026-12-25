@@ -1,0 +1,1 @@
+Fix unreferenced state groups being left behind by any identical membership change.
