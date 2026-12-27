@@ -711,8 +711,13 @@ class UserDirectoryBackgroundUpdateStore(StateDeltasStore):
                 [
                     (
                         p.user_id,
-                        get_localpart_from_id(p.user_id),
-                        get_domain_from_id(p.user_id),
+                        # The localpart and domain need the same filtering as
+                        # the display name: search terms are lowercased before
+                        # querying, and `to_tsvector` does not lowercase
+                        # non-ASCII characters under the "C" collation, so an
+                        # uppercase umlaut in the localpart would never match.
+                        _filter_text_for_index(get_localpart_from_id(p.user_id)),
+                        _filter_text_for_index(get_domain_from_id(p.user_id)),
                         (
                             _filter_text_for_index(p.display_name)
                             if p.display_name
@@ -727,11 +732,16 @@ class UserDirectoryBackgroundUpdateStore(StateDeltasStore):
         elif isinstance(self.database_engine, Sqlite3Engine):
             values = []
             for p in profiles:
+                # The user ID needs the same filtering as the display name:
+                # search terms are lowercased before querying, and SQLite
+                # does not lowercase non-ASCII characters, so an uppercase
+                # umlaut in the localpart would never match.
+                index_user_id = _filter_text_for_index(p.user_id)
                 if p.display_name is not None:
                     index_display_name = _filter_text_for_index(p.display_name)
-                    value = f"{p.user_id} {index_display_name}"
+                    value = f"{index_user_id} {index_display_name}"
                 else:
-                    value = p.user_id
+                    value = index_user_id
 
                 values.append((value,))
 
