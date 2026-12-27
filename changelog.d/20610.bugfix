@@ -1,1 +1,0 @@
-Fix user directory search not finding users with uppercase umlauts in their localpart. Contributed by @tydavid5.
