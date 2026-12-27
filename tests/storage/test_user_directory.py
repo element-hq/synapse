@@ -534,6 +534,31 @@ class UserDirectoryStoreTestCase(HomeserverTestCase):
         )
 
     @override_config({"user_directory": {"search_all_users": True}})
+    def test_search_user_dir_uppercase_umlaut_localpart(self) -> None:
+        """Tests that a user whose localpart contains uppercase umlauts can be
+        found whatever case the search term uses.
+
+        The display name is lowercased before indexing, but the localpart was
+        indexed as-is, while search terms are lowercased, so an uppercase
+        umlaut in the localpart never matched.
+        """
+        MUELLER = "@MÜLLER:example.org"
+        self.get_success(self.store.update_profile_in_user_dir(MUELLER, None, None))
+
+        for search_term in ("MÜLLER", "müller", "MÜ", "mü"):
+            r = self.get_success(self.store.search_user_dir(ALICE, search_term, 10))
+            self.assertFalse(r["limited"])
+            self.assertEqual(
+                1,
+                len(r["results"]),
+                f"searching for {search_term!r} did not match {MUELLER!r}",
+            )
+            self.assertDictEqual(
+                r["results"][0],
+                {"user_id": MUELLER, "display_name": None, "avatar_url": None},
+            )
+
+    @override_config({"user_directory": {"search_all_users": True}})
     def test_search_user_dir_dotted_dotless_i_case_insensitivity(self) -> None:
         """Tests that a user can look up another user by searching for their name in a
         different case, when their name contains dotted or dotless "i"s.
