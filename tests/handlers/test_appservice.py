@@ -43,7 +43,10 @@ from synapse.appservice import (
     TransactionOneTimeKeysCount,
     TransactionUnusedFallbackKeys,
 )
+from synapse.appservice.scheduler import ApplicationServiceScheduler
+from synapse.events import EventBase
 from synapse.handlers.appservice import ApplicationServicesHandler
+from synapse.logging.context import make_deferred_yieldable
 from synapse.metrics.background_process_metrics import run_as_background_process
 from synapse.rest.client import login, receipts, register, room, sendtodevice
 from synapse.server import HomeServer
@@ -75,6 +78,7 @@ class AppServiceHandlerTestCase(unittest.TestCase):
         self.mock_store = Mock()
         self.mock_as_api = AsyncMock()
         self.mock_scheduler = Mock()
+        self.mock_scheduler.wait_for_events_stored = AsyncMock()
         self.reactor, self.clock = get_clock()
 
         hs = Mock()
@@ -1497,6 +1501,102 @@ class ApplicationServicesHandlerSendEventsTestCase(unittest.HomeserverTestCase):
         self._services.append(appservice)
 
         return appservice
+
+
+class ApplicationServicesHandlerRestartTestCase(unittest.HomeserverTestCase):
+    """
+    Tests that events which the application service handler has queued, but which
+    have not reached the application service yet, are not lost when Synapse restarts.
+    """
+
+    servlets = [
+        synapse.rest.admin.register_servlets_for_client_rest_resource,
+        login.register_servlets,
+        room.register_servlets,
+    ]
+
+    def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
+        self.hs = hs
+        self.store = hs.get_datastores().main
+
+        self.appservice = ApplicationService(
+            token=random_string(10),
+            id=random_string(10),
+            sender=UserID.from_string("@as:example.com"),
+            rate_limited=False,
+            namespaces={
+                ApplicationService.NS_USERS: [{"regex": ".*", "exclusive": False}]
+            },
+            hs_token="abcde",
+            url="some_url",
+        )
+        self.store.get_app_services = Mock(  # type: ignore[method-assign]
+            return_value=[self.appservice]
+        )
+
+        # The application service accepts transactions until `slow` is set, then it
+        # hangs on every transaction, like a backend that is too slow to keep up.
+        self.slow = False
+        self.hang: "defer.Deferred[None]" = defer.Deferred()
+        self.delivered_event_ids: list[str] = []
+
+        async def push_bulk(events: list[EventBase], **kwargs: Any) -> bool:
+            if self.slow:
+                await make_deferred_yieldable(self.hang)
+            self.delivered_event_ids.extend(event.event_id for event in events)
+            return True
+
+        hs.get_application_service_api().push_bulk = push_bulk  # type: ignore[method-assign]
+
+    def _notify(self, handler: ApplicationServicesHandler) -> None:
+        max_stream = self.store.get_room_max_stream_ordering()
+        handler.notify_interested_services(RoomStreamToken(stream=max_stream))
+        self.pump()
+
+    def test_position_moves_once_events_are_delivered(self) -> None:
+        alice = self.register_user("alice", "pass")
+        alice_token = self.login("alice", "pass")
+        room_id = self.helper.create_room_as(alice, tok=alice_token)
+        self.helper.send(room_id, "message", tok=alice_token)
+
+        self._notify(self.hs.get_application_service_handler())
+
+        self.assertEqual(
+            self.get_success(self.store.get_appservice_last_pos()),
+            self.store.get_room_max_stream_ordering(),
+        )
+
+    def test_events_queued_for_a_slow_appservice_survive_a_restart(self) -> None:
+        alice = self.register_user("alice", "pass")
+        alice_token = self.login("alice", "pass")
+        room_id = self.helper.create_room_as(alice, tok=alice_token)
+
+        # Synapse has delivered everything so far.
+        handler = self.hs.get_application_service_handler()
+        self._notify(handler)
+
+        # The application service becomes slow: the first transaction hangs and the
+        # events after it wait in Synapse's queue in memory.
+        self.slow = True
+        event_ids = [
+            self.helper.send(room_id, f"message {i}", tok=alice_token)["event_id"]
+            for i in range(3)
+        ]
+        self._notify(handler)
+
+        # Synapse restarts: everything in memory is gone, the database stays.
+        self.slow = False
+        restarted = ApplicationServicesHandler(self.hs)
+        restarted.scheduler = ApplicationServiceScheduler(self.hs)
+        self.delivered_event_ids.clear()
+        self._notify(restarted)
+
+        self.assertEqual(
+            [e for e in event_ids if e not in self.delivered_event_ids],
+            [],
+            "events were lost: the stream position moved past events that never "
+            "reached the application service",
+        )
 
 
 class ApplicationServicesHandlerDeviceListsTestCase(unittest.HomeserverTestCase):

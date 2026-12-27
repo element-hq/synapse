@@ -1,0 +1,1 @@
+Fix appservice events being lost when Synapse restarts while an appservice is slow, by only advancing the appservice stream position once the events are stored in transactions.
