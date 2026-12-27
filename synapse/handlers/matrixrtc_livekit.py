@@ -81,6 +81,7 @@ class MatrixRtcLiveKitHandler:
     def __init__(self, hs: "HomeServer"):
         self._is_mine_server_name = hs.is_mine_server_name
         self._store = hs.get_datastores().main
+        self._storage_controllers = hs.get_storage_controllers()
         self._federation_client = hs.get_federation_http_client()
 
     async def get_token(
@@ -132,7 +133,10 @@ class MatrixRtcLiveKitHandler:
             logger.info("%s is not joined to %s", user_id, room_id)
             raise _forbidden_error()
 
-        if not await self._store.is_host_joined(room_id, server_name):
+        hosts = await self._storage_controllers.state.get_current_hosts_in_room_or_partial_state_approximation(
+            room_id
+        )
+        if server_name not in hosts:
             logger.info("%s is not joined to %s", server_name, room_id)
             raise _forbidden_error()
 

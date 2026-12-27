@@ -193,6 +193,29 @@ class MatrixRtcLiveKitTestCase(unittest.FederatingHomeserverTestCase):
         self.assertEqual("M_FORBIDDEN", channel.json_body["errcode"])
         self.send_direct_request.assert_not_awaited()
 
+    def test_partial_state_room(self) -> None:
+        self.get_success(
+            self.hs.get_datastores().main.store_partial_state_room(
+                room_id=self.room_id,
+                servers={"resident.example.com"},
+                device_lists_stream_id=0,
+                joined_via="resident.example.com",
+            )
+        )
+
+        for server_name, expected_code in (
+            ("resident.example.com", 200),
+            (self.OTHER_SERVER_NAME, 200),
+            ("unrelated.example.com", 403),
+        ):
+            channel = self.make_request(
+                "POST",
+                STABLE_PATH,
+                self._body(server_name=server_name),
+                access_token=self.token,
+            )
+            self.assertEqual(expected_code, channel.code, channel.json_body)
+
     def test_remote_server_not_joined_is_rejected(self) -> None:
         channel = self.make_request(
             "POST",
