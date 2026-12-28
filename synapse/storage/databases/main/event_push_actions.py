@@ -1028,6 +1028,24 @@ class EventPushActionsWorkerStore(ReceiptsWorkerStore, StreamWorkerStore, SQLBas
         # one of the subqueries may have hit the limit.
         return notifs[:limit]
 
+    async def has_user_sent_event_in_room_since(
+        self, user_id: str, room_id: str, stream_ordering: int
+    ) -> bool:
+        """Whether the user has sent an event in the room after `stream_ordering`."""
+        rows = await self.db_pool.execute(
+            "has_user_sent_event_in_room_since",
+            """
+            SELECT 1 FROM events
+            WHERE room_id = ? AND stream_ordering > ? AND sender = ?
+                AND type != 'm.room.member'
+            LIMIT 1
+            """,
+            room_id,
+            stream_ordering,
+            user_id,
+        )
+        return bool(rows)
+
     async def get_unread_push_actions_for_user_in_range_for_email(
         self,
         user_id: str,

@@ -25,14 +25,15 @@ from parameterized import parameterized
 from twisted.internet.defer import Deferred
 from twisted.internet.testing import MemoryReactor
 
-from synapse.api.constants import EventContentFields
+from synapse.api.constants import EventContentFields, PresenceState
 from synapse.logging.context import make_deferred_yieldable
 from synapse.push import PusherConfig, PusherConfigException
+from synapse.push.httppusher import HttpPusher
 from synapse.rest import admin
 from synapse.rest.admin.experimental_features import ExperimentalFeature
 from synapse.rest.client import login, push_rule, pusher, receipts, room, versions
 from synapse.server import HomeServer
-from synapse.types import JsonDict
+from synapse.types import JsonDict, UserID
 from synapse.util.clock import Clock
 
 from tests.unittest import HomeserverTestCase, override_config
@@ -1241,6 +1242,118 @@ class HTTPPusherTests(HomeserverTestCase):
             self.push_attempts[3][2]["notification"]["content"]["body"], "Message 3"
         )
         self.push_attempts[3][0].callback({})
+
+    def _make_room(self, laptop_presence: str) -> None:
+        """Creates a room where `self.sender_token` can message a user who has
+        a pusher, and sets that user's presence on a second device.
+        """
+        self.pusher_user_id, self.pusher_token = self._make_user_with_pusher("user")
+        self.register_user("sender", "pass")
+        self.sender_token = self.login("sender", "pass")
+
+        self.room = self.helper.create_room_as(
+            self.pusher_user_id, is_public=False, tok=self.pusher_token
+        )
+        self.helper.invite(self.room, targ="@sender:test", tok=self.pusher_token)
+        self.helper.join(room=self.room, user="@sender:test", tok=self.sender_token)
+
+        self._set_presence("LAPTOP", laptop_presence)
+
+    def _set_presence(self, device_id: str, presence: str) -> None:
+        self.get_success(
+            self.hs.get_presence_handler().set_state(
+                UserID.from_string(self.pusher_user_id),
+                device_id,
+                {"presence": presence},
+            )
+        )
+
+    def test_active_elsewhere_disabled(self) -> None:
+        """Nothing is held or dropped when the option is not set."""
+        self._make_room(PresenceState.ONLINE)
+
+        self.helper.send(self.room, body="Hi!", tok=self.sender_token)
+        self.helper.send(self.room, body="Hi again!", tok=self.sender_token)
+        self.helper.send(self.room, body="Hello!", tok=self.pusher_token)
+        self.assertEqual(len(self.push_attempts), 1)
+        self.push_attempts[0][0].callback({})
+        self.pump()
+        self.assertEqual(len(self.push_attempts), 2)
+
+    @override_config({"push": {"delay_when_active_elsewhere": "5s"}})
+    def test_active_elsewhere_no_other_device(self) -> None:
+        """Push is sent immediately when only the pusher's device is active."""
+        self._make_room(PresenceState.UNAVAILABLE)
+        (http_pusher,) = self.hs.get_pusherpool().pushers[self.pusher_user_id].values()
+        assert isinstance(http_pusher, HttpPusher) and http_pusher.device_id
+        self._set_presence(http_pusher.device_id, PresenceState.ONLINE)
+
+        self.helper.send(self.room, body="Hi!", tok=self.sender_token)
+        self.assertEqual(len(self.push_attempts), 1)
+
+    @override_config({"push": {"delay_when_active_elsewhere": "5s"}})
+    def test_active_elsewhere_unread(self) -> None:
+        """Push is held, then sent once if the message is still unread, even
+        if the pusher is restarted in the meantime.
+        """
+        self._make_room(PresenceState.ONLINE)
+
+        self.helper.send(self.room, body="Hi!", tok=self.sender_token)
+        self.reactor.advance(2)
+        self.get_success(self.hs.get_pusherpool()._start_pushers())
+        self.reactor.advance(2)
+        self.assertEqual(len(self.push_attempts), 0)
+
+        self.reactor.advance(1)
+        self.assertEqual(len(self.push_attempts), 1)
+        self.push_attempts[0][0].callback({})
+
+        self.reactor.advance(10)
+        self.assertEqual(len(self.push_attempts), 1)
+
+    @override_config({"push": {"delay_when_active_elsewhere": "5s"}})
+    def test_active_elsewhere_read(self) -> None:
+        """Push is dropped if the user reads the message, or sends to the
+        room, while it is held.
+        """
+        self._make_room(PresenceState.ONLINE)
+
+        self.helper.send(self.room, body="Hi!", tok=self.sender_token)
+        self.helper.send(self.room, body="Hello!", tok=self.pusher_token)
+        self.reactor.advance(10)
+        self.assertEqual(len(self.push_attempts), 0)
+
+        response = self.helper.send(self.room, body="Hi!", tok=self.sender_token)
+        self._send_read_request(self.pusher_token, response["event_id"], self.room)
+        self.reactor.advance(10)
+        # The read receipt results in a badge update, but no notification.
+        for _, _, body in self.push_attempts:
+            self.assertNotIn("event_id", body["notification"])
+
+    @override_config({"push": {"delay_when_active_elsewhere": "5s"}})
+    def test_active_elsewhere_call(self) -> None:
+        """Calls are pushed immediately, even past a held notification."""
+        self._make_room(PresenceState.ONLINE)
+
+        def send_call() -> None:
+            self.helper.send_event(
+                self.room, "m.call.invite", content={}, tok=self.sender_token
+            )
+
+        send_call()
+        self.helper.send(self.room, body="Hi!", tok=self.sender_token)
+        self.push_attempts[0][0].callback({})
+        send_call()
+        self.push_attempts[1][0].callback({})
+
+        # The held message follows, and the calls are not pushed again.
+        self.reactor.advance(10)
+        self.push_attempts[2][0].callback({})
+        self.reactor.advance(10)
+        self.assertEqual(
+            [body["notification"]["type"] for _, _, body in self.push_attempts],
+            ["m.call.invite", "m.call.invite", "m.room.message"],
+        )
 
 
 class MSC3881VersionsTestCase(HomeserverTestCase):

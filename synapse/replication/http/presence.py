@@ -128,6 +128,35 @@ class ReplicationPresenceSetState(ReplicationEndpoint):
         return (200, {})
 
 
+class ReplicationPresenceActiveDevices(ReplicationEndpoint):
+    """Get the devices a local user is currently active on."""
+
+    NAME = "presence_active_devices"
+    PATH_ARGS = ("user_id",)
+    METHOD = "GET"
+    CACHE = False
+    WAIT_FOR_STREAMS = False
+    RETRY_ON_TIMEOUT = False
+    RETRY_ON_CONNECT_ERROR = False
+
+    def __init__(self, hs: "HomeServer"):
+        super().__init__(hs)
+
+        self._presence_handler = hs.get_presence_handler()
+
+    @staticmethod
+    async def _serialize_payload(user_id: str) -> JsonDict:  # type: ignore[override]
+        return {}
+
+    async def _handle_request(  # type: ignore[override]
+        self, request: Request, content: JsonDict, user_id: str
+    ) -> tuple[int, JsonDict]:
+        device_ids = await self._presence_handler.get_active_device_ids(user_id)
+
+        return (200, {"device_ids": list(device_ids)})
+
+
 def register_servlets(hs: "HomeServer", http_server: HttpServer) -> None:
     ReplicationBumpPresenceActiveTime(hs).register(http_server)
     ReplicationPresenceSetState(hs).register(http_server)
+    ReplicationPresenceActiveDevices(hs).register(http_server)

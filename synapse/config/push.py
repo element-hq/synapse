@@ -62,3 +62,8 @@ class PushConfig(Config):
         push_jitter_delay = push_config.get("jitter_delay", None)
         if push_jitter_delay:
             self.push_jitter_delay_ms = self.parse_duration(push_jitter_delay)
+
+        # How long to hold back push while the user is active on another device.
+        self.push_delay_when_active_elsewhere_ms = self.parse_duration(
+            push_config.get("delay_when_active_elsewhere") or 0
+        )

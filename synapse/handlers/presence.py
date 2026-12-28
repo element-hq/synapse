@@ -105,6 +105,7 @@ from synapse.metrics.background_process_metrics import (
 )
 from synapse.replication.http.presence import (
     ReplicationBumpPresenceActiveTime,
+    ReplicationPresenceActiveDevices,
     ReplicationPresenceSetState,
 )
 from synapse.replication.http.streams import ReplicationGetStreamUpdates
@@ -378,6 +379,10 @@ class BasePresenceHandler(abc.ABC):
         with the app.
         """
 
+    @abc.abstractmethod
+    async def get_active_device_ids(self, user_id: str) -> set[str]:
+        """Get the devices of a local user whose presence is online or busy."""
+
     async def update_external_syncs_row(  # noqa: B027 (no-op by design)
         self,
         process_id: str,
@@ -561,6 +566,7 @@ class WorkerPresenceHandler(BasePresenceHandler):
 
         self._bump_active_client = ReplicationBumpPresenceActiveTime.make_client(hs)
         self._set_state_client = ReplicationPresenceSetState.make_client(hs)
+        self._active_devices_client = ReplicationPresenceActiveDevices.make_client(hs)
 
         if self._track_presence:
             self.clock.looping_call(self.send_stop_syncing, UPDATE_SYNCING_USERS)
@@ -867,6 +873,15 @@ class WorkerPresenceHandler(BasePresenceHandler):
             user_id=user_id,
             device_id=device_id,
         )
+
+    async def get_active_device_ids(self, user_id: str) -> set[str]:
+        if not self._track_presence:
+            return set()
+
+        result = await self._active_devices_client(
+            instance_name=self._presence_writer_instance, user_id=user_id
+        )
+        return set(result["device_ids"])
 
 
 class PresenceHandler(BasePresenceHandler):
@@ -1301,6 +1316,15 @@ class PresenceHandler(BasePresenceHandler):
         }
 
         await self._update_states([prev_state.copy_and_replace(**new_fields)])
+
+    async def get_active_device_ids(self, user_id: str) -> set[str]:
+        devices = self._user_to_device_to_current_state.get(user_id, {})
+        return {
+            device_id
+            for device_id, device_state in devices.items()
+            if device_id
+            and device_state.state in (PresenceState.ONLINE, PresenceState.BUSY)
+        }
 
     async def user_syncing(
         self,
