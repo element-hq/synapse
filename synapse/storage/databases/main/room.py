@@ -441,7 +441,8 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
 
         Cached; invalidated when the room's stats rows are written
         (`update_room_state` / `_update_stats_delta_txn`), when the room's
-        directory visibility changes, and on room purge.
+        directory visibility changes, when a background update fills in one of
+        the columns, and on room purge.
 
         Args:
             room_id: The ID of the room to retrieve.
@@ -2682,6 +2683,13 @@ class RoomBackgroundUpdateStore(RoomWorkerStore):
                 )
                 new_last_room_id = room_id
 
+            # `get_room_with_stats` returns the column we have just written.
+            self._invalidate_cache_and_stream_bulk(
+                txn,
+                self.get_room_with_stats,
+                [(room_id,) for room_id, _, _ in updates],
+            )
+
             self.db_pool.updates._background_update_progress_txn(
                 txn,
                 _BackgroundUpdates.ADD_ROOMS_ROOM_VERSION_COLUMN,
@@ -2860,6 +2868,13 @@ class RoomBackgroundUpdateStore(RoomWorkerStore):
             if new_last_room_id == "":
                 return True
 
+            # `get_room_with_stats` returns the column we have just written.
+            self._invalidate_cache_and_stream_bulk(
+                txn,
+                self.get_room_with_stats,
+                [(room_id,) for room_id, _ in room_id_to_create_event_results],
+            )
+
             self.db_pool.updates._background_update_progress_txn(
                 txn,
                 _BackgroundUpdates.POPULATE_ROOMS_CREATOR_COLUMN,
@@ -2922,6 +2937,13 @@ class RoomBackgroundUpdateStore(RoomWorkerStore):
 
             if new_last_room_id is None:
                 return True
+
+            # `get_room_with_stats` returns the column we have just written.
+            self._invalidate_cache_and_stream_bulk(
+                txn,
+                self.get_room_with_stats,
+                [(room_id,) for room_id, _ in room_id_to_create_event_results],
+            )
 
             self.db_pool.updates._background_update_progress_txn(
                 txn,
