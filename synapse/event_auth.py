@@ -179,8 +179,8 @@ async def check_state_independent_auth_rules(
         batched_rejections: event ID to rejection reason for any events in `batched_auth_events`
             which have been rejected. Events in the batch have not been persisted
             yet, so their rejection is recorded neither on the event nor in the database,
-            and the caller has to tell us. Needed for MSC4242 State DAG rooms, where
-            rejection cascades through `prev_state_events`.
+            and the caller has to tell us. Used so that rejection cascades through
+            `auth_events` and (for MSC4242 State DAG rooms') `prev_state_events`.
 
     Raises:
         AuthError if the checks fail
@@ -337,7 +337,10 @@ async def check_state_independent_auth_rules(
 
         # 2.3 ... If there are entries which were themselves rejected under the checks performed on receipt
         # of a PDU, reject.
-        if auth_event.rejected_reason:
+        rejected_reason = auth_event.rejected_reason
+        if rejected_reason is None and batched_rejections is not None:
+            rejected_reason = batched_rejections.get(auth_event.event_id)
+        if rejected_reason is not None:
             raise AuthError(
                 403,
                 "During auth for event %s: found rejected event %s in the state"

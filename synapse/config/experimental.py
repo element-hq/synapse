@@ -206,6 +206,67 @@ class ExperimentalConfig(Config):
             "msc4108_delegation_endpoint", None
         )
 
+        # How long an MSC4108 (2024 version) rendezvous session lasts before it
+        # expires.
+        try:
+            self.msc4108_session_ttl_ms = self.parse_duration(
+                experimental.get("msc4108_session_ttl", "1m")
+            )
+        except (TypeError, ValueError) as e:
+            raise ConfigError(
+                f"msc4108_session_ttl must be a duration: {e}",
+                ("experimental", "msc4108_session_ttl"),
+            )
+        if not 60 * 1000 <= self.msc4108_session_ttl_ms <= 5 * 60 * 1000:
+            raise ConfigError(
+                "msc4108_session_ttl must be between 1 and 5 minutes",
+                ("experimental", "msc4108_session_ttl"),
+            )
+
+        # How many MSC4108 (2024 version) rendezvous sessions the server holds.
+        # This is not a hard limit: once a minute, the oldest sessions are
+        # evicted until the server is back at this capacity, and when creating
+        # a session would take it to twice this capacity, they are evicted
+        # immediately. Each session uses up to around 4KiB, for its payload.
+        #
+        # The capacity is capped so that the sessions cannot use an unbounded
+        # amount of memory, and so that it fits in the Rust handler's `usize`.
+        self.msc4108_session_capacity: int = experimental.get(
+            "msc4108_session_capacity", 100
+        )
+        if (
+            not isinstance(self.msc4108_session_capacity, int)
+            or isinstance(self.msc4108_session_capacity, bool)
+            or not 1 <= self.msc4108_session_capacity <= 10000
+        ):
+            raise ConfigError(
+                "msc4108_session_capacity must be an integer between 1 and 10000",
+                ("experimental", "msc4108_session_capacity"),
+            )
+
+        # MSC4108 (2024 version) requests are unauthenticated, so are
+        # ratelimited by client IP address.
+        #
+        # Creating a session is limited more strictly than other requests: once
+        # the server holds as many sessions as it has capacity for, it evicts
+        # the oldest ones, so a client which could create sessions without
+        # limit could evict those of sign ins in progress. With these defaults,
+        # a client can hold at most around 16 live sessions at once with the
+        # default session TTL of 1 minute, or 40 with the maximum of 5 minutes.
+        self.msc4108_rc_create = RatelimitSettings.parse(
+            experimental,
+            "msc4108_rc_create",
+            defaults={"per_second": 0.1, "burst_count": 10},
+        )
+        # Every other request: receiving, sending or cancelling on a session.
+        # This needs to allow for both devices polling for new payloads,
+        # possibly from behind the same IP address.
+        self.msc4108_rc_requests = RatelimitSettings.parse(
+            experimental,
+            "msc4108_rc_requests",
+            defaults={"per_second": 5, "burst_count": 20},
+        )
+
         # MSC4370: Get extremities federation endpoint
         # See https://github.com/element-hq/synapse/issues/19524
         self.msc4370_enabled = experimental.get("msc4370_enabled", False)

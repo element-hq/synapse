@@ -1,0 +1,1 @@
+When purging history, keep an unreferenced state group if a state group we keep is stored as a delta from it, to avoid rewriting that state group with its full state.

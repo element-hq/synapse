@@ -197,13 +197,10 @@ async def filter_and_transform_events_for_client(
         # Filter out call invites in public rooms, as this would potentially
         # ring a lot of users.
         if event.type == EventTypes.CallInvite and not event.is_state():
-            # `state_after_event` should only be None if the event is an outlier,
-            # and earlier code should filter out outliers entirely.
-            #
-            # In addition, we only create outliers locally for out-of-band
-            # invite rejections, invites received over federation, or state
-            # events needed to authorise other events. None of this applies to
-            # call invites.
+            # `state_after_event` is None only for an outlier (see below). An
+            # outlier reaches this point only as the user's own membership or
+            # through `always_include_ids`, which callers fill with the IDs of
+            # current state events. So a non-state call invite always has state here.
             assert state_after_event is not None
 
             room_join_rules = state_after_event.get((EventTypes.JoinRules, ""))
@@ -216,8 +213,9 @@ async def filter_and_transform_events_for_client(
         # Annotate the event with the user's membership after the event.
         #
         # Normally we just look in `state_after_event`, but if the event is an outlier
-        # we won't have such a state. The only outliers that are returned here are the
-        # user's own membership event, so we can just inspect that.
+        # we won't have such a state. An outlier here is either the user's own
+        # membership event, which we inspect directly, or an event in
+        # `always_include_ids`, which we return without a membership.
 
         user_membership_event: EventBase | None
         if event.type == EventTypes.Member and event.state_key == user_id:
@@ -225,8 +223,17 @@ async def filter_and_transform_events_for_client(
         elif state_after_event is not None:
             user_membership_event = state_after_event.get((EventTypes.Member, user_id))
         else:
-            # unreachable!
-            raise Exception("Missing state for event that is not user's own membership")
+            # The cached copy of an event can still be flagged as an outlier after
+            # the event has entered the room's current state, in which case no state
+            # was fetched for it. Serve it without a membership annotation.
+            logger.info(
+                "filter_and_transform_events_for_client: no state for always-included"
+                " outlier event %s in room %s; returning it without a membership"
+                " annotation",
+                event.event_id,
+                event.room_id,
+            )
+            return FilteredEvent(event=filtered, membership=None)
 
         user_membership = (
             user_membership_event.membership
@@ -456,8 +463,8 @@ def _check_client_allowed_to_see_event(
         # > — https://github.com/matrix-org/matrix-spec-proposals/blob/3635b765267452eb452cd2ced963aee52d1fd185/proposals/4354-sticky-events.md#L101-L102
         #
         # > [^hisvis]: This ensures that newly joined servers can see sticky events sent from before they were joined to the room, regardless
-        # > of the history visibility setting. This matches the behaviour of state events.
-        # > — https://github.com/matrix-org/matrix-spec-proposals/blob/3635b765267452eb452cd2ced963aee52d1fd185/proposals/4354-sticky-events.md#L501-L502
+        # > of the history visibility setting.
+        # > — https://github.com/matrix-org/matrix-spec-proposals/blob/eec798a3ea2f37fb3ea3fb9fcd85954b7486fc0f/proposals/4354-sticky-events.md#L638
         sticky_until_ts = event.locally_sticky_until_ts()
         if (
             sticky_until_ts is not None
@@ -690,6 +697,7 @@ def get_effective_room_visibility_from_state(state: StateMap[EventBase]) -> str:
 
 async def filter_events_for_server(
     storage: StorageControllers,
+    clock: Clock,
     target_server_name: str,
     local_server_name: str,
     events: Sequence[EventBase],
@@ -701,8 +709,11 @@ async def filter_events_for_server(
     """Filter a list of events based on whether the target server is allowed to
     see them.
 
+    Events in rooms that the target server is not currently in are filtered out.
+
     Args:
         storage
+        clock
         target_server_name
         local_server_name
         events
@@ -742,9 +753,22 @@ async def filter_events_for_server(
             ):
                 partial_state_invisible_event_ids.add(e.event_id)
 
+    # Filter out events in rooms that the target server is no longer in.
+    # `shared` and `world_readable` history visibility, as well as sticky events,
+    # don't depend on the target server's membership at the event.
+    # Outliers are exempt from this check (as we don't have state), see below.
+    rooms_target_server_not_in: set[str] = set()
+    for room_id in {e.room_id for e in events}:
+        hosts = await storage.state.get_current_hosts_in_room_or_partial_state_approximation(
+            room_id
+        )
+        if target_server_name not in hosts:
+            rooms_target_server_not_in.add(room_id)
+
     # Let's check to see if all the events have a history visibility
     # of "shared" or "world_readable". If that's the case then we don't
-    # need to check membership (as we know the server is in the room).
+    # need to check membership (as we have checked the server is in the room
+    # above).
     event_to_history_vis = await _event_to_history_vis(storage, events)
 
     # for any with restricted vis, we also need the memberships
@@ -759,12 +783,37 @@ async def filter_events_for_server(
         target_server_name,
     )
 
+    now_ms = clock.time_msec()
+
     to_return = []
     for e in events:
-        if event_visible_to_server(
+        # For sticky events, apply an exemption from the membership test part of history visibility rules,
+        # as long as the target server is currently joined to the room.
+        # Essentially, this alters `invited`/`joined` history visibility rules to `shared` for sticky events.
+        #
+        # > History visibility **checks** MUST NOT be applied to sticky events. This applies to all endpoints where the sticky events could be returned.
+        # > Any joined user or server is authorised to see sticky events for the duration they remain sticky.[^hisvis]
+        # > — https://github.com/matrix-org/matrix-spec-proposals/blob/3635b765267452eb452cd2ced963aee52d1fd185/proposals/4354-sticky-events.md#L101-L102
+        #
+        # > [^hisvis]: This ensures that newly joined servers can see sticky events sent from before they were joined to the room, regardless
+        # > of the history visibility setting.
+        # > — https://github.com/matrix-org/matrix-spec-proposals/blob/eec798a3ea2f37fb3ea3fb9fcd85954b7486fc0f/proposals/4354-sticky-events.md#L638
+        sticky_until_ts = e.locally_sticky_until_ts()
+        is_sticky = (
+            storage.main.hs.config.experimental.msc4354_enabled
+            and sticky_until_ts is not None
+            and now_ms < sticky_until_ts
+        )
+        # Outliers are exempt, as we don't have the state at them.
+        # This matches `_event_to_history_vis` which also treats them as visible to everyone.
+        if (
+            e.internal_metadata.is_outlier()
+            or e.room_id not in rooms_target_server_not_in
+        ) and event_visible_to_server(
             sender=e.sender,
             target_server_name=target_server_name,
             history_visibility=event_to_history_vis[e.event_id],
+            sticky=is_sticky,
             erased_senders=erased_senders,
             partial_state_invisible=e.event_id in partial_state_invisible_event_ids,
             memberships=list(event_to_memberships.get(e.event_id, {}).values()),

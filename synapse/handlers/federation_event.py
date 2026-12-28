@@ -1917,6 +1917,7 @@ class FederationEventHandler:
             return has_rejected_events or has_new_rejected_events
 
         events_and_contexts_to_persist: list[EventPersistencePair] = []
+        rejected_event_id_to_reason_map: dict[str, str] = {}
 
         # get all the auth events for all the events in this batch. By now, they should
         # have been persisted.
@@ -1965,7 +1966,10 @@ class FederationEventHandler:
                 try:
                     validate_event_for_room_version(event)
                     await check_state_independent_auth_rules(
-                        self._store, event, batched_auth_events=auth_map
+                        self._store,
+                        event,
+                        batched_auth_events=auth_map,
+                        batched_rejections=rejected_event_id_to_reason_map,
                     )
                     check_state_dependent_auth_rules(event, auth)
                 except AuthError as e:
@@ -1980,6 +1984,9 @@ class FederationEventHandler:
                     # versions.
                     logger.warning("While validating received event %r: %s", event, e)
                     context.rejected = RejectedReason.OVERSIZED_EVENT
+
+            if context.rejected is not None:
+                rejected_event_id_to_reason_map[event.event_id] = context.rejected
 
             events_and_contexts_to_persist.append((event, context))
 

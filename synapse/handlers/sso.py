@@ -22,6 +22,7 @@ import abc
 import hashlib
 import io
 import logging
+import re
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -1303,3 +1304,37 @@ def _check_attribute_requirement(
         values,
     )
     return False
+
+
+# RFC 3986 section 3.1 scheme syntax.
+# Use a strict \A-anchored regex rather than `urllib.parse` so leading
+# whitespace, control characters, and embedded tabs/newlines are rejected
+# outright instead of silently stripped (which also varies across Python
+# versions and can diverge from browser URL parsing).
+_URL_SCHEME_REGEX = re.compile(r"\A([a-zA-Z][a-zA-Z0-9+.-]*):")
+
+_LEGACY_SSO_CLIENT_SCHEMES = frozenset({"element"})
+
+
+def is_allowed_sso_client_redirect_url(url: str) -> bool:
+    """Check whether `url` uses an allowed scheme for an SSO client redirect.
+
+    Allows `http`, `https`, private-use schemes containing a dot (RFC 8252
+    section 8.4, e.g. `com.example.app:/callback`), and
+    `_LEGACY_SSO_CLIENT_SCHEMES`.
+
+    This is intended to match MAS's redirect URI scheme policy, while also
+    supporting `_LEGACY_SSO_CLIENT_SCHEMES` for backwards compatibility with
+    legacy SSO clients:
+    https://github.com/element-hq/matrix-authentication-service/blob/6569605ddb95c23cd5c607ad1cae632328f412ca/policies/client_registration/client_registration.rego#L128-L139
+    """
+    match = _URL_SCHEME_REGEX.match(url)
+    if match is None:
+        return False
+    scheme = match.group(1).lower()
+
+    return (
+        scheme in ("http", "https")
+        or "." in scheme
+        or scheme in _LEGACY_SSO_CLIENT_SCHEMES
+    )

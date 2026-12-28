@@ -67,8 +67,17 @@ class MSC4108RendezvousServlet(RestServlet):
     def __init__(self, hs: "HomeServer") -> None:
         super().__init__()
         self._handler = hs.get_rendezvous_handler()
+        # Requests to the session endpoints are ratelimited separately, by
+        # `MSC4108RendezvousSessionResource`.
+        self._create_ratelimiter = Ratelimiter(
+            store=hs.get_datastores().main,
+            clock=hs.get_clock(),
+            cfg=hs.config.experimental.msc4108_rc_create,
+        )
 
-    def on_POST(self, request: SynapseRequest) -> None:
+    async def on_POST(self, request: SynapseRequest) -> None:
+        # The endpoint is unauthenticated, so is ratelimited by client IP address.
+        await self._create_ratelimiter.ratelimit(None, request.getClientAddress().host)
         self._handler.handle_post(request)
 
 

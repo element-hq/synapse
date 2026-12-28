@@ -22,6 +22,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from synapse.api.urls import LoginSSORedirectURIBuilder
+from synapse.handlers.sso import is_allowed_sso_client_redirect_url
 from synapse.http.server import (
     DirectServeHtmlResource,
     finish_request,
@@ -57,6 +58,13 @@ class PickIdpResource(DirectServeHtmlResource):
         client_redirect_url = parse_string(
             request, "redirectUrl", required=True, encoding="utf-8"
         )
+        if not is_allowed_sso_client_redirect_url(client_redirect_url):
+            logger.info("Invalid client redirect URL %r", client_redirect_url)
+            self._sso_handler.render_error(
+                request, "invalid_redirect_url", "Invalid redirectUrl parameter"
+            )
+            return
+
         idp = parse_string(request, "idp", required=False)
 
         # If we need to pick an IdP, do so

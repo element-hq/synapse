@@ -1243,6 +1243,28 @@ class BundledAggregationsTestCase(BaseRelationsTestCase):
             RelationTypes.THREAD, _gen_assert(False), 4, access_token=user3_token
         )
 
+    def test_thread_participation_after_reply(self) -> None:
+        self._send_relation(RelationTypes.THREAD, "m.room.test")
+
+        def current_user_participated() -> bool:
+            channel = self.make_request(
+                "GET",
+                f"/_matrix/client/v3/rooms/{self.room}/event/{self.parent_id}",
+                access_token=self.user2_token,
+            )
+            self.assertEqual(200, channel.code, channel.json_body)
+            return channel.json_body["unsigned"]["m.relations"][RelationTypes.THREAD][
+                "current_user_participated"
+            ]
+
+        self.assertFalse(current_user_participated())
+
+        self._send_relation(
+            RelationTypes.THREAD, "m.room.test", access_token=self.user2_token
+        )
+
+        self.assertTrue(current_user_participated())
+
     def test_thread_with_bundled_aggregations_for_latest(self) -> None:
         """
         Bundled aggregations should get applied to the latest thread event.
@@ -1761,6 +1783,30 @@ class RelationRedactionTestCase(BaseRelationsTestCase):
             {"chunk": [{"event_id": related_event_id}]},
         )
 
+    def test_redact_relation_thread_participation(self) -> None:
+        channel = self._send_relation(
+            RelationTypes.THREAD, "m.room.test", access_token=self.user2_token
+        )
+        user2_reply = channel.json_body["event_id"]
+        self._send_relation(RelationTypes.THREAD, "m.room.test")
+
+        def current_user_participated() -> bool:
+            channel = self.make_request(
+                "GET",
+                f"/_matrix/client/v3/rooms/{self.room}/event/{self.parent_id}",
+                access_token=self.user2_token,
+            )
+            self.assertEqual(200, channel.code, channel.json_body)
+            return channel.json_body["unsigned"]["m.relations"][RelationTypes.THREAD][
+                "current_user_participated"
+            ]
+
+        self.assertTrue(current_user_participated())
+
+        self._redact(user2_reply)
+
+        self.assertFalse(current_user_participated())
+
     def test_redact_parent_thread(self) -> None:
         """
         Test that thread replies are still available when the root event is redacted.
@@ -1920,6 +1966,26 @@ class ThreadsTestCase(BaseRelationsTestCase):
         self.assertEqual(200, channel.code, channel.json_body)
         thread_roots = [ev["event_id"] for ev in channel.json_body["chunk"]]
         self.assertEqual(thread_roots, [thread_2, thread_1], channel.json_body)
+
+    def test_include_participated_after_reply(self) -> None:
+        self._send_relation(RelationTypes.THREAD, "m.room.test")
+
+        def participated_thread_roots() -> list[str]:
+            channel = self.make_request(
+                "GET",
+                f"/_matrix/client/v1/rooms/{self.room}/threads?include=participated",
+                access_token=self.user2_token,
+            )
+            self.assertEqual(200, channel.code, channel.json_body)
+            return [ev["event_id"] for ev in channel.json_body["chunk"]]
+
+        self.assertEqual(participated_thread_roots(), [])
+
+        self._send_relation(
+            RelationTypes.THREAD, "m.room.test", access_token=self.user2_token
+        )
+
+        self.assertEqual(participated_thread_roots(), [self.parent_id])
 
     def test_ignored_user(self) -> None:
         """Events from ignored users should be ignored."""

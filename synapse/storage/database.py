@@ -2549,6 +2549,18 @@ class DatabasePool:
         else:
             min_val = max_value
 
+        logger.debug(
+            "Loaded %i entries into cache dict for %s(%s, %s) "
+            "with min_val=%i (max_value=%i, limit=%i)",
+            len(cache),
+            table,
+            entity_column,
+            stream_column,
+            min_val,
+            max_value,
+            limit,
+        )
+
         return cache, min_val
 
     @classmethod

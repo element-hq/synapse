@@ -369,7 +369,7 @@ class Notifier:
                 extra_users,
                 event.room_id,
                 event.type,
-                event.get("state_key"),
+                event.get_state_key(),
                 event.content.get("membership"),
             )
             event_entries.append((entry, event.event_id))

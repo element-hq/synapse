@@ -1,0 +1,1 @@
+Stop writing a full copy of a room's state after every 100 state changes.
