@@ -361,14 +361,14 @@ class DeviceWorkerStore(RoomMemberWorkerStore, EndToEndKeyWorkerStore):
                 if hidden:
                     raise StoreError(400, "The device ID is in use", Codes.FORBIDDEN)
 
-            if auth_provider_id and auth_provider_session_id:
+            if auth_provider_id:
                 await self.db_pool.simple_insert(
                     "device_auth_providers",
                     values={
                         "user_id": user_id,
                         "device_id": device_id,
                         "auth_provider_id": auth_provider_id,
-                        "auth_provider_session_id": auth_provider_session_id,
+                        "auth_provider_session_id": auth_provider_session_id or "",
                     },
                     desc="store_device_auth_provider",
                 )

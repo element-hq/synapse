@@ -1529,6 +1529,7 @@ class OidcProvider:
                 await self._sso_handler.revoke_sessions_for_provider_user(
                     auth_provider_id=self.idp_id,
                     user_id=expected_user_id,
+                    remote_user_id=sub,
                 )
 
         request.setResponseCode(200)
@@ -1548,7 +1549,6 @@ class LogoutToken(JWTClaims):  # type: ignore[misc]
     def validate(self, now: int | None = None, leeway: int = 0) -> None:
         """Validate everything in claims payload."""
         super().validate(now, leeway)
-        self.validate_sub()
         self.validate_sid()
         if not self.get("sub") and not self.get("sid"):
             raise MissingClaimError("sub or sid")
@@ -1556,10 +1556,12 @@ class LogoutToken(JWTClaims):  # type: ignore[misc]
         self.validate_nonce()
 
     def validate_sub(self) -> None:
-        """Ensure the sub claim, if present, is a string"""
-        sub = self.get("sub")
-        if sub is not None and not isinstance(sub, str):
-            raise InvalidClaimError("sub")
+        """Ensure the sub claim, if present, is a non-empty string"""
+        if "sub" in self:
+            sub = self.get("sub")
+            if not isinstance(sub, str) or not sub:
+                raise InvalidClaimError("sub")
+        super().validate_sub()
 
     def validate_sid(self) -> None:
         """Ensure the sid claim, if present, is a string"""
