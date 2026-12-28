@@ -452,6 +452,10 @@ class CacheInvalidationWorkerStore(SQLBaseStore):
             self._attempt_to_invalidate_cache("get_applicable_edit", (redacts,))
             self._attempt_to_invalidate_cache("get_thread_id", (redacts,))
             self._attempt_to_invalidate_cache("get_thread_id_for_receipts", (redacts,))
+            # The redacted event may be an `m.space.child` event, whose content is
+            # held in this cache. Redactions don't change the current state, so
+            # nothing else will invalidate it.
+            self._attempt_to_invalidate_cache("get_room_hierarchy_state", (room_id,))
 
         if etype == EventTypes.Member:
             self._membership_stream_cache.entity_has_changed(state_key, stream_ordering)  # type: ignore[attr-defined]

@@ -331,6 +331,35 @@ class SpaceSummaryTestCase(unittest.HomeserverTestCase):
         )
         self.assertEqual(result["rooms"][0]["name"], "new name")
 
+    def test_cache_invalidation_on_redaction(self) -> None:
+        """Redacting an m.space.child event must remove the child from the
+        (cached) hierarchy, even though it does not change the current state.
+        """
+        requester = create_requester(self.user)
+        result = self.get_success(
+            self.handler.get_room_hierarchy(requester, self.space)
+        )
+        self._assert_hierarchy(result, [(self.space, [self.room]), (self.room, ())])
+
+        child_event = self.get_success(
+            self.hs.get_storage_controllers().state.get_current_state_event(
+                self.space, EventTypes.SpaceChild, self.room
+            )
+        )
+        assert child_event is not None
+        channel = self.make_request(
+            "PUT",
+            f"/_matrix/client/v3/rooms/{self.space}/redact/{child_event.event_id}/txn1",
+            content={},
+            access_token=self.token,
+        )
+        self.assertEqual(channel.code, 200, channel.json_body)
+
+        result = self.get_success(
+            self.handler.get_room_hierarchy(requester, self.space)
+        )
+        self._assert_hierarchy(result, [(self.space, [])])
+
     def test_visibility(self) -> None:
         """A user not in a space cannot inspect it."""
         user2 = self.register_user("user2", "pass")
