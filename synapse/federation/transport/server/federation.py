@@ -28,13 +28,20 @@ from typing import (
     Sequence,
 )
 
-from synapse.api.constants import Direction, EduTypes
+from pydantic import ValidationError
+
+from synapse.api.constants import Direction, EduTypes, StateDag
 from synapse.api.errors import Codes, SynapseError
 from synapse.api.room_versions import RoomVersions
 from synapse.api.urls import FEDERATION_UNSTABLE_PREFIX, FEDERATION_V2_PREFIX
 from synapse.federation.transport.server._base import (
     Authenticator,
     BaseFederationServlet,
+)
+from synapse.handlers.matrixrtc_livekit import (
+    FEDERATION_MSC4195_UNSTABLE_PREFIX,
+    GET_TOKEN_PATH,
+    no_local_sfu_error,
 )
 from synapse.http.servlet import (
     parse_boolean,
@@ -50,6 +57,7 @@ from synapse.media._base import DEFAULT_MAX_TIMEOUT_MS, MAXIMUM_ALLOWED_MAX_TIME
 from synapse.media.thumbnailer import ANIMATED_THUMBNAIL_TYPE, ThumbnailProvider
 from synapse.types import JsonDict
 from synapse.util import SYNAPSE_VERSION
+from synapse.util.events import ThirdPartyInviteSigned
 from synapse.util.ratelimitutils import FederationRateLimiter
 
 if TYPE_CHECKING:
@@ -491,7 +499,11 @@ class FederationV1InviteServlet(BaseFederationServerServlet):
         # state resolution algorithm, and we don't use that for processing
         # invites
         result = await self.handler.on_invite_request(
-            origin, content, room_version_id=RoomVersions.V1.identifier
+            origin=origin,
+            expected_room_id=room_id,
+            expected_event_id=event_id,
+            event_json=content,
+            room_version_id=RoomVersions.V1.identifier,
         )
 
         # V1 federation API is defined to return a content of `[200, {...}]`
@@ -513,9 +525,6 @@ class FederationV2InviteServlet(BaseFederationServerServlet):
         room_id: str,
         event_id: str,
     ) -> tuple[int, JsonDict]:
-        # TODO(paul): assert that room_id/event_id parsed from path actually
-        #   match those given in content
-
         room_version = content["room_version"]
         event = content["event"]
         invite_room_state = content.get("invite_room_state", [])
@@ -524,12 +533,15 @@ class FederationV2InviteServlet(BaseFederationServerServlet):
             invite_room_state = []
 
         # Synapse expects invite_room_state to be in unsigned, as it is in v1
-        # API
-
+        # API. We will sanitize this inside `on_invite_request(...)`
         event.setdefault("unsigned", {})["invite_room_state"] = invite_room_state
 
         result = await self.handler.on_invite_request(
-            origin, event, room_version_id=room_version
+            origin=origin,
+            expected_room_id=room_id,
+            expected_event_id=event_id,
+            event_json=event,
+            room_version_id=room_version,
         )
 
         # We only store invite_room_state for internal use, so remove it before
@@ -550,7 +562,9 @@ class FederationThirdPartyInviteExchangeServlet(BaseFederationServerServlet):
         query: dict[bytes, list[bytes]],
         room_id: str,
     ) -> tuple[int, JsonDict]:
-        await self.handler.on_exchange_third_party_invite_request(content)
+        await self.handler.on_exchange_third_party_invite_request(
+            origin, room_id, content
+        )
         return 200, {}
 
 
@@ -639,6 +653,7 @@ class FederationGetMissingEventsServlet(BaseFederationServerServlet):
         limit = int(content.get("limit", 10))
         earliest_events = content.get("earliest_events", [])
         latest_events = content.get("latest_events", [])
+        walk_state_dag = bool(content.get(StateDag.GET_MISSING_EVENTS_FIELD, False))
 
         result = await self.handler.on_get_missing_events(
             origin,
@@ -646,6 +661,7 @@ class FederationGetMissingEventsServlet(BaseFederationServerServlet):
             earliest_events=earliest_events,
             latest_events=latest_events,
             limit=limit,
+            walk_state_dag=walk_state_dag,
         )
 
         return 200, result
@@ -664,7 +680,9 @@ class On3pidBindServlet(BaseFederationServerServlet):
             last_exception = None
             for invite in content["invites"]:
                 try:
-                    if "signed" not in invite or "token" not in invite["signed"]:
+                    try:
+                        ThirdPartyInviteSigned.model_validate(invite.get("signed"))
+                    except ValidationError:
                         message = (
                             "Rejecting received notification of third-"
                             "party invite without signed: %s" % (invite,)
@@ -903,6 +921,33 @@ class FederationMediaThumbnailServlet(BaseFederationServerServlet):
         self.media_repo.mark_recently_accessed(None, media_id)
 
 
+class FederationMatrixRtcLiveKitGetTokenServlet(BaseFederationServlet):
+    """Default implementation of `POST /_matrix/federation/v1/rtc/livekit/get_token`
+    from MSC4195. Used when no application service proxies the LiveKit endpoints.
+    By default, a server has no SFU of its own, so every request is rejected.
+    """
+
+    PATH = GET_TOKEN_PATH
+    CATEGORY = "Federation requests"
+
+    async def on_POST(
+        self, origin: str, content: JsonDict, query: dict[bytes, list[bytes]]
+    ) -> tuple[int, JsonDict]:
+        raise no_local_sfu_error()
+
+
+class FederationUnstableMatrixRtcLiveKitGetTokenServlet(
+    FederationMatrixRtcLiveKitGetTokenServlet
+):
+    """The unstable variant of `FederationMatrixRtcLiveKitGetTokenServlet`, retained
+    for servers that don't yet request the stable endpoint.
+
+    Tracked in: https://github.com/element-hq/synapse/issues/20519
+    """
+
+    PREFIX = FEDERATION_MSC4195_UNSTABLE_PREFIX
+
+
 FEDERATION_SERVLET_CLASSES: tuple[type[BaseFederationServlet], ...] = (
     FederationSendServlet,
     FederationEventServlet,
@@ -935,4 +980,6 @@ FEDERATION_SERVLET_CLASSES: tuple[type[BaseFederationServlet], ...] = (
     FederationV1SendKnockServlet,
     FederationMakeKnockServlet,
     FederationAccountStatusServlet,
+    FederationMatrixRtcLiveKitGetTokenServlet,
+    FederationUnstableMatrixRtcLiveKitGetTokenServlet,
 )

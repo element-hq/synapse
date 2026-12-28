@@ -21,6 +21,14 @@ class EventInternalMetadata:
 
     stream_ordering: int | None
     """the stream ordering of this event. None, until it has been persisted."""
+    received_ts: int | None
+    """
+    The timestamp of receipt on this server (in milliseconds since the epoch) of this event.
+
+    None in two cases:
+    - before the event has been persisted
+    - events before Synapse v0.16.0 do not have this available.
+    """
     instance_name: str | None
     """the instance name of the server that persisted this event. None, until it has been persisted."""
     redacted_by: str | None
@@ -135,6 +143,7 @@ def event_visible_to_server(
     sender: str,
     target_server_name: str,
     history_visibility: str,
+    sticky: bool,
     erased_senders: Mapping[str, bool],
     partial_state_invisible: bool,
     memberships: list[tuple[str, str]],
@@ -145,6 +154,9 @@ def event_visible_to_server(
         sender: The sender of the event.
         target_server_name: The server we want to send the event to.
         history_visibility: The history_visibility value at the event.
+        sticky: Whether the event is an unexpired MSC4354 sticky event that is still sticky.
+            If True, the history visibility check is skipped.
+            Erasure and partial state checks still apply.
         erased_senders: A mapping of users and whether they have requested erasure. If a
             user is not in the map, it is treated as though they haven't requested erasure.
         partial_state_invisible: Whether the event should be treated as invisible due to
@@ -296,8 +308,8 @@ class Event:
     def is_state(self) -> bool: ...
     def get_state_key(self) -> str | None:
         """Get the state key of this event, or None if it's not a state event."""
-    def __contains__(self, key: str) -> bool: ...
-    def get(self, key: str, default: Any = None) -> Any: ...
+    def __contains__(self, key: Any) -> bool: ...
+    def get(self, key: Any, default: Any = None) -> Any: ...
     def items(self) -> list[tuple[str, Any]]: ...
     def keys(self) -> list[str]: ...
     def deep_copy(self) -> "Event":
@@ -305,9 +317,26 @@ class Event:
         not affect the original."""
 
     def sticky_duration(self) -> Duration | None:
-        """If this event has the ``msc4354_sticky`` top-level field, returns a
-        ``SynapseDuration`` representing the sticky duration. Otherwise returns
-        ``None``."""
+        """
+        If this event has the `msc4354_sticky` top-level field and is eligible
+        to be sticky, returns a `SynapseDuration` representing the sticky duration.
+        Otherwise returns `None`.
+
+        The duration is capped at 1 hour according to MSC4354.
+        Spammy events (according to spam checkers and policy servers) are not eligible to be sticky
+        so we return `None` for those.
+
+        See `locally_sticky_until_ts` to get the effective stickiness expiry timestamp.
+        """
+
+    def locally_sticky_until_ts(self) -> int | None:
+        """
+        If this event has the `msc4354_sticky` top-level field and is eligible
+        to be sticky (isn't spammy), returns a timestamp (in milliseconds since the epoch) of
+        the expiry of the event's stickiness, as seen locally on this homeserver.
+
+        It is the caller's responsibility to check this time is not in the past.
+        """
 
 class ThreadAggregation:
     """The bundled thread summary for an event."""
@@ -411,6 +440,20 @@ class SerializeEventConfig:
         """Whether MSC4354 (sticky events) is enabled. When ``True``, the
         remaining stickiness TTL is computed and added to ``unsigned``."""
 
+class SerializeEventFilter:
+    """
+    Filters on events applied at serialisation time.
+    """
+
+    def __init__(self, *, sticky_only: bool = False) -> None: ...
+    @property
+    def sticky_only(self) -> bool:
+        """
+        Only serialise events that are sticky and haven't expired.
+        When set, all serialised events are guaranteed to have a `unsigned.sticky_duration_remaining_ms` field
+        (and the field will have a positive value).
+        """
+
 def serialize_events(
     events: list[tuple[Event, str | None]],
     time_now_ms: int,
@@ -419,7 +462,8 @@ def serialize_events(
     bundle_aggregations: Mapping[str, BundledAggregations] | None = None,
     redaction_map: Mapping[str, Event] | None = None,
     unsigned_additions: Mapping[str, JsonDict] | None = None,
-) -> list[JsonDict]:
+    filter: SerializeEventFilter | None = None,
+) -> list[JsonDict | None]:
     """Synchronously serialize a batch of events for clients using pre-fetched data.
 
     All DB/IO must already have been done by the caller; the keyword maps below
@@ -440,6 +484,24 @@ def serialize_events(
 
     Returns:
         The serialized events, in the same order as `events`.
+    """
+
+def serialize_synthetic_event(
+    event: JsonDict, config: SerializeEventConfig
+) -> JsonDict:
+    """Serialize an event that only exists as JSON, such as a synthetic event
+    that is never persisted.
+
+    Only the event format and the field allowlist from `config` apply: there is
+    no stored event to take the age, transaction ID, redaction or bundled
+    aggregations from.
+
+    Args:
+        event: The event's JSON, in federation format.
+        config: The serialization config.
+
+    Returns:
+        The serialized event.
     """
 
 # The standalone `format_event_*` transforms below are a backwards
@@ -479,11 +541,4 @@ def format_event_for_client_v2_without_room_id(d: JsonDict) -> JsonDict:
 def redact_event(event: Event) -> Event:
     """Returns a pruned version of the given event, which removes all keys we
     don't know about or think could potentially be dodgy.
-    """
-
-def redact_event_dict(room_version: RoomVersion, event_dict: JsonMapping) -> JsonDict:
-    """Returns a pruned version of the given event dict, which removes all keys
-    we don't know about or think could potentially be dodgy.
-
-    Returns the redacted event as a dict.
     """

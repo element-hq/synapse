@@ -620,6 +620,9 @@ class CacheInvalidationWorkerStore(SQLBaseStore):
         self._attempt_to_invalidate_cache("get_room_encryption", (room_id,))
         self._attempt_to_invalidate_cache("get_room_hierarchy_state", (room_id,))
         self._attempt_to_invalidate_cache("get_room_with_stats", (room_id,))
+        self._attempt_to_invalidate_cache(
+            "get_server_announcement_config_ids_by_room_id", None
+        )
 
         self._attempt_to_invalidate_cache("_get_max_event_pos", (room_id,))
 

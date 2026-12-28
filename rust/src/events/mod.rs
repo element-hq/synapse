@@ -48,7 +48,7 @@
 //!   string describing why auth rejected the event.
 //!
 
-use std::sync::Arc;
+use std::{cmp::min, sync::Arc};
 
 use anyhow::Error;
 use pyo3::{
@@ -57,7 +57,7 @@ use pyo3::{
     types::{PyAnyMethods, PyDict, PyDictMethods, PyList, PyMapping, PyModule, PyModuleMethods},
     wrap_pyfunction, Bound, IntoPyObject, PyAny, PyResult, Python,
 };
-use pythonize::{depythonize, pythonize};
+use pythonize::pythonize;
 use serde_json::Value;
 
 use crate::events::{
@@ -114,10 +114,11 @@ pub fn register_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> 
     child_module.add_class::<relations::ThreadAggregation>()?;
     child_module.add_class::<serialize::EventFormat>()?;
     child_module.add_class::<serialize::SerializeEventConfig>()?;
+    child_module.add_class::<serialize::SerializeEventFilter>()?;
     child_module.add_function(wrap_pyfunction!(filter::event_visible_to_server_py, m)?)?;
     child_module.add_function(wrap_pyfunction!(redact_event_py, m)?)?;
-    child_module.add_function(wrap_pyfunction!(redact_event_dict, m)?)?;
     child_module.add_function(wrap_pyfunction!(serialize::serialize_events, m)?)?;
+    child_module.add_function(wrap_pyfunction!(serialize::serialize_synthetic_event, m)?)?;
     child_module.add_function(wrap_pyfunction!(serialize::format_event_raw, m)?)?;
     child_module.add_function(wrap_pyfunction!(serialize::format_event_for_client_v1, m)?)?;
     child_module.add_function(wrap_pyfunction!(serialize::format_event_for_client_v2, m)?)?;
@@ -357,6 +358,12 @@ impl Event {
 
     #[getter]
     fn membership<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        if self.r#type() != M_ROOM_MEMBER {
+            return Err(PyAttributeError::new_err(format!(
+                "Cannot access 'membership' on event of type '{}'",
+                self.r#type()
+            )));
+        }
         let content = self.content();
         let value = content.get_field(MEMBERSHIP);
         match value {
@@ -396,10 +403,30 @@ impl Event {
         Ok(new_event)
     }
 
-    /// If this event has the `msc4354_sticky` top-level field, returns a
-    /// `SynapseDuration` representing the sticky duration. Otherwise returns
-    /// `None`.
-    fn sticky_duration(&self) -> Option<SynapseDuration> {
+    /// If this event has the `msc4354_sticky` top-level field and is eligible
+    /// to be sticky, returns a `SynapseDuration` representing the sticky duration.
+    /// Otherwise returns `None`.
+    ///
+    /// The duration is capped at 1 hour according to MSC4354.
+    /// Spammy events (according to spam checkers and policy servers) are not eligible to be sticky
+    /// so we return `None` for those.
+    ///
+    /// See [`Self::locally_sticky_until_ts`] to get the effective stickiness expiry timestamp.
+    fn sticky_duration(&self) -> PyResult<Option<SynapseDuration>> {
+        if self.internal_metadata.policy_server_spammy()?
+            || self.internal_metadata.spam_checker_spammy()?
+            || self.rejected_reason.is_some()
+        {
+            // Spammy and rejected events are not sticky.
+            //
+            // As per MSC4354:
+            // > Policy servers and similar homeserver-specific anti-spam techniques (e.g. custom spam checker modules) still apply to these events,
+            // > including events received over federation. If the anti-spam technique classifies a sticky event as spam,
+            // > it is treated as a regular non-sticky event and does not enjoy the properties that an unexpired sticky event does.
+            // > — https://github.com/matrix-org/matrix-spec-proposals/blob/35bf5589c313c81b74c60969701f4657acb9ccb6/proposals/4354-sticky-events.md?plain=1#L107
+            return Ok(None);
+        }
+
         const MAX_DURATION: SynapseDuration = SynapseDuration::from_hours(1);
 
         let sticky_obj = self
@@ -410,19 +437,54 @@ impl Event {
 
         let sticky_obj = match sticky_obj {
             Some(serde_json::Value::Object(obj)) => obj,
-            _ => return None,
+            _ => return Ok(None),
         };
 
         // Check for a valid duration field. The MSC requires `duration_ms` to
-        // be a non-negative integer. If it's missing or invalid, we treat the
+        // be a strictly positive integer. If it's missing or invalid, we treat the
         // event as non-sticky by returning `None`.
-        let duration_ms = sticky_obj.get("duration_ms")?.as_u64()?;
+        let Some(duration_ms) = sticky_obj
+            .get("duration_ms")
+            .and_then(|v| v.as_u64())
+            .filter(|duration| *duration > 0)
+        else {
+            return Ok(None);
+        };
 
         let duration = SynapseDuration::from_milliseconds(duration_ms);
 
         let duration = std::cmp::min(duration, MAX_DURATION);
 
-        Some(duration)
+        Ok(Some(duration))
+    }
+
+    /// If this event has the `msc4354_sticky` top-level field and is eligible
+    /// to be sticky (isn't spammy), returns a timestamp (in milliseconds since the epoch) of
+    /// the expiry of the event's stickiness, as seen locally on this homeserver.
+    ///
+    /// It is the caller's responsibility to check this time is not in the past.
+    fn locally_sticky_until_ts(&self) -> PyResult<Option<i64>> {
+        let Some(sticky_duration) = self.sticky_duration()? else {
+            return Ok(None);
+        };
+        let Some(received_ts) = self.internal_metadata.get_received_ts()? else {
+            // Either this event hasn't been persisted or this event is from before Synapse v0.16.0
+            // If before v0.16.0, we don't want this event to be sticky (even if someone was prescient
+            // enough to create a Sticky Event with a forged `origin_server_ts` far into the future...)
+            return Ok(None);
+        };
+
+        // Clamp to when it was received so a forged origin timestamp can't produce
+        // an event that is sticky beyond the 1 hour cap.
+        let start_ts = min(
+            self.parsed_event.common_fields.origin_server_ts,
+            received_ts,
+        );
+
+        // From this, calculate the stickiness expiry time.
+        // The `as i64` cast is safe as sticky durations are capped to an
+        // hour, which is well within the i64 range.
+        Ok(Some(start_ts + sticky_duration.as_millis() as i64))
     }
 
     fn __str__(&self) -> PyResult<String> {
@@ -477,7 +539,7 @@ impl Event {
     // event to a Python dict and then delegating to the standard dict methods.
     // We can't remove these functions as third-party modules may rely on them.
 
-    fn __contains__<'py>(&self, py: Python<'py>, key: &str) -> PyResult<bool> {
+    fn __contains__<'py>(&self, py: Python<'py>, key: &Bound<'py, PyAny>) -> PyResult<bool> {
         let dict = self.get_dict(py)?;
         dict.contains(key)
     }
@@ -485,12 +547,18 @@ impl Event {
     /// This is deprecated in favor of `get`, but we still need to support it
     /// for backwards compatibility with modules. This is therefore not exposed
     /// in the type stubs.
-    fn __getitem__<'py>(&self, py: Python<'py>, key: &str) -> PyResult<Bound<'py, PyAny>> {
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let dict = self.get_dict(py)?;
         if dict.contains(key)? {
             dict.get_item(key)
         } else {
-            Err(PyKeyError::new_err(key.to_owned()))
+            // Pass the key inside a 1-tuple, so that a tuple or `None` key stays the
+            // single argument of the `KeyError`, as with a dict.
+            Err(PyKeyError::new_err((key.clone().unbind(),)))
         }
     }
 
@@ -498,7 +566,7 @@ impl Event {
     fn get<'py>(
         &self,
         py: Python<'py>,
-        key: &str,
+        key: &Bound<'py, PyAny>,
         default: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let dict = self.get_dict(py)?;
@@ -703,25 +771,6 @@ fn redact_event_py(event: &Event) -> PyResult<Event> {
     redacted_event.internal_metadata.set_redacted(true)?;
 
     Ok(redacted_event)
-}
-
-/// Returns a pruned version of the given event dict, which removes all keys we
-/// don't know about or think could potentially be dodgy.
-///
-/// Returns the redacted event as a dict.
-#[pyfunction(name = "redact_event_dict")]
-fn redact_event_dict<'py>(
-    py: Python<'py>,
-    room_version: &RoomVersion,
-    event_dict: &'py Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let event_value = depythonize(event_dict)?;
-
-    let redacted = redact(&event_value, room_version)?;
-
-    let redacted_py = pythonize(py, &redacted)?;
-
-    Ok(redacted_py)
 }
 
 #[cfg(test)]
@@ -975,5 +1024,28 @@ mod tests {
             .contains_key("some_unknown_field"));
 
         assert_eq!(event_value, parsed_value);
+    }
+
+    #[test]
+    fn test_mapping_methods_with_non_str_key() {
+        // The key `1` gets the answers of a dict, through the same Python
+        // calls a module makes: `False`, `KeyError` and the default, not
+        // `TypeError`.
+        Python::initialize();
+        Python::attach(|py| {
+            let json = r#"{"auth_events":[],"prev_events":[],"type":"m.room.message","sender":"@user:id","content":{},"depth":0,"room_id":"!room:id","event_id":"$event:id","origin_server_ts":0,"hashes":{},"signatures":{}}"#;
+            let room_version = (&RoomVersion::V1).into_pyobject(py).unwrap();
+            let event = Event::new_from_py(py, json, room_version.as_any(), &PyDict::new(py), None)
+                .unwrap();
+            let event = Bound::new(py, event).unwrap().into_any();
+            let key = 1i64.into_pyobject(py).unwrap();
+
+            assert!(!event.contains(&key).unwrap());
+            assert!(event
+                .get_item(&key)
+                .unwrap_err()
+                .is_instance_of::<PyKeyError>(py));
+            assert!(event.call_method1("get", (&key,)).unwrap().is_none());
+        });
     }
 }

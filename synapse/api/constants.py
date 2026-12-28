@@ -187,6 +187,8 @@ class EventTypes:
 
     RoomPolicy: Final = "m.room.policy"
 
+    RtcSlot: Final = "m.rtc.slot"
+
 
 class ToDeviceEventTypes:
     RoomKeyRequest: Final = "m.room_key_request"
@@ -316,6 +318,9 @@ class EventContentFields:
     M_TOPIC: Final = "m.topic"
     M_TEXT: Final = "m.text"
 
+    # `m.room.join_rules` `join_rule` field
+    JOIN_RULE: Final = "join_rule"
+
 
 class EventUnsignedContentFields:
     """Fields found inside the 'unsigned' data on events"""
@@ -441,6 +446,7 @@ class ProfileUpdateAction(str, enum.Enum):
     normally includes. This update action currently has no meaning for sync responses
     that are not incremental and non-lazy.
     """
+
     LEFT_ROOM = "left_room"
     """
     This profile update row action represents a user leaving a room.
@@ -450,9 +456,12 @@ class ProfileUpdateAction(str, enum.Enum):
     profiles, so clients can clear their cache containing the users profile data
     they are no longer interested in.
     """
+
     UPDATE = "update"
     """
-    This profile update row action represents a user updating a profile field.
+    This profile update row action represents a user updating one or more
+    profile fields.
+    'Updating' could mean creating, changing the value of, or deleting a field.
 
     Depending on the type of sync (initial/incremental, lazy/non-lazy), either the
     diff of profile field updates or all the current profile fields are included
@@ -470,13 +479,16 @@ class StickyEventField(TypedDict):
 
 
 class StickyEvent:
-    QUERY_PARAM_NAME: Final = "org.matrix.msc4354.sticky_duration_ms"
+    REQUEST_PARAM_NAME: Final = "org.matrix.msc4354.sticky_duration_ms"
     """
-    Query parameter used by clients for setting the sticky duration of an event they are sending.
+    Parameter used by clients for setting the sticky duration of an event they are sending.
 
-    Applies to:
+    Used as a query parameter for:
         - /rooms/.../send/...
         - /rooms/.../state/...
+
+    Used as a request body field for:
+        - /rooms/.../delayed_event/...
     """
 
     EVENT_FIELD_NAME: Final = "msc4354_sticky"
@@ -490,9 +502,45 @@ class StickyEvent:
     Ensures that data in the /sync response can go down and not grow unbounded.
     """
 
-    MAX_EVENTS_IN_SYNC: Final = 100
+    MAX_STICKY_EVENTS_IN_SYNC: Final = 100
     """
-    Maximum number of sticky events to include in /sync.
+    Maximum number of sticky events (MSC4354) to include in a /sync response (in
+    total, across all rooms).
 
     This is the default specified in the MSC. Chosen arbitrarily.
+
+    Does not apply when joining a new room, see
+    https://github.com/matrix-org/matrix-spec-proposals/pull/4354#discussion_r3021907998
+    """
+
+    MAX_EVENTS_PER_ROOM_IN_SLIDING_SYNC: Final = 100
+    """
+    Maximum number of sticky events (MSC4354) to include per room in a sliding sync
+    response (MSC4480).
+
+    This is the default specified in the MSC. Chosen arbitrarily.
+    """
+
+
+class SlidingSync:
+    EXTENSION_WILDCARD: Final = "*"
+    """
+    The reserved value in the `lists`/`rooms` of an extension request that means
+    "all lists" or "all room subscriptions" respectively (MSC3575).
+
+    This is slated for removal as per MSC4508.
+    """
+
+
+class StateDag:
+    GET_MISSING_EVENTS_FIELD: Final = "org.matrix.msc4242.state_dag"
+    MAX_MISSING_EVENTS: Final = 1000
+    """
+    Max number of events to return in a single /get_missing_events response.
+    Arbitrary, servers usually never get this high so it's mostly to bound the max size of
+    a single /get_missing_events response.
+    """
+    MAX_PREV_STATE_EVENTS: Final = 20
+    """
+    Max number of prev_state_events allowed on an MSC4242 event as per the MSC.
     """

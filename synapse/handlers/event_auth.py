@@ -38,6 +38,7 @@ from synapse.events import EventBase
 from synapse.events.builder import EventBuilder
 from synapse.handlers.room_member import get_users_which_can_issue_invite
 from synapse.types import StateMap, StrCollection
+from synapse.types.state import StateFilter
 
 if TYPE_CHECKING:
     from synapse.server import HomeServer
@@ -54,6 +55,7 @@ class EventAuthHandler:
         self._clock = hs.get_clock()
         self._store = hs.get_datastores().main
         self._state_storage_controller = hs.get_storage_controllers().state
+        self._state_handler = hs.get_state_handler()
         self._server_name = hs.hostname
         self._is_mine_id = hs.is_mine_id
 
@@ -124,6 +126,54 @@ class EventAuthHandler:
                 auth_ids.append(auth_ev_id)
 
         return auth_ids
+
+    async def is_membership_allowed_by_state(
+        self, member_event_id: str, room_id: str, prev_event_ids: StrCollection
+    ) -> bool:
+        """Check that a membership event which may not be part of the room state (e.g.
+        an out-of-band invite received over federation `/invite`) would be allowed by
+        the state after `prev_event_ids`.
+
+        Args:
+            member_event_id: the membership event to check.
+            room_id: the room the membership event should be in.
+            prev_event_ids: the events whose resulting state to check against.
+
+        Returns:
+            True if the membership event is allowed by the auth rules at that state.
+
+        Raises:
+            RuntimeError if we don't have a state group for one or more of
+                `prev_event_ids` (ie. they are outliers or unknown). Callers are
+                expected to have already computed the state after these events.
+        """
+        member_event = await self._store.get_event(member_event_id, allow_none=True)
+        if member_event is None or member_event.room_id != room_id:
+            return False
+
+        state_ids = await self._state_handler.compute_state_after_events(
+            room_id,
+            prev_event_ids,
+            state_filter=StateFilter.from_types(
+                event_auth.auth_types_for_event(member_event.room_version, member_event)
+            ),
+            await_full_state=False,
+        )
+
+        auth_event_ids = self.compute_auth_events(member_event, state_ids)
+        auth_events = await self._store.get_events_as_list(auth_event_ids)
+        try:
+            check_state_dependent_auth_rules(member_event, auth_events)
+        except AuthError as e:
+            logger.info(
+                "Membership %s is not allowed by the state of %s: %s",
+                member_event_id,
+                room_id,
+                e,
+            )
+            return False
+
+        return True
 
     async def get_user_which_could_invite(
         self, room_id: str, current_state_ids: StateMap[str]
@@ -234,11 +284,21 @@ class EventAuthHandler:
 
         # Get the rooms which allow access to this room and check if the user is
         # in any of them.
-        allowed_rooms = await self.get_rooms_that_allow_join(state_ids)
+        allowed_rooms, has_unknown_rules = await self.get_rooms_that_allow_join(
+            state_ids
+        )
         if not await self.is_user_in_rooms(allowed_rooms, user_id):
-            # If this is a remote request, the user might be in an allowed room
-            # that we do not know about.
-            if not self._is_mine_id(user_id):
+            # If there are unknown allow rules, there could be other servers
+            # that are able to authorise the join. Alternatively, if this is
+            # a remote request, the user might be in an allowed room that we
+            # do not know about.
+            if has_unknown_rules:
+                raise SynapseError(
+                    400,
+                    "Unrecognized restricted join rules found.",
+                    Codes.UNABLE_AUTHORISE_JOIN,
+                )
+            elif not self._is_mine_id(user_id):
                 for room_id in allowed_rooms:
                     if not await self._store.is_host_joined(room_id, self._server_name):
                         raise SynapseError(
@@ -289,7 +349,7 @@ class EventAuthHandler:
 
     async def get_rooms_that_allow_join(
         self, state_ids: StateMap[str]
-    ) -> StrCollection:
+    ) -> tuple[StrCollection, bool]:
         """
         Generate a list of rooms in which membership allows access to a room.
 
@@ -297,12 +357,16 @@ class EventAuthHandler:
             state_ids: The current state of the room the user wishes to join
 
         Returns:
-            A collection of room IDs. Membership in any of the rooms in the list grants the ability to join the target room.
+            A tuple of a collection of room IDs and a boolean indicating whether
+            there are any unknown allow rules. Membership in any of the rooms in
+            the list grants the ability to join the target room. If unknown rules
+            are present, failure to authorise the join should not be treated as
+            a permanent error.
         """
         # If there's no join rule, then it defaults to invite (so this doesn't apply).
         join_rules_event_id = state_ids.get((EventTypes.JoinRules, ""), None)
         if not join_rules_event_id:
-            return ()
+            return (), False
 
         # If the join rule is not restricted, this doesn't apply.
         join_rules_event = await self._store.get_event(join_rules_event_id)
@@ -310,16 +374,18 @@ class EventAuthHandler:
         # If allowed is of the wrong form, then only allow invited users.
         allow_list = join_rules_event.content.get("allow", [])
         if not isinstance(allow_list, list):
-            return ()
+            return (), False
 
         # Pull out the other room IDs, invalid data gets filtered.
         result = []
+        has_unknown_rules = False
         for allow in allow_list:
             if not isinstance(allow, dict):
                 continue
 
             # If the type is unexpected, skip it.
             if allow.get("type") != RestrictedJoinRuleTypes.ROOM_MEMBERSHIP:
+                has_unknown_rules = True
                 continue
 
             room_id = allow.get("room_id")
@@ -328,7 +394,7 @@ class EventAuthHandler:
 
             result.append(room_id)
 
-        return result
+        return result, has_unknown_rules
 
     async def is_user_in_rooms(self, room_ids: StrCollection, user_id: str) -> bool:
         """

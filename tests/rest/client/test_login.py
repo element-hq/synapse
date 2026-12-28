@@ -31,6 +31,7 @@ from unittest.mock import Mock
 from urllib.parse import urlencode
 
 import pymacaroons
+from parameterized import parameterized
 
 from twisted.internet.testing import MemoryReactor
 from twisted.web.resource import Resource
@@ -951,9 +952,38 @@ class MultiSSOTestCase(unittest.HomeserverTestCase):
         """
         channel = self.make_request(
             "GET",
-            "/_synapse/client/pick_idp?redirectUrl=something&idp=https://element.io/",
+            "/_synapse/client/pick_idp?redirectUrl=http://x&idp=https://element.io/",
         )
         self.assertEqual(channel.code, 400, channel.result)
+        self.assertIn(b"unknown_idp", channel.result["body"])
+
+    def test_sso_redirect_disallowed_redirect_url(self) -> None:
+        """Disallowed redirectUrl schemes should be rejected at /login/sso/redirect."""
+        channel = self._make_sso_redirect_request(redirect_url="javascript:alert(1)")
+        self.assertEqual(channel.code, 400, channel.result)
+        self.assertIsNone(channel.headers.getRawHeaders("Location"))
+        self.assertIn(b"invalid_redirect_url", channel.result["body"])
+
+    def test_sso_redirect_non_utf8_redirect_url(self) -> None:
+        """A redirectUrl that isn't valid UTF-8 should be rejected at /login/sso/redirect."""
+        channel = self.make_request(
+            "GET",
+            "/_matrix/client/r0/login/sso/redirect?redirectUrl=https://x/%FF",
+            custom_headers=[("Host", SYNAPSE_SERVER_PUBLIC_HOSTNAME)],
+        )
+        self.assertEqual(channel.code, 400, channel.result)
+        self.assertIsNone(channel.headers.getRawHeaders("Location"))
+
+    def test_pick_idp_disallowed_redirect_url(self) -> None:
+        """Disallowed redirectUrl schemes should be rejected at /_synapse/client/pick_idp."""
+        channel = self.make_request(
+            "GET",
+            "/_synapse/client/pick_idp?redirectUrl="
+            + urllib.parse.quote("javascript:alert(1)", safe=""),
+        )
+        self.assertEqual(channel.code, 400, channel.result)
+        self.assertIsNone(channel.headers.getRawHeaders("Location"))
+        self.assertIn(b"invalid_redirect_url", channel.result["body"])
 
     def test_client_idp_redirect_to_unknown(self) -> None:
         """If the client tries to pick an unknown IdP, return a 404"""
@@ -976,7 +1006,11 @@ class MultiSSOTestCase(unittest.HomeserverTestCase):
         # it should redirect us to the auth page of the OIDC server
         self.assertEqual(oidc_uri_path, fake_oidc_server.authorization_endpoint)
 
-    def _make_sso_redirect_request(self, idp_prov: str | None = None) -> FakeChannel:
+    def _make_sso_redirect_request(
+        self,
+        idp_prov: str | None = None,
+        redirect_url: str = TEST_CLIENT_REDIRECT_URL,
+    ) -> FakeChannel:
         """Send a request to /_matrix/client/r0/login/sso/redirect
 
         ... possibly specifying an IDP provider
@@ -984,7 +1018,7 @@ class MultiSSOTestCase(unittest.HomeserverTestCase):
         endpoint = "/_matrix/client/r0/login/sso/redirect"
         if idp_prov is not None:
             endpoint += "/" + idp_prov
-        endpoint += "?redirectUrl=" + urllib.parse.quote_plus(TEST_CLIENT_REDIRECT_URL)
+        endpoint += "?redirectUrl=" + urllib.parse.quote_plus(redirect_url)
 
         return self.make_request(
             "GET",
@@ -1122,6 +1156,98 @@ class CASTestCase(unittest.HomeserverTestCase):
         location_headers = channel.headers.getRawHeaders("Location")
         assert location_headers
         self.assertEqual(location_headers[0][: len(redirect_url)], redirect_url)
+
+    @parameterized.expand(
+        [
+            ("javascript_poc", "javascript://login\neval(alert(document.domain))//"),
+            ("javascript", "javascript:alert(1)"),
+            ("javascript_mixed_case", "JavaScript:alert(1)"),
+            ("leading_space_javascript", " javascript:alert(1)"),
+            ("leading_control_javascript", "\x01javascript:alert(1)"),
+            ("embedded_tab_javascript", "java\tscript:alert(1)"),
+            ("embedded_newline_javascript", "java\nscript:alert(1)"),
+            ("leading_space_https", " https://example.com"),
+            ("leading_control_https", "\x01https://example.com"),
+            ("embedded_tab_https", "ht\ttps://example.com"),
+            ("vbscript", "vbscript:/a/"),
+            ("data", "data:text/html,<script>alert(1)</script>"),
+            ("blob", "blob:https://example.com/a"),
+            ("file", "file:///etc/passwd"),
+            ("filesystem", "filesystem:https://example.com/a"),
+            ("about", "about:blank"),
+            ("non_dotted_custom", "myapp:/callback"),
+            ("relative_path", "/relative/path"),
+            ("scheme_relative", "//example.com/a"),
+            ("empty", ""),
+        ]
+    )
+    @override_config({"sso": {"client_whitelist": ["javascript:"]}})
+    def test_cas_redirect_disallowed_redirect_url(
+        self, _name: str, redirect_url: str
+    ) -> None:
+        """Reject disallowed redirect URLs on the CAS callback, even when whitelisted."""
+        channel = self._make_cas_ticket_request(redirect_url)
+
+        self.assertEqual(channel.code, 400, redirect_url)
+        self.assertIsNone(channel.headers.getRawHeaders("Location"))
+        if redirect_url:
+            self.assertIn(b"invalid_redirect_url", channel.result["body"], redirect_url)
+        self.assertNotIn(b"loginToken", channel.result["body"])
+
+    @parameterized.expand(
+        [
+            ("https_with_fragment", "https://app.element.io/#/home"),
+            ("http_localhost", "http://localhost:8080/"),
+            ("http_ipv6_loopback", "http://[::1]:8080/"),
+            ("uppercase_https", "HTTPS://example.com/"),
+            ("reverse_dns_path", "im.vector.app:/callback"),
+            ("reverse_dns_authority", "io.element.desktop://vector/webapp/"),
+            (
+                "legacy_element_query",
+                "element://vector/webapp/?element-desktop-ssoid=abc",
+            ),
+            ("legacy_element", "element://connect"),
+        ]
+    )
+    def test_cas_redirect_confirm_allowed_redirect_url(
+        self, _name: str, redirect_url: str
+    ) -> None:
+        """Serve the confirmation page for allowed redirect URL schemes."""
+        channel = self._make_cas_ticket_request(redirect_url)
+
+        self.assertEqual(channel.code, 200, redirect_url)
+        confirm_links = self._extract_confirm_links_without_token(
+            channel.result["body"]
+        )
+        # `urlsplit` lowercases the scheme, matching `add_query_param_to_url`.
+        expected_url = urllib.parse.urlunsplit(urllib.parse.urlsplit(redirect_url))
+        self.assertEqual(confirm_links, [expected_url])
+
+    @staticmethod
+    def _extract_confirm_links_without_token(body: bytes) -> list[str]:
+        """Return HTML links containing a `loginToken` query param, with the token stripped."""
+        parser = TestHtmlParser()
+        parser.feed(body.decode("utf-8"))
+
+        links: list[str] = []
+        for link in parser.links:
+            parts = urllib.parse.urlsplit(link)
+            query = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+            if any(k == "loginToken" for k, _ in query):
+                remaining_query = [(k, v) for k, v in query if k != "loginToken"]
+                links.append(
+                    urllib.parse.urlunsplit(
+                        parts._replace(query=urllib.parse.urlencode(remaining_query))
+                    )
+                )
+        return links
+
+    def _make_cas_ticket_request(self, redirect_url: str) -> FakeChannel:
+        cas_ticket_url = (
+            "/_matrix/client/r0/login/cas/ticket?redirectUrl=%s&ticket=ticket"
+            % (urllib.parse.quote(redirect_url, safe=""))
+        )
+        return self.make_request("GET", cas_ticket_url)
 
     @override_config({"sso": {"client_whitelist": ["https://legit-site.com/"]}})
     def test_deactivated_user(self) -> None:
@@ -1521,7 +1647,7 @@ class AppserviceLoginRestServletTestCase(unittest.HomeserverTestCase):
         self.assertEqual(channel.code, 200, msg=channel.result)
 
     def test_login_appservice_msc4190_fail(self) -> None:
-        """Test that an appservice user can use /login"""
+        """Test that an appservice with MSC4190 enabled can't use /login"""
         self.register_appservice_user(
             "as3_user_alice", self.msc4190_service.token, inhibit_login=True
         )
@@ -1537,7 +1663,7 @@ class AppserviceLoginRestServletTestCase(unittest.HomeserverTestCase):
         self.assertEqual(channel.code, 400, msg=channel.result)
         self.assertEqual(
             channel.json_body.get("errcode"),
-            Codes.APPSERVICE_LOGIN_UNSUPPORTED,
+            "M_APPSERVICE_LOGIN_UNSUPPORTED",
             channel.json_body,
         )
 

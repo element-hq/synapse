@@ -41,13 +41,16 @@ from synapse.api.errors import (
 from synapse.api.ratelimiting import Ratelimiter
 from synapse.api.urls import CLIENT_API_PREFIX
 from synapse.appservice import ApplicationService
-from synapse.handlers.sso import SsoIdentityProvider, SsoSetupError
+from synapse.handlers.sso import (
+    SsoIdentityProvider,
+    SsoSetupError,
+    is_allowed_sso_client_redirect_url,
+)
 from synapse.http import get_request_uri
 from synapse.http.server import HttpServer, finish_request
 from synapse.http.servlet import (
     RestServlet,
     assert_params_in_dict,
-    parse_bytes_from_args,
     parse_json_object_from_request,
     parse_string,
 )
@@ -680,12 +683,20 @@ class SsoRedirectServlet(RestServlet):
             finish_request(request)
             return
 
-        args: dict[bytes, list[bytes]] = request.args  # type: ignore
-        client_redirect_url = parse_bytes_from_args(args, "redirectUrl", required=True)
+        client_redirect_url = parse_string(
+            request, "redirectUrl", required=True, encoding="utf-8"
+        )
+        if not is_allowed_sso_client_redirect_url(client_redirect_url):
+            logger.info("Invalid client redirect URL %r", client_redirect_url)
+            self._sso_handler.render_error(
+                request, "invalid_redirect_url", "Invalid redirectUrl parameter"
+            )
+            return
+
         try:
             sso_url = await self._sso_handler.handle_redirect_request(
                 request,
-                client_redirect_url,
+                client_redirect_url.encode("utf-8"),
                 idp_id,
             )
         except SsoSetupError:

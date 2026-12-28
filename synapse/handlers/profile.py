@@ -66,6 +66,12 @@ MAX_AVATAR_URL_LEN = 1000
 MAX_CUSTOM_FIELD_LEN = 255
 UPDATE_JOIN_STATES_ACTION_NAME = "update_join_states"
 UPDATE_JOIN_STATES_LOCK_NAME = "update_join_states_lock"
+MSC4426_FIELDS = (
+    "m.status",
+    "m.call",
+    "org.matrix.msc4426.status",
+    "org.matrix.msc4426.call",
+)
 
 
 class ProfileHandler:
@@ -106,7 +112,9 @@ class ProfileHandler:
         self._worker_locks = hs.get_worker_locks_handler()
 
         # Profile updates stream
-        self._msc4429_enabled = hs.config.server.include_profile_updates_in_sync
+        self._include_profile_updates_in_sync = (
+            hs.config.server.include_profile_updates_in_sync
+        )
         self._is_events_writer = (
             hs.get_instance_name() in hs.config.worker.writers.events
         )
@@ -115,6 +123,33 @@ class ProfileHandler:
         )
         self._set_profile_field_client = ReplicationProfileSetField.make_client(self.hs)
         self._profile_updates_writer_instance = self.hs.config.worker.writers.events[0]
+
+    async def get_locally_known_profiles(
+        self, *, user_ids: set[str], field_names: set[str] | None = None
+    ) -> dict[str, dict[str, JsonValue | dict[str, JsonValue]]]:
+        """
+        Get locally known profiles as a dictionary.
+
+        Similar to `get_profile`, but for several user IDs. Different to that
+        function in that using this will not trigger a fetch from remote
+        servers. This function will only return profile information on users
+        that we already have locally.
+
+        Basically, until https://github.com/matrix-org/matrix-spec-proposals/pull/4259
+        is implemented, this means local profiles only.
+
+        Args:
+            user_ids: Set of user IDs to fetch profile information for.
+            field_names: Optional set of field names to filter profile
+                information on.
+
+        Returns:
+            A dictionary of JSON dictionaries.
+        """
+        return await self.store.get_profile_data_for_users(
+            user_ids=user_ids,
+            field_names=field_names,
+        )
 
     async def get_profile(self, user_id: str, ignore_backoff: bool = True) -> JsonDict:
         """
@@ -159,6 +194,17 @@ class ProfileHandler:
                     args={"user_id": user_id},
                     ignore_backoff=ignore_backoff,
                 )
+
+                # Strip out MSC4426 User Status fields as we currently don't have support
+                # for federating these. Without this, clients will cache stale data
+                # of user status fields they may receive through a federated profile
+                # fetch. Until we start delivering profile fields for remote users in
+                # the sync stream, like we do for local users, we should strip these
+                # profile fields away to avoid confusing users.
+                # TODO: remove when profile fields are pushed over federation and the
+                # profile updates stream is adjusted to deliver remote profile fields.
+                for key in MSC4426_FIELDS:
+                    result.pop(key, None)
                 return result
             except RequestSendFailed as e:
                 raise SynapseError(502, "Failed to fetch profile") from e
@@ -245,8 +291,11 @@ class ProfileHandler:
         if not by_admin and not self.hs.config.registration.enable_set_displayname:
             profile = await self.store.get_profileinfo(target_user)
             if profile.display_name:
+                # The spec reserves 400 for malformed input; disabled profile
+                # modifications are covered by the 403 response of
+                # https://spec.matrix.org/v1.19/client-server-api/#put_matrixclientv3profileuseridkeyname
                 raise SynapseError(
-                    400,
+                    403,
                     "Changing display name is disabled on this server",
                     Codes.FORBIDDEN,
                 )
@@ -367,8 +416,11 @@ class ProfileHandler:
         if not by_admin and not self.hs.config.registration.enable_set_avatar_url:
             profile = await self.store.get_profileinfo(target_user)
             if profile.avatar_url:
+                # The spec reserves 400 for malformed input; disabled profile
+                # modifications are covered by the 403 response of
+                # https://spec.matrix.org/v1.19/client-server-api/#put_matrixclientv3profileuseridkeyname
                 raise SynapseError(
-                    400, "Changing avatar is disabled on this server", Codes.FORBIDDEN
+                    403, "Changing avatar is disabled on this server", Codes.FORBIDDEN
                 )
 
         if not isinstance(new_avatar_url, str):
@@ -605,6 +657,16 @@ class ProfileHandler:
 
             return field_value
         else:
+            # Strip out MSC4426 User Status fields as we currently don't have support
+            # for federating these. Without this, clients will cache stale data
+            # of user status fields they may receive through a federated profile field
+            # fetch. Until we start delivering profile fields for remote users in
+            # the sync stream, like we do for local users, we should strip these
+            # profile fields away to avoid confusing users.
+            # TODO: remove when profile fields are pushed over federation and the
+            # profile updates stream is adjusted to deliver remote profile fields.
+            if field_name in MSC4426_FIELDS:
+                raise SynapseError(404, "Profile was not found", Codes.NOT_FOUND)
             try:
                 result = await self.federation.make_query(
                     destination=target_user.domain,
@@ -666,10 +728,19 @@ class ProfileHandler:
         if stream_id is not None:
             room_ids = await self.store.get_rooms_for_user(target_user.to_string())
             if room_ids:
+                # Wake up the stream for the rooms involved
                 self._notifier.on_new_event(
                     StreamKeyType.PROFILE_UPDATES,
                     stream_id,
                     rooms=room_ids,
+                )
+            else:
+                # Wake up the stream for ourselves, as we might be updating our
+                # profile even if we don't have rooms
+                self._notifier.on_new_event(
+                    StreamKeyType.PROFILE_UPDATES,
+                    stream_id,
+                    users=[target_user],
                 )
 
     async def set_profile_field(
@@ -702,6 +773,11 @@ class ProfileHandler:
 
         if not by_admin and target_user != requester.user:
             raise AuthError(403, "Cannot set another user's profile")
+
+        # Don't recreate a profile row for a user that does not exist at all;
+        # deactivated (e.g. erased) users do exist, so are allowed through.
+        if await self.store.get_user_by_id(target_user.to_string()) is None:
+            raise SynapseError(404, "User not found", Codes.NOT_FOUND)
 
         stream_id = await self.store.set_profile_field(
             target_user,
@@ -767,6 +843,9 @@ class ProfileHandler:
     ) -> None:
         """Delete a field from a user's profile.
 
+        This should only be called for custom profile fields,
+        not displayname or avatar_url.
+
         Preconditions:
         - This must NOT be called as part of deactivating the user, because we will
           notify modules about the change whilst claiming it is not related
@@ -780,6 +859,8 @@ class ProfileHandler:
             field_name: The name of the profile field to remove.
             by_admin: Whether this change was made by an administrator.
         """
+        assert field_name not in (ProfileFields.DISPLAYNAME, ProfileFields.AVATAR_URL)
+
         if not self.hs.is_mine(target_user):
             raise SynapseError(400, "User is not hosted on this homeserver")
 
@@ -800,10 +881,19 @@ class ProfileHandler:
         if stream_id:
             room_ids = await self.store.get_rooms_for_user(target_user.to_string())
             if room_ids:
+                # Wake up the stream for the rooms involved
                 self._notifier.on_new_event(
                     StreamKeyType.PROFILE_UPDATES,
                     stream_id,
                     rooms=room_ids,
+                )
+            else:
+                # Wake up the stream for ourselves, as we might be updating our
+                # profile even if we don't have rooms
+                self._notifier.on_new_event(
+                    StreamKeyType.PROFILE_UPDATES,
+                    stream_id,
+                    users=[target_user],
                 )
 
     async def on_profile_query(self, args: JsonDict) -> JsonDict:
@@ -949,9 +1039,9 @@ class ProfileHandler:
         self, target_user: UserID, requester: UserID | None = None
     ) -> None:
         """Checks whether a profile query is allowed. If the
-        'require_auth_for_profile_requests' config flag is set to True and a
-        'requester' is provided, the query is only allowed if the two users
-        share a room.
+        'limit_profile_requests_to_users_who_share_rooms' config flag is set to
+        True and a 'requester' is provided, the query is only allowed if the two
+        users share a room.
 
         Args:
             target_user: The owner of the queried profile.
@@ -993,3 +1083,37 @@ class ProfileHandler:
                 # so we act as if we couldn't find the profile.
                 raise SynapseError(403, "Profile isn't available", Codes.FORBIDDEN)
             raise
+
+    async def check_profile_query_allowed_for_users(
+        self,
+        target_users: set[str],
+        requester: UserID,
+    ) -> set[str]:
+        """Checks whether a profile query is allowed for a list of users. If the
+        'limit_profile_requests_to_users_who_share_rooms' config flag is set to
+        True, the query is only allowed if the two users share a room.
+
+        Returns a list of users that this requester is allowed to query, dropping
+        any from the passed in list that cannot be queried.
+
+        Args:
+            target_users: The owners of the queried profiles.
+            requester: The user querying for the profile.
+        """
+        if not target_users:
+            return set()
+
+        if not self.hs.config.server.limit_profile_requests_to_users_who_share_rooms:
+            return target_users
+
+        requester_id = requester.to_string()
+        other_user_ids = target_users - {requester_id}
+
+        allowed = await self.store.do_users_share_a_room(
+            user_id=requester_id,
+            other_user_ids=list(other_user_ids),
+        )
+        if requester_id in target_users:
+            # Always allow the user to query their own profile
+            allowed.add(requester_id)
+        return allowed

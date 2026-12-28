@@ -40,6 +40,7 @@ from synapse.api.errors import (
     PartialStateConflictError,
     ShadowBanError,
     SynapseError,
+    UnstableSpecAuthError,
     UnsupportedRoomVersionError,
 )
 from synapse.api.ratelimiting import Ratelimiter
@@ -62,6 +63,7 @@ from synapse.types import (
     RoomAlias,
     RoomID,
     StateMap,
+    StrCollection,
     UserID,
     create_requester,
     get_domain_from_id,
@@ -320,21 +322,21 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
     ) -> None:
         user_id = user.to_string()
 
-        member = await self._storage_controllers.state.get_current_state_event(
-            room_id=room_id, event_type=EventTypes.Member, state_key=user_id
+        # Out-of-band invites and knocks are outliers, absent from the room state,
+        # so the membership is read from `local_current_membership`.
+        (
+            membership,
+            _,
+        ) = await self.store.get_local_current_membership_for_user_in_room(
+            user_id, room_id
         )
-        membership = member.membership if member else None
 
-        if membership is not None and membership not in [
+        if membership is not None and membership not in (
             Membership.LEAVE,
             Membership.BAN,
-        ]:
+        ):
             raise SynapseError(400, "User %s in room %s" % (user_id, room_id))
 
-        # In normal case this call is only required if `membership` is not `None`.
-        # But: After the last member had left the room, the background update
-        # `_background_remove_left_rooms` is deleting rows related to this room from
-        # the table `current_state_events` and `get_current_state_events` is `None`.
         await self.store.forget(user_id, room_id)
 
         # If everyone locally has left the room, then there is no reason for us to keep the
@@ -887,8 +889,11 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
         if effective_membership_state == Membership.INVITE:
             target_id = target.to_string()
 
-            # block any attempts to invite the server notices mxid
-            if target_id == self._server_notices_mxid:
+            # block any attempts to invite server identities.
+            if target_id in (
+                self._server_notices_mxid,
+                self.config.serverannouncements.room_management_mxid,
+            ):
                 raise SynapseError(HTTPStatus.FORBIDDEN, "Cannot invite this user")
 
             block_invite_result: tuple[Codes, dict] | None = None
@@ -896,8 +901,12 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
             if (
                 self._server_notices_mxid is not None
                 and requester.user.to_string() == self._server_notices_mxid
+            ) or (
+                requester.user.to_string()
+                == self.config.serverannouncements.room_management_mxid
+                and request_by_server
             ):
-                # allow the server notices mxid to send invites
+                # Allow internal server identities to manage their room invites.
                 is_requester_admin = True
 
             else:
@@ -926,8 +935,21 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
                     additional_fields=block_invite_result[1],
                 )
 
-            # check the invitee's configuration and apply rules. Admins on the server can bypass.
+            # Apply the rules which depend on the invitee. Admins on the server,
+            # as well as the server's own internal identities, can bypass these.
             if not is_requester_admin:
+                # A deactivated user can neither accept nor reject an invite, so
+                # the membership would be stuck in `invite` forever (or until reactivated).
+                # Refuse the invite instead.
+                if self.hs.is_mine_id(target_id):
+                    target_info = await self.store.get_user_by_id(target_id)
+                    if target_info is not None and target_info.is_deactivated:
+                        raise SynapseError(
+                            HTTPStatus.FORBIDDEN,
+                            "Cannot invite a deactivated user",
+                            errcode=Codes.FORBIDDEN,
+                        )
+
                 invite_config = await self.store.get_invite_config_for_user(target_id)
                 rule = invite_config.get_invite_rule(requester.user.to_string())
                 if rule == InviteRule.BLOCK:
@@ -982,6 +1004,42 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
         # partial.
 
         is_host_in_room = await self._is_host_in_room(partial_state_before_join)
+
+        if (
+            effective_membership_state == Membership.LEAVE
+            and is_host_in_room
+            # Only for users leaving themselves, not kicks.
+            and requester.user == target
+        ):
+            # The user may be rejecting an out-of-band invite (one we received over
+            # federation `/invite`) to a room we are in. The OOB invite may be
+            # unauthorised as we can't apply auth checks to it.
+            #
+            # In that case, reject the invite the same way we would if we weren't
+            # in the room: ask the inviting server to make the leave event.
+            #
+            # This must run before the duplicate membership check below. If the
+            # user previously left the room, the new leave would match that earlier
+            # leave event, and we would return it without rejecting the invite,
+            # leading to a stuck invite.
+            oob_invite = await self._get_out_of_band_invite(target.to_string(), room_id)
+            if oob_invite is not None and not await self._can_leave_with_room_event(
+                target.to_string(),
+                room_id,
+                partial_state_before_join,
+                latest_event_ids,
+                oob_invite,
+            ):
+                logger.info(
+                    "%s rejects out-of-band invite %s to %s from %s out of band, as the room state doesn't let them leave",
+                    target,
+                    oob_invite.event_id,
+                    room_id,
+                    oob_invite.sender,
+                )
+                return await self.remote_reject_invite(
+                    oob_invite.event_id, txn_id, requester, content
+                )
 
         # if we are not in the room, we won't have the current state
         if is_host_in_room:
@@ -1043,6 +1101,8 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
             else:
                 if action == "kick":
                     raise AuthError(403, "The target user is not in the room")
+
+        rejecting_local_invite = False
 
         if effective_membership_state == Membership.JOIN:
             if requester.is_guest:
@@ -1174,6 +1234,7 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
                     # the inviter was on our server, but has now left. Carry on
                     # with the normal rejection codepath, which will also send the
                     # rejection out to any other servers we believe are still in the room.
+                    rejecting_local_invite = True
 
                     # thanks to overzealous cleaning up of event_forward_extremities in
                     # `delete_old_current_state_events`, it's possible to end up with no
@@ -1192,6 +1253,19 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
                     return await self.remote_rescind_knock(
                         knock.event_id, txn_id, requester, content
                     )
+
+                # An identical leave by the same sender returns the existing event,
+                # as `deduplicate_state_event` does in rooms we are in.
+                elif current_membership_type == Membership.LEAVE:
+                    leave = await self.store.get_event(current_membership_event_id)
+                    expected_content = {**content, "membership": Membership.LEAVE}
+                    if (
+                        leave.sender == requester.user.to_string()
+                        and leave.content == expected_content
+                    ):
+                        # we know it was persisted, so must have a stream ordering.
+                        assert leave.internal_metadata.stream_ordering
+                        return leave.event_id, leave.internal_metadata.stream_ordering
 
         elif effective_membership_state == Membership.KNOCK:
             if not is_host_in_room:
@@ -1216,6 +1290,16 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
                     requester, remote_room_hosts, room_id, target, content
                 )
 
+        # We can only build an event in a room we are in, or on top of an invite
+        # sent by one of our users. Refuse as the auth rules refuse a sender who is
+        # not in the room.
+        if not is_host_in_room and not rejecting_local_invite:
+            raise UnstableSpecAuthError(
+                403,
+                "%s not in room %s." % (requester.user, room_id),
+                errcode=Codes.NOT_JOINED,
+            )
+
         return await self._local_membership_update(
             requester=requester,
             target=target,
@@ -1234,11 +1318,93 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
             delay_id=delay_id,
         )
 
+    async def _get_out_of_band_invite(
+        self, user_id: str, room_id: str
+    ) -> EventBase | None:
+        """Get the user's out-of-band invite to the room, if their current membership
+        is one.
+
+        An out-of-band invite is one we received over federation `/invite` rather than
+        through the room DAG. It hasn't been checked against the room state, so it may
+        not be authorised: a remote server can send us an invite for any room,
+        including rooms it is not in.
+
+        Args:
+            user_id: the local user.
+            room_id: the room ID.
+
+        Returns:
+            The out-of-band invite, or None if the user's current membership isn't one.
+        """
+        (
+            membership,
+            member_event_id,
+        ) = await self.store.get_local_current_membership_for_user_in_room(
+            user_id, room_id
+        )
+        if membership != Membership.INVITE or member_event_id is None:
+            return None
+
+        invite = await self.store.get_event(member_event_id, allow_none=True)
+        if invite is None or not invite.internal_metadata.is_out_of_band_membership():
+            return None
+
+        return invite
+
+    async def _can_leave_with_room_event(
+        self,
+        user_id: str,
+        room_id: str,
+        state_ids: StateMap[str],
+        prev_event_ids: StrCollection,
+        oob_invite: EventBase,
+    ) -> bool:
+        """Check whether a leave event sent by the user into the room, built on
+        `prev_event_ids`, would pass the auth rules.
+
+        This mirrors how `EventBuilder.build` picks the auth events for the leave: the
+        user's membership from the room state, plus their out-of-band invite if the room
+        state allows it. Keep the two in sync.
+
+        Must only be called when this server is in the room: otherwise `state_ids`
+        isn't the room state.
+
+        Args:
+            user_id: the local user.
+            room_id: the room ID.
+            state_ids: the room state after `prev_event_ids`.
+            prev_event_ids: the prev events of the user's leave event.
+            oob_invite: the user's out-of-band invite to the room.
+
+        Returns:
+            True if the leave would pass the auth rules.
+        """
+        state_member_event_id = state_ids.get((EventTypes.Member, user_id))
+        if state_member_event_id is not None:
+            state_member_event = await self.store.get_event(
+                state_member_event_id, allow_none=True
+            )
+            if state_member_event is not None and state_member_event.membership in (
+                Membership.JOIN,
+                Membership.INVITE,
+                Membership.KNOCK,
+            ):
+                return True  # Valid transition to leave
+
+        # Otherwise, the leave passes only if the out-of-band invite is allowed by the
+        # room state, since then `EventBuilder.build` adds it to the auth events. This
+        # needs the state after `prev_event_ids`, so do the cheap check above first.
+        return await self.event_auth_handler.is_membership_allowed_by_state(
+            oob_invite.event_id, room_id, prev_event_ids
+        )
+
     async def check_for_any_membership_in_room(
         self, *, user_id: str, room_id: str
     ) -> None:
         """
         Check if the user has any membership in the room and raise error if not.
+        This includes the synthetic membership users have in the server
+        announcement rooms delivered to them.
 
         Args:
             user_id: The user to check.
@@ -1247,6 +1413,11 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
         Raises:
             AuthError if the user doesn't have any membership in the room.
         """
+        if room_id in await self.store.get_server_announcement_room_ids_for_user(
+            user_id
+        ):
+            return
+
         result = await self.store.get_local_current_membership_for_user_in_room(
             user_id=user_id, room_id=room_id
         )
@@ -1379,9 +1550,15 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
             return True, list(servers_that_can_issue_invite)
 
         # Ensure the member should be allowed access via membership in a room.
-        await self.event_auth_handler.check_restricted_join_rules(
-            state_before_join, room_version, user_id, previous_membership
-        )
+        try:
+            await self.event_auth_handler.check_restricted_join_rules(
+                state_before_join, room_version, user_id, previous_membership
+            )
+        except SynapseError as e:
+            if e.errcode == Codes.UNABLE_AUTHORISE_JOIN:
+                servers_that_can_issue_invite.discard(self.hs.hostname)
+                return True, list(servers_that_can_issue_invite)
+            raise
 
         # If this is going to be a local join, additional information must
         # be included in the event content in order to efficiently validate

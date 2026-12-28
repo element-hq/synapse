@@ -22,6 +22,7 @@
 import json
 import logging
 from typing import cast
+from unittest.mock import patch
 
 from immutabledict import immutabledict
 
@@ -30,7 +31,9 @@ from twisted.internet.testing import MemoryReactor
 from synapse.api.constants import EventTypes, Membership
 from synapse.api.room_versions import RoomVersions
 from synapse.events import EventBase
+from synapse.logging.context import LoggingContext
 from synapse.server import HomeServer
+from synapse.storage.databases.state.store import state_group_full_copies_counter
 from synapse.types import JsonDict, RoomID, StateMap, UserID
 from synapse.types.state import StateFilter
 from synapse.util.clock import Clock
@@ -643,6 +646,153 @@ class StateStoreTestCase(HomeserverTestCase):
                     ),
                 )
                 self.assertEqual(context.state_group_before_event, groups[0][0])
+
+    # With one position per chain, every delta is refused as the chain is full.
+    @patch("synapse.storage.databases.state.store.SKIP_CHAIN_LEVELS", (1,))
+    def test_state_group_full_copies_metric(self) -> None:
+        """Writing a state group as a full copy counts it under its reason."""
+        room_id = self.room.to_string()
+
+        def full_copies(reason: str) -> int:
+            return self.get_prometheus_metric_current_value(
+                state_group_full_copies_counter, reason=reason
+            )
+
+        no_prev_group_before = full_copies("no_prev_group")
+        hop_limit_before = full_copies("hop_limit")
+
+        # No previous state group, so this is a full copy.
+        first_group = self.get_success(
+            self.state_datastore.store_state_group(
+                event_id="$first",
+                room_id=room_id,
+                prev_group=None,
+                delta_ids=None,
+                current_state_ids={("org.matrix.test", "a"): "$a"},
+            )
+        )
+        self.assertEqual(full_copies("no_prev_group"), no_prev_group_before + 1)
+        self.assertEqual(full_copies("hop_limit"), hop_limit_before)
+
+        # The delta is refused at the hop limit, so this is a full copy too.
+        self.get_success(
+            self.state_datastore.store_state_group(
+                event_id="$second",
+                room_id=room_id,
+                prev_group=first_group,
+                delta_ids={("org.matrix.test", "b"): "$b"},
+                current_state_ids=None,
+            )
+        )
+        self.assertEqual(full_copies("no_prev_group"), no_prev_group_before + 1)
+        self.assertEqual(full_copies("hop_limit"), hop_limit_before + 1)
+
+    def test_get_partial_filtered_current_state_ids_concrete(self) -> None:
+        """A filter with no wildcards is served from the per-key cache, and the
+        absence of a key is cached too."""
+        room_id = self.room.to_string()
+
+        create = self.inject_state_event(
+            self.room, self.u_alice, EventTypes.Create, "", {}
+        )
+        name = self.inject_state_event(
+            self.room, self.u_alice, EventTypes.Name, "", {"name": "test room"}
+        )
+
+        state_filter = StateFilter.from_types(
+            [(EventTypes.Create, ""), (EventTypes.Name, ""), (EventTypes.Topic, "")]
+        )
+
+        state = self.get_success(
+            self.store.get_partial_filtered_current_state_ids(room_id, state_filter)
+        )
+
+        self.assertEqual(
+            dict(state),
+            {
+                (EventTypes.Create, ""): create.event_id,
+                (EventTypes.Name, ""): name.event_id,
+            },
+        )
+
+        # The room has no topic, and that fact is cached, so asking again does
+        # not go back to the database.
+        sentinel = object()
+        cache = self.store._get_current_state_event_id.cache
+        self.assertIsNone(
+            cache.get_immediate((room_id, (EventTypes.Topic, "")), sentinel)
+        )
+        self.assertEqual(
+            cache.get_immediate((room_id, (EventTypes.Name, "")), sentinel),
+            name.event_id,
+        )
+
+    def test_get_partial_filtered_current_state_ids_invalidation(self) -> None:
+        """Persisting a new state event invalidates the cached entries for the
+        room."""
+        room_id = self.room.to_string()
+
+        self.inject_state_event(self.room, self.u_alice, EventTypes.Create, "", {})
+
+        state_filter = StateFilter.from_types([(EventTypes.Name, "")])
+
+        state = self.get_success(
+            self.store.get_partial_filtered_current_state_ids(room_id, state_filter)
+        )
+        self.assertEqual(dict(state), {})
+
+        name = self.inject_state_event(
+            self.room, self.u_alice, EventTypes.Name, "", {"name": "test room"}
+        )
+
+        state = self.get_success(
+            self.store.get_partial_filtered_current_state_ids(room_id, state_filter)
+        )
+        self.assertEqual(dict(state), {(EventTypes.Name, ""): name.event_id})
+
+        name2 = self.inject_state_event(
+            self.room, self.u_alice, EventTypes.Name, "", {"name": "renamed"}
+        )
+
+        state = self.get_success(
+            self.store.get_partial_filtered_current_state_ids(room_id, state_filter)
+        )
+        self.assertEqual(dict(state), {(EventTypes.Name, ""): name2.event_id})
+
+    def test_get_partial_filtered_current_state_ids_uses_full_cache(self) -> None:
+        """Test that fetching a single state key from a room with a full cache
+        hits the full cache and does not go to the database."""
+
+        room_id = self.room.to_string()
+
+        create = self.inject_state_event(
+            self.room, self.u_alice, EventTypes.Create, "", {}
+        )
+        name = self.inject_state_event(
+            self.room, self.u_alice, EventTypes.Name, "", {"name": "test room"}
+        )
+
+        # prime the full cache
+        state_filter = StateFilter.all()
+        state = self.get_success(
+            self.store.get_partial_filtered_current_state_ids(room_id, state_filter)
+        )
+        self.assertEqual(
+            dict(state),
+            {
+                (EventTypes.Create, ""): create.event_id,
+                (EventTypes.Name, ""): name.event_id,
+            },
+        )
+
+        # now fetch a single key and check that it hits the full cache
+        with LoggingContext(name="test", server_name=self.hs.hostname) as ctx:
+            state_filter = StateFilter.from_types([(EventTypes.Name, "")])
+            state = self.get_success(
+                self.store.get_partial_filtered_current_state_ids(room_id, state_filter)
+            )
+            self.assertEqual(dict(state), {(EventTypes.Name, ""): name.event_id})
+            self.assertEqual(ctx.get_resource_usage().db_txn_count, 0)
 
 
 class CurrentStateDeltaStreamTestCase(HomeserverTestCase):

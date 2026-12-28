@@ -18,6 +18,8 @@
 #
 #
 
+from unittest.mock import patch
+
 from parameterized import parameterized
 
 from twisted.internet.testing import MemoryReactor
@@ -32,6 +34,7 @@ from synapse.api.room_versions import (
 from synapse.events import EventBase
 from synapse.rest.client import room
 from synapse.server import HomeServer
+from synapse.storage.databases.state.store import state_group_full_copies_counter
 from synapse.types.state import StateFilter
 from synapse.types.storage import _BackgroundUpdates
 from synapse.util.clock import Clock
@@ -143,10 +146,13 @@ class PurgeTests(HomeserverTestCase):
         self.get_failure(self.store.get_event(create_event.event_id), NotFoundError)
         self.get_failure(self.store.get_event(first["event_id"]), NotFoundError)
 
+    @patch("synapse.storage.databases.state.store.SKIP_CHAIN_LEVELS", (1,))
     def test_purge_history_deletes_state_groups(self) -> None:
         """Test that unreferenced state groups get cleaned up after purge"""
 
-        # Send four state changes to the room.
+        # Send four state changes to the room. With `SKIP_CHAIN_LEVELS` patched
+        # to (1,), a chain holds only position 0, so every state group is stored
+        # in full and nothing we keep needs the state groups of the first three.
         first = self.helper.send_state(
             self.room_id, event_type="m.foo", body={"test": 1}
         )
@@ -190,8 +196,8 @@ class PurgeTests(HomeserverTestCase):
             1 + self.state_deletion_store.DELAY_BEFORE_DELETION_MS / 1000
         )
 
-        # We expect all the state groups associated with events above, except
-        # the last one, should return no state.
+        # We expect the state groups of the first three events to return no
+        # state. We keep the state group of the last event.
         state_groups = self.get_success(
             self.state_store._get_state_groups_from_groups(
                 list(event_to_groups.values()), StateFilter.all()
@@ -207,12 +213,144 @@ class PurgeTests(HomeserverTestCase):
         self.assertEqual(third_state, {})
         self.assertNotEqual(last_state, {})
 
+    def test_find_unreferenced_groups(self) -> None:
+        """Test that a purge doesn't choose to delete the previous state group
+        of a state group that it keeps."""
+        # Each state group below has the one above it as its previous state
+        # group. The ones marked with a * are referenced by an event.
+        #
+        #        1001 -------.
+        #       /    \       |
+        #    1002     1005   1009
+        #      |      /   \
+        #    1003*  1006  1007
+        #                   |
+        #                 1008*
+        #
+        # We only insert the edges and the event references, as that is all that
+        # `_find_unreferenced_groups` reads.
+        self.get_success(
+            self.state_store.db_pool.simple_insert_many(
+                table="state_group_edges",
+                keys=("state_group", "prev_state_group"),
+                values=[
+                    (1002, 1001),
+                    (1003, 1002),
+                    (1005, 1001),
+                    (1006, 1005),
+                    (1007, 1005),
+                    (1008, 1007),
+                    (1009, 1001),
+                ],
+                desc="test_find_unreferenced_groups",
+            )
+        )
+        self.get_success(
+            self.store.db_pool.simple_insert_many(
+                table="event_to_state_groups",
+                keys=("event_id", "state_group"),
+                values=[("$event1003", 1003), ("$event1008", 1008)],
+                desc="test_find_unreferenced_groups",
+            )
+        )
+        purge_events = self._storage_controllers.purge_events
+
+        # 1006 and 1009 are not the previous state group of anything, so they
+        # can be deleted. The other unreferenced state groups each have a
+        # referenced state group below them.
+        to_delete = self.get_success(purge_events._find_unreferenced_groups([1002]))
+        self.assertEqual(to_delete, {1006, 1009})
+
+        # Once 1008 is unreferenced, 1005 and everything below it can be deleted
+        # too. We still keep 1001, which has the referenced 1003 below it.
+        self.get_success(
+            self.store.db_pool.simple_delete(
+                table="event_to_state_groups",
+                keyvalues={"state_group": 1008},
+                desc="test_find_unreferenced_groups",
+            )
+        )
+        to_delete = self.get_success(purge_events._find_unreferenced_groups([1008]))
+        self.assertEqual(to_delete, {1005, 1006, 1007, 1008, 1009})
+
+    def test_delete_state_group_in_use(self) -> None:
+        """Test that deleting the previous state group of a state group that we
+        keep rewrites the kept one with its full state.
+
+        A purge only marks a state group for deletion along with every state
+        group that has it as its previous state group. This case arises when one
+        of those comes back into use before it is deleted.
+        """
+        last = self.helper.send(self.room_id, body="test")
+        last_group = self.get_success(
+            self.store._get_state_group_for_event(last["event_id"])
+        )
+
+        # Create two unreferenced state groups, the first being the previous
+        # state group of the second.
+        parent_group = self.get_success(
+            self.state_store.store_state_group(
+                event_id=last["event_id"],
+                room_id=self.room_id,
+                prev_group=last_group,
+                delta_ids={("org.matrix.test", "a"): "$a"},
+                current_state_ids=None,
+            )
+        )
+        child_group = self.get_success(
+            self.state_store.store_state_group(
+                event_id=last["event_id"],
+                room_id=self.room_id,
+                prev_group=parent_group,
+                delta_ids={("org.matrix.test", "b"): "$b"},
+                current_state_ids=None,
+            )
+        )
+        state_before = self.get_success(
+            self.state_store._get_state_groups_from_groups(
+                [child_group], StateFilter.all()
+            )
+        )
+
+        full_copies_before = self.get_prometheus_metric_current_value(
+            state_group_full_copies_counter, reason="purge"
+        )
+
+        # Mark only the parent for deletion, and wait for it to be deleted.
+        self.get_success(
+            self.state_deletion_store.mark_state_groups_as_pending_deletion(
+                [parent_group]
+            )
+        )
+        self.reactor.advance(
+            1 + self.state_deletion_store.DELAY_BEFORE_DELETION_MS / 1000
+        )
+
+        # The child was rewritten as a full copy.
+        self.assertEqual(
+            self.get_prometheus_metric_current_value(
+                state_group_full_copies_counter, reason="purge"
+            ),
+            full_copies_before + 1,
+        )
+
+        # We expect the child to have the same state, with no previous state
+        # group.
+        edges = self.get_success(
+            self.state_store.get_previous_state_groups([child_group])
+        )
+        self.assertEqual(edges, {})
+        state_after = self.get_success(
+            self.state_store._get_state_groups_from_groups(
+                [child_group], StateFilter.all()
+            )
+        )
+        self.assertEqual(state_after, state_before)
+
     def test_purge_unreferenced_state_group(self) -> None:
         """Test that purging a room also gets rid of unreferenced state groups
-        it encounters during the purge.
-
-        This is important, as otherwise these unreferenced state groups get
-        "de-deltaed" during the purge process, consuming lots of disk space.
+        it encounters during the purge. Here that is one whose previous state
+        group is kept by the purge.
         """
 
         self.helper.send(self.room_id, body="test1")
@@ -302,18 +440,6 @@ class PurgeTests(HomeserverTestCase):
             )
         )
         self.assertIsNone(row)
-
-        # We expect there to now only be one state group for the room, which is
-        # the state group of the last event (as the only outlier).
-        state_groups = self.get_success(
-            self.state_store.db_pool.simple_select_onecol(
-                table="state_groups",
-                keyvalues={"room_id": self.room_id},
-                retcol="id",
-                desc="test_purge_unreferenced_state_group",
-            )
-        )
-        self.assertEqual(len(state_groups), 1)
 
     def test_clear_unreferenced_state_groups(self) -> None:
         """Test that any unreferenced state groups are automatically cleaned up."""
@@ -459,14 +585,23 @@ class PurgeTests(HomeserverTestCase):
         # We expect there to now only be one state group for the room, which is
         # the state group of the last event (as the only outlier).
         state_groups = self.get_success(
-            self.state_store.db_pool.simple_select_onecol(
+            self.state_store.db_pool.simple_select_list(
                 table="state_groups",
                 keyvalues={"room_id": self.room_id},
-                retcol="id",
+                retcols=("id", "same_state_as"),
                 desc="test_purge_unreferenced_state_group",
             )
         )
-        self.assertEqual(len(state_groups), 210)
+        self.assertEqual(
+            sum(1 for _, same_state_as in state_groups if same_state_as is None), 210
+        )
+
+        # No event references a skip group either. The six in this room, one at
+        # every multiple of 32 on the chain, are still in use, so they must not
+        # be deleted.
+        self.assertEqual(
+            sum(1 for _, same_state_as in state_groups if same_state_as is not None), 6
+        )
 
 
 class PurgeLocalEventsTests(HomeserverTestCase):

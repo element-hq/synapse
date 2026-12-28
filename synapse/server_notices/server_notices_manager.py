@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 from synapse.api.constants import EventTypes, Membership, RoomCreationPreset
 from synapse.events import EventBase
 from synapse.types import JsonDict, Requester, StreamKeyType, UserID, create_requester
-from synapse.util.caches.descriptors import cached
+from synapse.util.caches.descriptors import _CacheContext, cached
 
 if TYPE_CHECKING:
     from synapse.server import HomeServer
@@ -98,8 +98,10 @@ class ServerNoticesManager:
         )
         return event
 
-    @cached()
-    async def maybe_get_notice_room_for_user(self, user_id: str) -> str | None:
+    @cached(cache_context=True)
+    async def maybe_get_notice_room_for_user(
+        self, user_id: str, cache_context: _CacheContext
+    ) -> str | None:
         """Try to look up the server notice room for this user if it exists.
 
         Does not create one if none can be found.
@@ -114,8 +116,12 @@ class ServerNoticesManager:
         if self.server_notices_mxid is None:
             return None
 
+        # Forward the cache context so that any membership change for this
+        # user (leave, kick, room deletion) also invalidates this cache.
         rooms = await self._store.get_rooms_for_local_user_where_membership_is(
-            user_id, [Membership.INVITE, Membership.JOIN]
+            user_id,
+            [Membership.INVITE, Membership.JOIN],
+            on_invalidate=cache_context.invalidate,
         )
         for room in rooms:
             # it's worth noting that there is an asymmetry here in that we
@@ -126,14 +132,17 @@ class ServerNoticesManager:
             is_server_notices_room = await self._store.check_local_user_in_room(
                 user_id=self.server_notices_mxid, room_id=room.room_id
             )
-            if is_server_notices_room:
+            # Make sure this isn't a server announcement room.
+            if (
+                is_server_notices_room
+                and await self._store.get_server_announcement_id(room.room_id) is None
+            ):
                 # we found a room which our user shares with the system notice
                 # user
                 return room.room_id
 
         return None
 
-    @cached()
     async def get_or_create_notice_room_for_user(self, user_id: str) -> str:
         """Get the room for notices for a given user
 
@@ -236,8 +245,6 @@ class ServerNoticesManager:
             creator_join_profile=join_profile,
             ignore_forced_encryption=True,
         )
-
-        self.maybe_get_notice_room_for_user.invalidate((user_id,))
 
         max_id = await self._account_data_handler.add_tag_to_room(
             user_id, room_id, SERVER_NOTICE_ROOM_TAG, {}

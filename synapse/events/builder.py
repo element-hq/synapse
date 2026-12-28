@@ -24,13 +24,19 @@ from typing import TYPE_CHECKING, Any
 import attr
 from signedjson.types import SigningKey
 
-from synapse.api.constants import MAX_DEPTH, EventTypes, StickyEvent, StickyEventField
+from synapse.api.constants import (
+    MAX_DEPTH,
+    EventTypes,
+    StateDag,
+    StickyEvent,
+    StickyEventField,
+)
 from synapse.api.room_versions import (
     KNOWN_EVENT_FORMAT_VERSIONS,
     EventFormatVersions,
     RoomVersion,
 )
-from synapse.crypto.event_signing import add_hashes_and_signatures
+from synapse.crypto.event_signing import add_hashes, compute_event_signature
 from synapse.event_auth import auth_types_for_event
 from synapse.events import EventBase, make_event_from_dict
 from synapse.state import StateHandler
@@ -148,7 +154,7 @@ class EventBuilder:
                 Only applicable on MSC4242 state DAG rooms. If this is supplied, auth_event_ids
                 must not be specified unless this event is part of a batch such that the builder
                 will be unable to compute the auth_event_ids due to the events not being persisted
-                yet.
+                yet. The event IDs will be trimmed to StateDag.MAX_PREV_STATE_EVENTS.
         Returns:
             The signed and hashed event.
         """
@@ -157,6 +163,10 @@ class EventBuilder:
             assert self.room_version.msc4242_state_dags
         if self.room_version.msc4242_state_dags:
             assert prev_state_events is not None
+            # FIXME: choose more intelligently
+            prev_state_events = sorted(prev_state_events)[
+                : StateDag.MAX_PREV_STATE_EVENTS
+            ]
             if self.room_id:
                 state_ids = await self._state.compute_state_after_events(
                     self.room_id,
@@ -235,16 +245,21 @@ class EventBuilder:
                     user_id=self.state_key,
                     room_id=self.room_id,
                 )
-                # There is no need to check if the membership is actually an
-                # out-of-band membership (`outlier`) as we would end up with the
-                # same result either way (adding the member event to the
-                # `auth_event_ids`).
                 if (
                     member_event_id is not None
                     # We only need to be careful about duplicating the event in the
                     # `auth_event_ids` list (duplicate `type`/`state_key` is part of the
                     # authorization rules)
                     and member_event_id not in auth_event_ids
+                    # An out-of-band membership has not been checked against the room state:
+                    # a remote server can send us an invite over `/invite` for any
+                    # room, including rooms it is not in. Only rely on it if it is
+                    # allowed by the room state we are building on.
+                    # `RoomMemberHandler._can_leave_with_room_event` mirrors this
+                    # logic: keep the two in sync.
+                    and await self._event_auth_handler.is_membership_allowed_by_state(
+                        member_event_id, self.room_id, prev_event_ids
+                    )
                 ):
                     auth_event_ids.append(member_event_id)
                     # Also make sure to point to the previous membership event that will
@@ -411,10 +426,15 @@ def create_local_event_from_event_dict(
 
     event_dict.setdefault("signatures", {})
 
-    add_hashes_and_signatures(room_version, event_dict, hostname, signing_key)
-    return make_event_from_dict(
+    add_hashes(event_dict)
+
+    event = make_event_from_dict(
         event_dict, room_version, internal_metadata_dict=internal_metadata_dict
     )
+    # Sign the parsed event, not `event_dict`. The parsed event is what we check
+    # and send, and it is not guaranteed to read the same as the dict it came from.
+    event.signatures.update(compute_event_signature(event, hostname, signing_key))
+    return event
 
 
 # A counter used when generating new event IDs

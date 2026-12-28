@@ -755,21 +755,12 @@ class DeviceInboxWorkerStore(SQLBaseStore):
 
         assert self._can_write_to_device
 
-        def add_messages_txn(
-            txn: LoggingTransaction, now_ms: int, stream_id: int
-        ) -> None:
-            # Add the local messages directly to the local inbox.
-            self._add_messages_to_local_device_inbox_txn(
-                txn, stream_id, local_messages_by_user_then_device
-            )
-
         async with self._to_device_msg_id_gen.get_next() as stream_id:
-            now_ms = self.clock.time_msec()
             await self.db_pool.runInteraction(
                 "add_local_messages_from_client_to_device_inbox",
-                add_messages_txn,
-                now_ms,
+                self._add_messages_to_local_device_inbox_txn,
                 stream_id,
+                local_messages_by_user_then_device,
             )
             for user_id in local_messages_by_user_then_device.keys():
                 self._device_inbox_stream_cache.entity_has_changed(user_id, stream_id)

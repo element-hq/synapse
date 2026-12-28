@@ -344,6 +344,16 @@ class UIAuthTests(unittest.HomeserverTestCase):
             },
         )
 
+    def test_ui_auth_null_auth(self) -> None:
+        """
+        A null `auth` value is treated as if it was omitted.
+        """
+        channel = self.delete_device(
+            self.user_tok, self.device_id, HTTPStatus.UNAUTHORIZED, {"auth": None}
+        )
+        self.assertIn("session", channel.json_body)
+        self.assertIn({"stages": ["m.login.password"]}, channel.json_body["flows"])
+
     @override_config({"password_config": {"enabled": "only_for_reauth"}})
     def test_ui_auth_with_passwords_for_reauth_only(self) -> None:
         """
@@ -1671,6 +1681,36 @@ class OidcBackchannelLogoutTests(unittest.HomeserverTestCase):
         self.assertEqual(channel.code, 400)
 
         # And the token should still be valid
+        self.helper.whoami(access_token, expect_code=HTTPStatus.OK)
+
+    @override_config(
+        {
+            "oidc_providers": [
+                oidc_config(
+                    id="oidc",
+                    with_localpart_template=True,
+                    backchannel_logout_enabled=True,
+                )
+            ]
+        }
+    )
+    def test_unknown_kid(self) -> None:
+        fake_oidc_server = self.helper.fake_oidc_server()
+        user = "john"
+
+        login_resp, grant = self.helper.login_via_oidc(
+            fake_oidc_server, user, with_sid=True
+        )
+        access_token: str = login_resp["access_token"]
+        self.helper.whoami(access_token, expect_code=HTTPStatus.OK)
+
+        other_oidc_server = self.helper.fake_oidc_server()
+        logout_token = other_oidc_server.generate_logout_token(grant)
+        with fake_oidc_server.patch_homeserver(hs=self.hs):
+            channel = self.submit_logout_token(logout_token)
+        self.assertEqual(channel.code, 400, channel.result)
+        self.assertEqual(channel.json_body["error"], "Invalid logout_token")
+
         self.helper.whoami(access_token, expect_code=HTTPStatus.OK)
 
     @override_config(

@@ -6,11 +6,14 @@ on:
       # For bleeding-edge documentation
       - develop
       # For documentation specific to a release
-      - 'release-v*'
+      - "release-v*"
       # stable docs
       - master
 
   workflow_dispatch:
+
+env:
+  LATEST_SUPPORTED_PYTHON_VERSION: "3.14"
 
 jobs:
   pre:
@@ -43,7 +46,7 @@ jobs:
     outputs:
       branch-version: ${{ steps.vars.outputs.branch-version }}
 
-################################################################################
+  ################################################################################
   pages-docs:
     name: GitHub Pages
     runs-on: ubuntu-latest
@@ -58,24 +61,27 @@ jobs:
       - name: Setup mdbook
         uses: peaceiris/actions-mdbook@ee69d230fe19748b7abf22df32acaa93833fad08 # v2.0.0
         with:
-          mdbook-version: '0.5.2'
+          mdbook-version: "0.5.2"
 
       - name: Set version of docs
         run: echo 'window.SYNAPSE_VERSION = "${{ needs.pre.outputs.branch-version }}";' > ./docs/website_files/version.js
 
-      - name: Setup python
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+      # Building the book requires running the `scripts-dev/schema_versions.py`
+      # script first, which has some python dependencies.
+      - name: Setup Poetry
+        uses: matrix-org/setup-python-poetry@5bbf6603c5c930615ec8a29f1b5d7d258d905aa4 # v2.0.0
         with:
-          python-version: "3.x"
-
-      - run: "pip install 'packaging>=20.0' 'GitPython>=3.1.20'"
+          python-version: ${{ env.LATEST_SUPPORTED_PYTHON_VERSION }}
+          install-project: "false"
+          groups: "docs"
+          poetry-version: "2.4.1"
 
       - name: Build the documentation
         # mdbook will only create an index.html if we're including docs/README.md in SUMMARY.md.
         # However, we're using docs/README.md for other purposes and need to pick a new page
         # as the default. Let's opt for the welcome page instead.
         run: |
-          mdbook build
+          poetry run mdbook build
           cp book/welcome_and_overview.html book/index.html
 
       - name: Prepare and publish schema files

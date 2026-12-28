@@ -23,6 +23,7 @@ from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
     AbstractSet,
+    Callable,
     Collection,
     Iterable,
     Literal,
@@ -468,6 +469,7 @@ class RoomMemberWorkerStore(EventsWorkerStore, CacheInvalidationWorkerStore):
         user_id: str,
         membership_list: Collection[str],
         excluded_rooms: StrCollection = (),
+        on_invalidate: Callable[[], None] | None = None,
     ) -> list[RoomsForUser]:
         """Get all the rooms for this *local* user where the membership for this user
         matches one in the membership list.
@@ -479,6 +481,8 @@ class RoomMemberWorkerStore(EventsWorkerStore, CacheInvalidationWorkerStore):
             membership_list: A list of synapse.api.constants.Membership
                 values which the user must be in.
             excluded_rooms: A list of rooms to ignore.
+            on_invalidate: Callback for when the underlying membership cache for
+                this user gets invalidated.
 
         Returns:
             The RoomsForUser that the user matches the membership types.
@@ -493,6 +497,7 @@ class RoomMemberWorkerStore(EventsWorkerStore, CacheInvalidationWorkerStore):
         rooms = await self._get_rooms_for_local_user_where_membership_is_inner(
             user_id,
             membership_list,
+            on_invalidate=on_invalidate,
         )
 
         # Now we filter out forgotten and excluded rooms
@@ -1041,12 +1046,26 @@ class RoomMemberWorkerStore(EventsWorkerStore, CacheInvalidationWorkerStore):
 
         return user_who_share_room
 
-    async def get_local_users_who_share_room_with_user(self, user_id: str) -> set[str]:
-        """Returns the set of local users who share a room with `user_id`.
+    async def get_local_users_who_share_room_with_user(
+        self,
+        user_id: str,
+        limit_to_rooms: set[str] | None = None,
+    ) -> set[str]:
+        """
+        Returns the set of local users who share a room with `user_id`.
 
         This also includes the `user_id` themselves.
+
+        Args:
+            user_id: The user ID to find the local users who share rooms.
+            limit_to_rooms: Optional set of rooms to limit to.
+
+        Returns:
+            Set of local user ID's who share a room with the given user.
         """
         room_ids = await self.get_rooms_for_user(user_id)
+        if limit_to_rooms is not None:
+            room_ids = room_ids.intersection(limit_to_rooms)
 
         user_who_share_room: set[str] = set()
         for room_id in room_ids:

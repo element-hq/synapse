@@ -33,10 +33,9 @@ from twisted.internet.testing import MemoryReactor
 
 from synapse.api.constants import EventTypes, JoinRules, RoomEncryptionAlgorithms
 from synapse.api.errors import NotFoundError, SynapseError
-from synapse.api.room_versions import RoomVersions
 from synapse.appservice import ApplicationService
 from synapse.crypto.event_signing import add_hashes_and_signatures
-from synapse.events import EventBase, make_event_from_dict
+from synapse.events import EventBase
 from synapse.federation.federation_client import SendJoinResult
 from synapse.federation.transport.client import (
     StateRequestResponse,
@@ -51,6 +50,7 @@ from synapse.storage.databases.main.appservice import _make_exclusive_regex
 from synapse.types import (
     JsonDict,
     StateMap,
+    StrCollection,
     UserID,
     create_requester,
     get_domain_from_id,
@@ -60,6 +60,7 @@ from synapse.util.duration import Duration
 from synapse.util.task_scheduler import TaskScheduler
 
 from tests import unittest
+from tests.test_utils.event_builders import make_test_pdu_event
 from tests.unittest import override_config
 
 user1 = "@boris:aaa"
@@ -626,6 +627,102 @@ class DehydrationTestCase(unittest.HomeserverTestCase):
         self.assertEqual(res.events[0]["content"]["body"], "foo_10")
         self.assertEqual(res.events[1]["content"]["body"], "foo_11")
 
+    def _store_dehydrated_device_recording_announcements(
+        self, user_id: str, device_id: str
+    ) -> list[bool]:
+        """Store a dehydrated device and record each device list update sent for it.
+
+        Args:
+            user_id: the user to store the dehydrated device for
+            device_id: the ID of the dehydrated device
+
+        Returns:
+            One entry per device list update sent for the device, True if the
+            device's keys were already stored when the update was sent.
+        """
+        keys_stored_when_announced: list[bool] = []
+        notify_device_update = self.handler.notify_device_update
+
+        async def recording_notify_device_update(
+            notified_user_id: str, device_ids: StrCollection
+        ) -> None:
+            if device_id in device_ids:
+                keys = await self.store.get_e2e_device_keys_for_cs_api(
+                    [(notified_user_id, device_id)]
+                )
+                keys_stored_when_announced.append(
+                    device_id in keys.get(notified_user_id, {})
+                )
+            await notify_device_update(notified_user_id, device_ids)
+
+        with patch.object(
+            self.handler, "notify_device_update", recording_notify_device_update
+        ):
+            self.get_success(
+                self.handler.store_dehydrated_device(
+                    user_id=user_id,
+                    device_id=device_id,
+                    device_data={"device_data": {"foo": "bar"}},
+                    initial_device_display_name="dehydrated device",
+                    keys_for_device={
+                        "device_keys": {
+                            "user_id": user_id,
+                            "device_id": device_id,
+                            "algorithms": ["m.olm.v1.curve25519-aes-sha2"],
+                            "keys": {},
+                        }
+                    },
+                )
+            )
+
+        return keys_stored_when_announced
+
+    @unittest.override_config({"experimental_features": {"msc3814_enabled": True}})
+    def test_new_dehydrated_device_announced_after_keys_stored(self) -> None:
+        """A new dehydrated device is announced once, after its keys are stored."""
+        user_id = "@boris:server"
+        self.get_success(self.store.register_user(user_id, "foobar"))
+
+        announcements = self._store_dehydrated_device_recording_announcements(
+            user_id, "DEHYDRATED"
+        )
+
+        self.assertEqual(announcements, [True])
+
+    @unittest.override_config({"experimental_features": {"msc3814_enabled": True}})
+    def test_replacement_dehydrated_device_announced_after_keys_stored(self) -> None:
+        """A dehydrated device that replaces an old one is announced once, after its
+        keys are stored.
+        """
+        user_id = "@boris:server"
+        self.get_success(self.store.register_user(user_id, "foobar"))
+        self._store_dehydrated_device_recording_announcements(user_id, "OLD")
+
+        announcements = self._store_dehydrated_device_recording_announcements(
+            user_id, "NEW"
+        )
+
+        self.assertEqual(announcements, [True])
+
+    @unittest.override_config(
+        {
+            "experimental_features": {"msc3814_enabled": True},
+            "dont_notify_new_devices_for": ["@boris:server"],
+        }
+    )
+    def test_dehydrated_device_announced_when_user_excluded(self) -> None:
+        """A dehydrated device is announced after its keys are stored, even for users
+        listed in `dont_notify_new_devices_for`.
+        """
+        user_id = "@boris:server"
+        self.get_success(self.store.register_user(user_id, "foobar"))
+
+        announcements = self._store_dehydrated_device_recording_announcements(
+            user_id, "DEHYDRATED"
+        )
+
+        self.assertEqual(announcements, [True])
+
 
 @patch("synapse.crypto.keyring.Keyring.process_request", AsyncMock(return_value=None))
 class DeviceUnPartialStateTestCase(unittest.HomeserverTestCase):
@@ -671,8 +768,7 @@ class DeviceUnPartialStateTestCase(unittest.HomeserverTestCase):
     def _build_public_room(self) -> StateMap[EventBase]:
         """Build a public room DAG that has REMOTE1 in it"""
 
-        room_id = f"!room:{self.REMOTE1_SERVER_NAME}"
-        room_version = RoomVersions.V10
+        room_version = self.hs.config.server.default_room_version
 
         events: list[EventBase] = []
 
@@ -680,13 +776,11 @@ class DeviceUnPartialStateTestCase(unittest.HomeserverTestCase):
         create_event_dict: JsonDict = {
             "auth_events": [],
             "content": {
-                "creator": self.REMOTE1_USER,
                 "room_version": room_version.identifier,
             },
-            "depth": 0,
+            "depth": 1,
             "origin_server_ts": 0,
             "prev_events": [],
-            "room_id": room_id,
             "sender": self.REMOTE1_USER,
             "state_key": "",
             "type": EventTypes.Create,
@@ -699,16 +793,15 @@ class DeviceUnPartialStateTestCase(unittest.HomeserverTestCase):
             self.REMOTE1_SERVER_SIGNATURE_KEY,
         )
 
-        create_event = make_event_from_dict(create_event_dict, room_version)
+        create_event = make_test_pdu_event(create_event_dict, room_version)
+        # This will always be the correct room_id
+        room_id = create_event.room_id
         events.append(create_event)
 
-        room_version = self.hs.config.server.default_room_version
         join_event_dict: JsonDict = {
-            "auth_events": [
-                create_event.event_id,
-            ],
+            "auth_events": [],
             "content": {"membership": "join"},
-            "depth": 1,
+            "depth": 2,
             "origin_server_ts": 100,
             "prev_events": [create_event.event_id],
             "sender": self.REMOTE1_USER,
@@ -716,20 +809,21 @@ class DeviceUnPartialStateTestCase(unittest.HomeserverTestCase):
             "room_id": room_id,
             "type": EventTypes.Member,
         }
+
         add_hashes_and_signatures(
             room_version,
             join_event_dict,
-            self.hs.hostname,
-            self.hs.signing_key,
+            self.REMOTE1_SERVER_NAME,
+            self.REMOTE1_SERVER_SIGNATURE_KEY,
         )
-        join_event = make_event_from_dict(join_event_dict, room_version)
+        join_event = make_test_pdu_event(join_event_dict, room_version)
         events.append(join_event)
 
         # Then set the join rules to public
         join_rules_event_dict: JsonDict = {
-            "auth_events": [create_event.event_id, join_event.event_id],
+            "auth_events": [join_event.event_id],
             "content": {"join_rule": JoinRules.PUBLIC},
-            "depth": 2,
+            "depth": 3,
             "origin_server_ts": 200,
             "prev_events": [join_event.event_id],
             "room_id": room_id,
@@ -744,7 +838,7 @@ class DeviceUnPartialStateTestCase(unittest.HomeserverTestCase):
             self.REMOTE1_SERVER_NAME,
             self.REMOTE1_SERVER_SIGNATURE_KEY,
         )
-        join_rules_event = make_event_from_dict(join_rules_event_dict, room_version)
+        join_rules_event = make_test_pdu_event(join_rules_event_dict, room_version)
         events.append(join_rules_event)
 
         return {(event.type, event.state_key): event for event in events}
@@ -763,7 +857,6 @@ class DeviceUnPartialStateTestCase(unittest.HomeserverTestCase):
         room_version = self.hs.config.server.default_room_version
         join_event_dict: JsonDict = {
             "auth_events": [
-                state[(EventTypes.Create, "")].event_id,
                 state[(EventTypes.JoinRules, "")].event_id,
             ],
             "content": {"membership": "join"},
@@ -781,7 +874,7 @@ class DeviceUnPartialStateTestCase(unittest.HomeserverTestCase):
             get_domain_from_id(user),
             signing_key,
         )
-        return make_event_from_dict(join_event_dict, room_version)
+        return make_test_pdu_event(join_event_dict, room_version)
 
     @parameterized.expand([("not_pruned", False), ("pruned", True)])
     @patch(
@@ -795,7 +888,7 @@ class DeviceUnPartialStateTestCase(unittest.HomeserverTestCase):
         partial state period should be sent to remote servers that were NOT
         known at the time of the partial join.
 
-        We do this by creating a room with one remote server, partialling
+        We do this by creating a room with one remote server, partially
         joining it, then receiving a join event from a second remote server. The
         second remote server should receive a device list update EDU for any
         local device changes that happened during the partial state period.
@@ -844,6 +937,7 @@ class DeviceUnPartialStateTestCase(unittest.HomeserverTestCase):
                 partial_state=True,
                 # Only REMOTE1_SERVER_NAME is known at join time.
                 servers_in_room={self.REMOTE1_SERVER_NAME},
+                state_dag=None,
             )
         )
 
