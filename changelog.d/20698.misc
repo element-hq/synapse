@@ -1,0 +1,1 @@
+Don't reveal whether a local user is deactivated in the invite refusal message to avoid a GDPR violation.
