@@ -1,0 +1,1 @@
+Add SRV lookups for the Rust federation client, and bump minimum supported Rust version to 1.88.0.

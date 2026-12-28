@@ -430,10 +430,10 @@ fn numeric_to_string(mut raw: &[u8]) -> Result<String, Box<dyn Error + Sync + Se
     let mut first = true;
     let mut write_int = |group: u16| {
         if first {
-            write!(out, "{}", group)?;
+            write!(out, "{group}")?;
             first = false;
         } else {
-            write!(out, "{:04}", group)?;
+            write!(out, "{group:04}")?;
         }
         Ok::<_, std::fmt::Error>(())
     };
