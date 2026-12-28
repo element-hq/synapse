@@ -192,6 +192,8 @@ Changes in SCHEMA_VERSION = 96
 
 Changes in SCHEMA_VERSION = 97
     - Add nullable `chain_pos` and `same_state_as` columns to `state_groups`.
+    - MSC4233: Add the `local_knock_via_servers` table, recording which server a
+      local user's knock was fulfilled through.
 """
 
 
