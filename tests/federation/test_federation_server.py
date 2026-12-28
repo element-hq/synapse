@@ -95,6 +95,51 @@ class FederationServerTests(unittest.FederatingHomeserverTestCase):
         )
         self.assertEqual(500, channel.code, channel.result)
 
+    def test_exchange_third_party_invite_denied_by_server_acl(self) -> None:
+        """An ACL-denied server must not be able to exchange a third-party invite."""
+        user_id = self.register_user("u1", "pass")
+        tok = self.login("u1", "pass")
+        room_id = self.helper.create_room_as(user_id, tok=tok)
+
+        self.helper.send_state(
+            room_id,
+            "m.room.server_acl",
+            {
+                "allow": ["*"],
+                "allow_ip_literals": False,
+                "deny": [self.OTHER_SERVER_NAME],
+            },
+            tok=tok,
+            expect_code=HTTPStatus.OK,
+        )
+
+        channel = self.make_signed_federation_request(
+            "PUT",
+            f"/_matrix/federation/v1/exchange_third_party_invite/{room_id}",
+            {
+                "type": "m.room.member",
+                "room_id": room_id,
+                "sender": user_id,
+                "state_key": f"@someone:{self.OTHER_SERVER_NAME}",
+                "content": {
+                    "membership": "invite",
+                    "third_party_invite": {
+                        "display_name": "alice",
+                        "signed": {
+                            "mxid": f"@someone:{self.OTHER_SERVER_NAME}",
+                            "token": "sometoken",
+                            "signatures": {
+                                "magic.forest": {"ed25519:3": "signature"},
+                            },
+                        },
+                    },
+                },
+            },
+        )
+        self.assertEqual(channel.code, HTTPStatus.FORBIDDEN, channel.json_body)
+        self.assertEqual(channel.json_body["errcode"], "M_FORBIDDEN")
+        self.assertEqual(channel.json_body["error"], "Server is banned from room")
+
 
 class GetMissingEventsRoomCheckTests(unittest.FederatingHomeserverTestCase):
     """

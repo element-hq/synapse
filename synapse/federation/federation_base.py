@@ -19,6 +19,7 @@
 # [This file includes modifications made by New Vector Limited]
 #
 #
+import collections.abc
 import logging
 from typing import TYPE_CHECKING, Awaitable, Callable, Sequence
 
@@ -195,6 +196,26 @@ class FederationBase:
             # we redact (to save disk space) as well as soft-failing (to stop
             # using the event in prev_events).
             redacted_event = prune_event(pdu)
+            if _is_invite_via_3pid(pdu) and not _is_invite_via_3pid(redacted_event):
+                # The sender's signature was skipped because this is a 3pid invite,
+                # but redaction would turn it into a plain invite (likely because this is a v1-10 room),
+                # so keep `third_party_invite.signed`. See `_is_exempt_3pid_invite`.
+                # Once we no longer support v10 and below we should rip this code out.
+                redacted_dict = redacted_event.get_dict()
+                redacted_dict["content"]["third_party_invite"] = {
+                    "signed": pdu.content["third_party_invite"]["signed"]
+                }
+                redacted_event = make_event_from_dict(
+                    redacted_dict,
+                    pdu.room_version,
+                    pdu.internal_metadata.get_dict(),
+                    pdu.rejected_reason,
+                )
+                assert redacted_event.event_id == pdu.event_id
+                # `get_dict()` leaves out `outlier`, so copy it across. (We don't
+                # need `stream_ordering`, as this event hasn't been persisted yet.)
+                redacted_event.internal_metadata.outlier = pdu.internal_metadata.outlier
+                redacted_event.internal_metadata.redacted = True
             redacted_event.internal_metadata.soft_failed = True
             # Mark this as spam so we don't re-evaluate soft-failure status.
             redacted_event.internal_metadata.spam_checker_spammy = True
@@ -234,6 +255,8 @@ async def _check_sigs_on_pdu(
     #     and signatures are *supposed* to be valid whether or not an event has been
     #     redacted. But this isn't the worst of the ways that 3pid invites are broken.
     #
+    #     See `_is_exempt_3pid_invite` for exactly which events are exempt.
+    #
     # (b) for V1 and V2 rooms, the server which created the event_id
     #
     # let's start by getting the domain for each pdu, and flattening the event back
@@ -242,7 +265,7 @@ async def _check_sigs_on_pdu(
     # First we check that the sender event is signed by the sender's domain
     # (except if its a 3pid invite, in which case it may be sent by any server)
     sender_domain = get_domain_from_id(pdu.sender)
-    if not _is_invite_via_3pid(pdu):
+    if not _is_exempt_3pid_invite(pdu):
         try:
             await keyring.verify_event_for_server(
                 sender_domain,
@@ -298,11 +321,57 @@ async def _check_sigs_on_pdu(
             ) from None
 
 
+def _is_exempt_3pid_invite(pdu: EventBase) -> bool:
+    """Given any event, determine whether it needs to contain the sender's signature.
+
+    This isn't required for 3PID invites. Events that fail format or hash checks do not count
+    as a valid 3PID invite.
+
+    If we determine that this is a 3PID invite, but its content hash doesn't match,
+    then we've hit the edge case of a redacted 3PID invite. Redaction may remove
+    the `third_party_invite` field (<v11 it would always do this, v11+ it will only do
+    so when `third_party_invite`'s value type is something other than an object).
+
+    When the `third_party_invite` field is removed, then we no longer have a 3PID
+    invite. Thus, the event is no longer exempt from sender signature checking.
+    """
+    if not _is_invite_via_3pid(pdu):
+        # normal events are not exempt
+        return False
+
+    try:
+        if check_event_content_hash(pdu):
+            # unredacted 3pid invite, exempt
+            return True
+    except SynapseError:
+        # e.g. malformed hashes, not exempt
+        return False
+
+    # The content hash failed, meaning this could be a redacted 3PID. The event is only
+    # exempt if this is still a 3pid invite.
+    #
+    # In rooms v1-10, `prune_event` will strip the `third_party_invite` field,
+    # making it no longer a 3PID invite. Thus, it is no longer exempt, despite
+    # `_is_invite_via_3pid(pdu)` being `True` earlier.
+    #
+    # NB: a simpler option would be to just do this check initially, but if we did that
+    # then ALL VALID 3PID INVITES in rooms v1-10 would not be exempt and thus break,
+    # because the redaction algorithm would strip `third_party_invite`.
+    return _is_invite_via_3pid(prune_event(pdu))
+
+
 def _is_invite_via_3pid(event: EventBase) -> bool:
-    return (
-        event.type == EventTypes.Member
-        and event.membership == Membership.INVITE
-        and "third_party_invite" in event.content
+    """Returns whether a given event is considered a 3PID invite."""
+    if (
+        event.type != EventTypes.Member
+        or not event.is_state()
+        or event.membership != Membership.INVITE
+    ):
+        return False
+
+    third_party_invite = event.content.get("third_party_invite")
+    return isinstance(third_party_invite, collections.abc.Mapping) and isinstance(
+        third_party_invite.get("signed"), collections.abc.Mapping
     )
 
 

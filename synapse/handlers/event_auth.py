@@ -38,6 +38,7 @@ from synapse.events import EventBase
 from synapse.events.builder import EventBuilder
 from synapse.handlers.room_member import get_users_which_can_issue_invite
 from synapse.types import StateMap, StrCollection
+from synapse.types.state import StateFilter
 
 if TYPE_CHECKING:
     from synapse.server import HomeServer
@@ -54,6 +55,7 @@ class EventAuthHandler:
         self._clock = hs.get_clock()
         self._store = hs.get_datastores().main
         self._state_storage_controller = hs.get_storage_controllers().state
+        self._state_handler = hs.get_state_handler()
         self._server_name = hs.hostname
         self._is_mine_id = hs.is_mine_id
 
@@ -124,6 +126,54 @@ class EventAuthHandler:
                 auth_ids.append(auth_ev_id)
 
         return auth_ids
+
+    async def is_membership_allowed_by_state(
+        self, member_event_id: str, room_id: str, prev_event_ids: StrCollection
+    ) -> bool:
+        """Check that a membership event which may not be part of the room state (e.g.
+        an out-of-band invite received over federation `/invite`) would be allowed by
+        the state after `prev_event_ids`.
+
+        Args:
+            member_event_id: the membership event to check.
+            room_id: the room the membership event should be in.
+            prev_event_ids: the events whose resulting state to check against.
+
+        Returns:
+            True if the membership event is allowed by the auth rules at that state.
+
+        Raises:
+            RuntimeError if we don't have a state group for one or more of
+                `prev_event_ids` (ie. they are outliers or unknown). Callers are
+                expected to have already computed the state after these events.
+        """
+        member_event = await self._store.get_event(member_event_id, allow_none=True)
+        if member_event is None or member_event.room_id != room_id:
+            return False
+
+        state_ids = await self._state_handler.compute_state_after_events(
+            room_id,
+            prev_event_ids,
+            state_filter=StateFilter.from_types(
+                event_auth.auth_types_for_event(member_event.room_version, member_event)
+            ),
+            await_full_state=False,
+        )
+
+        auth_event_ids = self.compute_auth_events(member_event, state_ids)
+        auth_events = await self._store.get_events_as_list(auth_event_ids)
+        try:
+            check_state_dependent_auth_rules(member_event, auth_events)
+        except AuthError as e:
+            logger.info(
+                "Membership %s is not allowed by the state of %s: %s",
+                member_event_id,
+                room_id,
+                e,
+            )
+            return False
+
+        return True
 
     async def get_user_which_could_invite(
         self, room_id: str, current_state_ids: StateMap[str]

@@ -285,8 +285,6 @@ class SearchBackgroundUpdateStore(SearchWorkerStore):
                 # have an event_search_fts_idx; unfortunately postgres 9.4
                 # doesn't support CREATE INDEX IF EXISTS so we just catch the
                 # exception and ignore it.
-                import psycopg2
-
                 try:
                     c.execute(
                         """
@@ -294,7 +292,7 @@ class SearchBackgroundUpdateStore(SearchWorkerStore):
                         ON event_search USING GIN (vector)
                         """
                     )
-                except psycopg2.ProgrammingError as e:
+                except self.database_engine.module.ProgrammingError as e:
                     logger.warning(
                         "Ignoring error %r when trying to switch from GIST to GIN", e
                     )

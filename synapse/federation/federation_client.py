@@ -1057,17 +1057,20 @@ class FederationClient(FederationBase):
 
             logger.debug("Got response to make_%s: %s", membership, pdu_dict)
 
-            pdu_dict["content"].update(content)
+            _validate_membership_template(
+                pdu_dict, destination, room_version, room_id, user_id, membership
+            )
 
-            # The protoevent received over the JSON wire may not have all
-            # the required fields. Lets just gloss over that because
-            # there's some we never care about
+            event_dict = _build_membership_event_dict(
+                pdu_dict, room_version, room_id, user_id, membership, content
+            )
+
             ev = builder.create_local_event_from_event_dict(
                 self._clock,
                 self.server_name,
                 self.signing_key,
                 room_version=room_version,
-                event_dict=pdu_dict,
+                event_dict=event_dict,
             )
 
             return destination, ev, room_version
@@ -2224,3 +2227,109 @@ def _validate_hierarchy_event(d: JsonDict) -> None:
         raise ValueError("Invalid event: 'via' must be a list")
     if any(not isinstance(v, str) for v in via):
         raise ValueError("Invalid event: 'via' must be a list of strings")
+
+
+def _build_membership_event_dict(
+    template: JsonDict,
+    room_version: RoomVersion,
+    room_id: str,
+    user_id: str,
+    membership: str,
+    content: JsonDict,
+) -> JsonDict:
+    """Build the event to sign from a `/make_{join,leave,knock}` template.
+
+    Only the fields that the resident server has to give us are taken from the
+    template.
+
+    Args:
+        template: The `event` field of the response, already checked by
+            `_validate_membership_template`.
+        room_version: The version of the room.
+        room_id: The room of the event.
+        user_id: The user whose membership the event is.
+        membership: The membership of the event.
+        content: The content we want for the event.
+
+    Returns:
+        The event, ready to be hashed and signed.
+    """
+    event_content: JsonDict = {}
+    if (
+        room_version.restricted_join_rule
+        and membership == Membership.JOIN
+        and EventContentFields.AUTHORISING_USER in template["content"]
+    ):
+        event_content[EventContentFields.AUTHORISING_USER] = template["content"][
+            EventContentFields.AUTHORISING_USER
+        ]
+    event_content.update(content)
+    event_content["membership"] = membership
+
+    event_dict: JsonDict = {
+        "type": EventTypes.Member,
+        "room_id": room_id,
+        "sender": user_id,
+        "state_key": user_id,
+        "content": event_content,
+        "prev_events": template.get("prev_events"),
+        "depth": template.get("depth"),
+    }
+    if room_version.msc4242_state_dags:
+        event_dict["prev_state_events"] = template.get("prev_state_events")
+    else:
+        event_dict["auth_events"] = template.get("auth_events")
+
+    return event_dict
+
+
+def _validate_membership_template(
+    template: JsonDict,
+    origin: str,
+    room_version: RoomVersion,
+    room_id: str,
+    user_id: str,
+    membership: str,
+) -> None:
+    """Check a `/make_{join,leave,knock}` template before we build an event from it.
+
+    Args:
+        template: The `event` field of the response.
+        origin: The server that sent the template.
+        room_version: The version of the room.
+        room_id: The room we asked for a template for.
+        user_id: The user we asked for a template for.
+        membership: The membership we asked for a template for.
+
+    Raises:
+        InvalidResponseError if the template is not valid.
+    """
+    content = template.get("content")
+    if (
+        template.get("type") != EventTypes.Member
+        or template.get("room_id") != room_id
+        or template.get("sender") != user_id
+        or template.get("state_key") != user_id
+        or not isinstance(content, dict)
+        or content.get("membership") != membership
+    ):
+        raise InvalidResponseError(
+            f"make_{membership} template from {origin} is not a {membership} "
+            f"event for {user_id} in {room_id}"
+        )
+
+    if (
+        room_version.restricted_join_rule
+        and membership == Membership.JOIN
+        and EventContentFields.AUTHORISING_USER in content
+    ):
+        authorising_user = content[EventContentFields.AUTHORISING_USER]
+        if (
+            not isinstance(authorising_user, str)
+            or not UserID.is_valid(authorising_user)
+            or get_domain_from_id(authorising_user) != origin
+        ):
+            raise InvalidResponseError(
+                f"make_join template from {origin} has an authorising user that "
+                f"is not on {origin}"
+            )
