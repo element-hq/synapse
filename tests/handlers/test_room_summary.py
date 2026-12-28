@@ -21,7 +21,7 @@
 from typing import Any, Iterable
 from unittest import mock
 
-from twisted.internet.defer import ensureDeferred
+from twisted.internet.defer import Deferred, ensureDeferred
 from twisted.internet.testing import MemoryReactor
 
 from synapse.api.constants import (
@@ -43,6 +43,7 @@ from synapse.api.errors import (
 from synapse.api.room_versions import RoomVersions
 from synapse.federation.transport.client import TransportLayerClient
 from synapse.handlers.room_summary import _child_events_comparison_key, _RoomEntry
+from synapse.logging.context import LoggingContext, make_deferred_yieldable
 from synapse.rest import admin
 from synapse.rest.client import login, room
 from synapse.server import HomeServer
@@ -1245,6 +1246,71 @@ class SpaceSummaryTestCase(unittest.HomeserverTestCase):
                 (self.room, ()),
             ],
         )
+
+    def test_unused_prefetch_outlives_request(self) -> None:
+        """
+        Summaries are fetched ahead of the traversal, so a request can finish
+        while some are still in flight. The request must not wait for them, and
+        they must not use its logcontext once it has finished.
+        """
+        # A local subspace whose children fill the page, ordered ahead of some
+        # federated rooms which are prefetched but never reached.
+        subspace = self.helper.create_room_as(
+            self.user,
+            tok=self.token,
+            extra_content={
+                "creation_content": {EventContentFields.ROOM_TYPE: RoomTypes.SPACE}
+            },
+        )
+        self._add_child(self.space, subspace, self.token, order="a")
+        for _ in range(2):
+            child = self.helper.create_room_as(self.user, tok=self.token)
+            self._add_child(subspace, child, self.token)
+        for i in range(2):
+            self._add_child(
+                self.space, f"#fed{i}:remote", self.token, order="b", via=["remote"]
+            )
+
+        # Federation requests hang until we resolve these.
+        pending: list["Deferred[None]"] = []
+
+        async def get_room_hierarchy(
+            _self: TransportLayerClient,
+            destination: str,
+            room_id: str,
+            suggested_only: bool,
+        ) -> JsonDict:
+            d: "Deferred[None]" = Deferred()
+            pending.append(d)
+            await make_deferred_yieldable(d)
+            return {
+                "room": {"room_id": room_id, "world_readable": True},
+                "children": [],
+                "inaccessible_children": [],
+            }
+
+        async def do_request() -> JsonDict:
+            with LoggingContext(name="request", server_name=self.hs.hostname):
+                return await self.handler.get_room_hierarchy(
+                    create_requester(self.user), self.space, limit=4
+                )
+
+        with mock.patch(
+            "synapse.federation.transport.client.TransportLayerClient.get_room_hierarchy",
+            new=get_room_hierarchy,
+        ):
+            # The request completes even though the federation requests have not.
+            result = self.get_success(do_request())
+            self.assertEqual(len(result["rooms"]), 4)
+            self.assertIn("next_batch", result)
+            self.assertEqual(len(pending), 2)
+
+            # Resuming the prefetches must not restart the request's logcontext,
+            # which would be logged as a warning.
+            with self.assertNoLogs("synapse.logging.context", level="WARNING"):
+                for d in pending:
+                    d.callback(None)
+                self.pump()
 
     def test_fed_caching(self) -> None:
         """

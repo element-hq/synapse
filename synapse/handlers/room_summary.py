@@ -111,6 +111,7 @@ class RoomSummaryHandler:
     _PAGINATION_SESSION_VALIDITY_PERIOD_MS = 5 * 60 * 1000
 
     def __init__(self, hs: "HomeServer"):
+        self.hs = hs
         self.server_name = hs.hostname
         self._event_auth_handler = hs.get_event_auth_handler()
         self._store = hs.get_datastores().main
@@ -345,8 +346,10 @@ class RoomSummaryHandler:
         while room_queue and len(rooms_result) < limit:
             # Kick off summary fetches for the next few rooms in traversal
             # order, but never for more rooms than are still needed to fill the
-            # page: each one may be a federation request, and any we do not
-            # consume is wasted (and would be re-issued for the next page).
+            # page, as each one may be a federation request.
+            #
+            # Some may still go unused: the children of a space are processed
+            # before its already-prefetched siblings, and may fill the page.
             window = min(PREFETCH_SUMMARIES, limit - len(rooms_result))
             # NB reversed(): the queue is a stack, so the LAST entries are
             # processed first, and prefetching them in that order means the
@@ -354,13 +357,27 @@ class RoomSummaryHandler:
             # along.
             for upcoming in reversed(room_queue[-window:]):
                 if (
-                    upcoming.room_id not in processed_rooms
-                    and upcoming.room_id not in prefetched
+                    upcoming.room_id in processed_rooms
+                    or upcoming.room_id in prefetched
                 ):
-                    prefetched[upcoming.room_id] = (
-                        upcoming,
-                        run_in_background(prefetch, upcoming),
+                    continue
+
+                deferred: "Deferred"
+                if upcoming is room_queue[-1]:
+                    # This entry is popped and awaited immediately below, so it
+                    # can safely run in the request's logcontext.
+                    deferred = run_in_background(prefetch, upcoming)
+                else:
+                    # We may return (or raise) without waiting for this one, so
+                    # it needs its own logcontext: the request's must not be
+                    # used once the request has finished. We neither wait for
+                    # unused prefetches (a slow remote server would hold up the
+                    # response) nor cancel them (the federation client would
+                    # treat that as a failure of the remote server).
+                    deferred = self.hs.run_as_background_process(
+                        "room_hierarchy_prefetch", prefetch, upcoming
                     )
+                prefetched[upcoming.room_id] = (upcoming, deferred)
 
             queue_entry = room_queue.pop()
             room_id = queue_entry.room_id
@@ -375,10 +392,10 @@ class RoomSummaryHandler:
             # entry for the same room carries a different via/depth, and would
             # summarise a different edge. Any other prefetch is discarded (its
             # errors are already captured in its result tuple).
-            prefetch_entry, deferred = prefetched.pop(room_id, (None, None))
-            if prefetch_entry is not queue_entry or deferred is None:
-                deferred = run_in_background(prefetch, queue_entry)
-            status, value = await make_deferred_yieldable(deferred)
+            prefetch_entry, prefetch_deferred = prefetched.pop(room_id, (None, None))
+            if prefetch_entry is not queue_entry or prefetch_deferred is None:
+                prefetch_deferred = run_in_background(prefetch, queue_entry)
+            status, value = await make_deferred_yieldable(prefetch_deferred)
             if status == "err":
                 assert isinstance(value, Exception)
                 raise value
