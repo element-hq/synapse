@@ -1,0 +1,1 @@
+Document case-sensitive media ID behavior and migration warning for `media_store_path` on case-insensitive filesystems. Contributed by @Bharathkrishnamurthy.

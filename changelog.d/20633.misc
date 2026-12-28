@@ -1,0 +1,1 @@
+Use the aws-lc-rs crypto provider for TLS connections to Matrix Authentication Service, adding post-quantum key exchange.

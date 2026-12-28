@@ -1530,6 +1530,17 @@ class FederationHandler:
         if event.state_key == self._server_notices_mxid:
             raise SynapseError(HTTPStatus.FORBIDDEN, "Cannot invite this user")
 
+        # don't accept invites for users we have deactivated
+        # the sending server doesn't know about the deactivation,
+        # so it is up to us to refuse.
+        target_info = await self.store.get_user_by_id(event.state_key)
+        if target_info is not None and target_info.is_deactivated:
+            raise SynapseError(
+                HTTPStatus.FORBIDDEN,
+                "Cannot invite a deactivated user",
+                errcode=Codes.FORBIDDEN,
+            )
+
         # check the invitee's configuration and apply rules
         invite_config = await self.store.get_invite_config_for_user(event.state_key)
         rule = invite_config.get_invite_rule(event.sender)
