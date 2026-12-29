@@ -123,7 +123,7 @@ pub fn set_virtual_time_msec(_py: Python, millis: u64) {
 /// (which is why this is not a global clock).
 ///
 /// See [`crate::clock`] docs for more details.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub enum Clock {
     /// Reads the process clock, which is either the system clock or the time
     /// set by Python unit tests. c.f. [`set_virtual_time_msec`].
