@@ -1537,7 +1537,7 @@ class FederationHandler:
         if target_info is not None and target_info.is_deactivated:
             raise SynapseError(
                 HTTPStatus.FORBIDDEN,
-                "Cannot invite a deactivated user",
+                "Cannot invite this user",
                 errcode=Codes.FORBIDDEN,
             )
 
