@@ -4019,6 +4019,12 @@ This setting has the following sub-options:
 
   Defaults to `"0s"`.
 
+* `delay_when_active_elsewhere` (duration): Holds back HTTP push notifications for a device for the given duration while the user is online or busy on another device. If the user reads the message or sends an event in the room during that time, the notification is dropped. Calls are not held back, unless sent as encrypted events. Has no effect unless [`presence`](#presence) is enabled, or for other devices which use sliding sync, as those do not update presence. Optional.
+
+  _Added in Synapse 1.168.0._
+
+  Defaults to `"0s"`.
+
 Example configuration:
 ```yaml
 push:
@@ -4026,6 +4032,7 @@ push:
   include_content: false
   group_unread_count_by_room: false
   jitter_delay: 10s
+  delay_when_active_elsewhere: 5s
 ```
 ---
 ### `push_rules`

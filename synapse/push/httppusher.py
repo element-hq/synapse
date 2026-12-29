@@ -128,6 +128,12 @@ class HttpPusher(Pusher):
         self._pusherpool = hs.get_pusherpool()
 
         self.push_jitter_delay_ms = hs.config.push.push_jitter_delay_ms
+        self._delay_when_active_elsewhere_ms = (
+            hs.config.push.push_delay_when_active_elsewhere_ms
+        )
+        self._presence_handler = hs.get_presence_handler()
+        # Calls which were pushed ahead of a held notification.
+        self._pushed_early: set[str] = set()
 
         self.data = pusher_config.data
         if self.data is None:
@@ -260,7 +266,17 @@ class HttpPusher(Pusher):
             self.last_stream_ordering,
         )
 
+        self._pushed_early.intersection_update(a.event_id for a in unprocessed)
+        hold_ms = 0
         for push_action in unprocessed:
+            if not hold_ms:
+                hold_ms = await self._get_hold_ms(push_action)
+            if hold_ms:
+                # Only calls may overtake a held notification.
+                if self._is_call(push_action) and await self._process_one(push_action):
+                    self._pushed_early.add(push_action.event_id)
+                continue
+
             with opentracing.start_active_span(
                 "http-push",
                 tags={
@@ -345,8 +361,61 @@ class HttpPusher(Pusher):
                     )
                     break
 
+        if hold_ms:
+            self.on_stop()
+            self.timed_call = self.hs.get_clock().call_later(
+                Duration(milliseconds=hold_ms), self.on_timer
+            )
+
+    @staticmethod
+    def _is_call(push_action: HttpPushAction) -> bool:
+        return tweaks_for_actions(push_action.actions).get("sound") == "ring"
+
+    async def _get_hold_ms(self, push_action: HttpPushAction) -> int:
+        """How long to hold back the given notification because the user is
+        active on another device, or zero to push it now.
+        """
+        if (
+            not self._delay_when_active_elsewhere_ms
+            or not self.device_id
+            or self._is_call(push_action)
+        ):
+            return 0
+
+        event = await self.store.get_event(push_action.event_id, allow_none=True)
+        if event is None or event.internal_metadata.received_ts is None:
+            return 0
+
+        hold_ms = (
+            event.internal_metadata.received_ts
+            + self._delay_when_active_elsewhere_ms
+            - self.clock.time_msec()
+        )
+        if hold_ms <= 0:
+            return 0
+
+        try:
+            active_devices = await self._presence_handler.get_active_device_ids(
+                self.user_id
+            )
+        except Exception:
+            logger.warning("Failed to get active devices for %s", self.user_id)
+            return 0
+        return hold_ms if active_devices - {self.device_id} else 0
+
     async def _process_one(self, push_action: HttpPushAction) -> bool:
         if "notify" not in push_action.actions:
+            return True
+
+        if push_action.event_id in self._pushed_early:
+            return True
+
+        if (
+            self._delay_when_active_elsewhere_ms
+            and await self.store.has_user_sent_event_in_room_since(
+                self.user_id, push_action.room_id, push_action.stream_ordering
+            )
+        ):
             return True
 
         tweaks = tweaks_for_actions(push_action.actions)
