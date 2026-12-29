@@ -1,0 +1,7 @@
+-- Allow auth_provider_session_id to be NULL when an SSO login does not include a sid.
+ALTER TABLE device_auth_providers
+    ALTER COLUMN auth_provider_session_id DROP NOT NULL;
+
+UPDATE device_auth_providers
+    SET auth_provider_session_id = NULL
+    WHERE auth_provider_session_id = '';

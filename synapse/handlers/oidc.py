@@ -1525,12 +1525,11 @@ class OidcProvider:
                 )
                 raise SynapseError(400, "Invalid logout_token")
 
-            if expected_user_id is not None:
-                await self._sso_handler.revoke_sessions_for_provider_user(
-                    auth_provider_id=self.idp_id,
-                    user_id=expected_user_id,
-                    remote_user_id=sub,
-                )
+            await self._sso_handler.revoke_sessions_for_provider_user(
+                auth_provider_id=self.idp_id,
+                user_id=expected_user_id,
+                remote_user_id=sub,
+            )
 
         request.setResponseCode(200)
         request.setHeader(b"Cache-Control", b"no-cache, no-store")
@@ -1564,10 +1563,11 @@ class LogoutToken(JWTClaims):  # type: ignore[misc]
         super().validate_sub()
 
     def validate_sid(self) -> None:
-        """Ensure the sid claim, if present, is a string"""
-        sid = self.get("sid")
-        if sid is not None and not isinstance(sid, str):
-            raise InvalidClaimError("sid")
+        """Ensure the sid claim, if present, is a non-empty string"""
+        if "sid" in self:
+            sid = self.get("sid")
+            if not isinstance(sid, str) or not sid:
+                raise InvalidClaimError("sid")
 
     def validate_nonce(self) -> None:
         """Ensure the nonce claim is absent"""

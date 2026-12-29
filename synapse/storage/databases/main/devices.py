@@ -368,7 +368,7 @@ class DeviceWorkerStore(RoomMemberWorkerStore, EndToEndKeyWorkerStore):
                         "user_id": user_id,
                         "device_id": device_id,
                         "auth_provider_id": auth_provider_id,
-                        "auth_provider_session_id": auth_provider_session_id or "",
+                        "auth_provider_session_id": auth_provider_session_id,
                     },
                     desc="store_device_auth_provider",
                 )

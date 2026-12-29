@@ -1260,7 +1260,7 @@ class SsoHandler:
     async def revoke_sessions_for_provider_user(
         self,
         auth_provider_id: str,
-        user_id: str,
+        user_id: str | None,
         remote_user_id: str | None = None,
     ) -> None:
         """Revoke all devices and in-flight logins for a user tied to a provider.
@@ -1268,7 +1268,8 @@ class SsoHandler:
         Args:
             auth_provider_id: A unique identifier for this SSO provider, e.g.
                 "oidc" or "saml".
-            user_id: The Matrix user ID to log out across all sessions for this provider.
+            user_id: The Matrix user ID to log out across all sessions for this
+                provider, or None if the user has not completed registration yet.
             remote_user_id: Optional external user ID on the IdP server, used to
                 invalidate running username-mapping sessions.
         """
@@ -1285,6 +1286,9 @@ class SsoHandler:
             for session_id in to_delete:
                 logger.info("Revoking mapping session %s", session_id)
                 del self._username_mapping_sessions[session_id]
+
+        if user_id is None:
+            return
 
         # Invalidate any in-flight login tokens for this user and provider
         await self._store.invalidate_login_tokens_by_user(
