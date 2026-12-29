@@ -19,6 +19,7 @@ from synapse.util.clock import Clock
 
 from tests.replication._base import BaseMultiWorkerStreamTestCase
 from tests.server import make_request
+from tests.test_utils import event_injection
 from tests.test_utils.event_builders import make_test_pdu_event
 from tests.unittest import (
     FederatingHomeserverTestCase,
@@ -583,6 +584,57 @@ class RoomMemberMasterHandlerTestCase(HomeserverTestCase):
 
         self.get_success(self.handler.forget(self.bob_ID, room_id))
         self.assertTrue(self.get_success(self.store.did_forget(self.bob, room_id)))
+
+    def test_change_display_name_with_many_forward_extremities(self) -> None:
+        """
+        A user can change their display name in a room again when the room has more
+        forward extremities than a new event refers to. The user's latest membership
+        may then be missing from the room state that the new event is built on.
+
+        Regression test for https://github.com/element-hq/synapse/issues/19575
+        """
+
+        def change_display_name(display_name: str) -> str:
+            return self.helper.send_state(
+                self.room_id,
+                EventTypes.Member,
+                {"membership": Membership.JOIN, "displayname": display_name},
+                tok=self.bob_token,
+                state_key=self.bob,
+            )["event_id"]
+
+        self.helper.join(self.room_id, user=self.bob, tok=self.bob_token)
+        fork_event_ids = self.get_success(
+            self.store.get_prev_events_for_room(self.room_id)
+        )
+        membership_event_id = change_display_name("First name")
+
+        # Add 10 forks that start before the name change and go deeper than it. New
+        # events only refer to the 10 deepest forward extremities.
+        for i in range(10):
+            prev_event_ids = fork_event_ids
+            for _ in range(2):
+                message = self.get_success(
+                    event_injection.inject_event(
+                        self.hs,
+                        room_id=self.room_id,
+                        prev_event_ids=prev_event_ids,
+                        type=EventTypes.Message,
+                        sender=self.alice,
+                        content={"msgtype": "m.text", "body": f"Fork {i}"},
+                    )
+                )
+                prev_event_ids = [message.event_id]
+        self.assertNotIn(
+            membership_event_id,
+            self.get_success(self.store.get_prev_events_for_room(self.room_id)),
+        )
+
+        change_display_name("Second name")
+        membership = self.helper.get_state(
+            self.room_id, EventTypes.Member, tok=self.bob_token, state_key=self.bob
+        )
+        self.assertEqual(membership["displayname"], "Second name")
 
 
 class TestMSC4155InviteFiltering(FederatingHomeserverTestCase):

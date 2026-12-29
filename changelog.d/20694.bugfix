@@ -1,1 +1,1 @@
-Fix a bug where accepting or rejecting an invite received over federation failed with a "duplicate auth_events" error, or rejecting it did nothing, if the user had previously left, knocked on or been invited to the room. Contributed by @b84330808.
+Fix a bug where accepting or rejecting an invite received over federation, or changing the display name in a room, could fail with a "duplicate auth_events" error, and where rejecting such an invite could do nothing. Contributed by @b84330808.
