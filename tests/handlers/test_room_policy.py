@@ -114,16 +114,14 @@ class RoomPolicyTestCase(unittest.FederatingHomeserverTestCase):
         ) -> JsonDict | None:
             sigs = compute_event_signature(
                 pdu,
-                self.OTHER_SERVER_NAME,
+                destination,
                 self.signing_key,
             )
             # Only return the new signature like the policy server spec says,
             # not any others that were already in the event
             return {
-                self.OTHER_SERVER_NAME: {
-                    POLICY_SERVER_KEY_ID: sigs[self.OTHER_SERVER_NAME][
-                        POLICY_SERVER_KEY_ID
-                    ]
+                destination: {
+                    POLICY_SERVER_KEY_ID: sigs[destination][POLICY_SERVER_KEY_ID]
                 }
             }
 
