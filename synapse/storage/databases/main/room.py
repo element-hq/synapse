@@ -405,9 +405,11 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
             raise StoreError(500, "Problem creating room.")
 
         # NB no get_room_with_stats invalidation here, unlike the paths that
-        # store a room we learn about over federation: this is only reached for
-        # a room we are creating ourselves, whose (freshly generated) id nothing
-        # can have looked up yet, so there is no negative cache entry to clear.
+        # store a room we learn about over federation: this is only called for
+        # a room we are creating ourselves, whose ID (random, or the hash of the
+        # create event we have just built) nobody else knows yet. Unknown room
+        # IDs can be looked up (e.g. by a remote server asking us to summarise
+        # one), but not this one, so there is no negative cache entry to clear.
 
     async def get_room(self, room_id: str) -> tuple[bool, bool] | None:
         """Retrieve a room.
@@ -2495,8 +2497,8 @@ class RoomWorkerStore(CacheInvalidationWorkerStore):
                 "has_auth_chain_index": has_auth_chain_index,
             },
         )
-        # As in store_room: drop any negative entry cached before the room row
-        # existed.
+        # As in upsert_room_on_join: drop any negative entry cached before the
+        # room row existed.
         await self.invalidate_cache_and_stream("get_room_with_stats", (room_id,))
 
 
