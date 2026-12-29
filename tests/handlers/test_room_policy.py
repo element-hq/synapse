@@ -245,7 +245,7 @@ class RoomPolicyTestCase(unittest.FederatingHomeserverTestCase):
             EventTypes.RoomPolicy,
             {
                 "via": (UserID.from_string(self.creator)).domain,
-                "public_key": verify_key_str,
+                "public_keys": {"ed25519": verify_key_str},
             },
             tok=self.creator_token,
             state_key="",
