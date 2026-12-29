@@ -95,9 +95,6 @@ class RoomPolicyHandler:
         if policy_server is None or not isinstance(policy_server, str):
             return None  # no policy server
 
-        if policy_server == self._hs.hostname:
-            return None  # Synapse itself can't be a policy server (currently)
-
         try:
             parse_and_validate_server_name(policy_server)
         except ValueError:
@@ -113,9 +110,6 @@ class RoomPolicyHandler:
 
     async def is_event_allowed(self, event: EventBase) -> bool:
         """Check if the given event is allowed in the room by the policy server.
-
-        Note: This will *always* return True if the room's policy server is Synapse
-        itself. This is because Synapse can't be a policy server (currently).
 
         If no policy server is configured in the room, this returns True. Similarly, if
         the policy server is invalid in any way (not joined, not a server, etc), this

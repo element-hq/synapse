@@ -238,12 +238,16 @@ class RoomPolicyTestCase(unittest.FederatingHomeserverTestCase):
         self.assertEqual(ok, True)
 
     def test_self_policy_event_set(self) -> None:
+        verify_key_str = encode_verify_key_base64(get_verify_key(self.signing_key))
+        self.mock_federation_transport_client.ask_policy_server_to_sign_event.side_effect = (
+            self.policy_server_signs_event
+        )
         self.helper.send_state(
             self.room_id,
             EventTypes.RoomPolicy,
             {
-                # We ignore events when the policy server is ourselves (for now?)
                 "via": (UserID.from_string(self.creator)).domain,
+                "public_key": verify_key_str,
             },
             tok=self.creator_token,
             state_key="",
@@ -251,6 +255,7 @@ class RoomPolicyTestCase(unittest.FederatingHomeserverTestCase):
 
         ok = self.get_success(self.handler.is_event_allowed(self.spammy_event))
         self.assertEqual(ok, True)
+        self.mock_federation_transport_client.ask_policy_server_to_sign_event.assert_called_once()
 
     def test_invalid_server_policy_event_set(self) -> None:
         self.helper.send_state(
