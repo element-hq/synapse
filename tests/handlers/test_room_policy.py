@@ -239,9 +239,7 @@ class RoomPolicyTestCase(unittest.FederatingHomeserverTestCase):
 
     def test_self_policy_event_set(self) -> None:
         verify_key_str = encode_verify_key_base64(get_verify_key(self.signing_key))
-        self.mock_federation_transport_client.ask_policy_server_to_sign_event.side_effect = (
-            self.policy_server_signs_event
-        )
+        self.mock_federation_transport_client.ask_policy_server_to_sign_event.side_effect = self.policy_server_signs_event
         self.helper.send_state(
             self.room_id,
             EventTypes.RoomPolicy,
