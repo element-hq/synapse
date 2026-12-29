@@ -1,0 +1,34 @@
+# PyO3 raises TypeError when the key passed to `__contains__`, `__getitem__` or
+# `__delitem__` does not convert to the parameter's type, where a dict returns
+# False or raises KeyError. See https://github.com/element-hq/synapse/issues/19664.
+id: pyo3-dunder-key-not-pyany
+language: rust
+severity: warning
+message: >-
+  `$NAME` takes its key as `$TYPE`, so PyO3 raises TypeError for a key of
+  another type, where a dict returns False or raises KeyError. Take the key as
+  `&Bound<'_, PyAny>` and convert it in the body.
+note: See https://github.com/element-hq/synapse/issues/19664.
+rule:
+  # Every typed parameter of the three methods. A `self`, `&self` or
+  # `&mut self` receiver is a `self_parameter`, so it never matches.
+  kind: parameter
+  has:
+    field: type
+    pattern: $TYPE
+  inside:
+    kind: parameters
+    inside:
+      kind: function_item
+      has:
+        field: name
+        pattern: $NAME
+constraints:
+  NAME:
+    regex: ^__(contains|getitem|delitem)__$
+  # Flag every type except: an any-object key (`Bound`, `Borrowed` or `Py` of
+  # `PyAny`, or `PyObject`, each with or without a path), the `py: Python<'_>`
+  # token, and a typed receiver such as `slf: PyRef<'_, Self>`.
+  TYPE:
+    not:
+      regex: (?s)^(&?\s*(?:\w+::)*(?:Bound|Borrowed)\s*<.*\bPyAny\s*>|&?\s*(?:\w+::)*Py\s*<\s*(?:\w+::)*PyAny\s*>|&?\s*(?:\w+::)*PyObject|(?:\w+::)*Python\s*<.*>|.*\bSelf\s*>)$

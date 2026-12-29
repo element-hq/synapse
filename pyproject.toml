@@ -279,6 +279,9 @@ generate-setup-file = true
 dev = [
     "ruff==0.14.6",
 
+    # Lints Rust code with the rules in `.config/ast-grep/`.
+    "ast-grep-cli>=0.51.3",
+
     # Typechecking
     "mypy",
     "mypy-zope",
