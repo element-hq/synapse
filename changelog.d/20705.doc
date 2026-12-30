@@ -1,0 +1,1 @@
+Clarify that `total` in the List Accounts API counts all users matching the filters before pagination. Contributed by @Ilia-Shakeri.
