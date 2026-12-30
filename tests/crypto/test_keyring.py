@@ -19,9 +19,8 @@
 #
 #
 import time
-from unittest.mock import AsyncMock
 from typing import Any, cast
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import attr
 import canonicaljson
