@@ -19,6 +19,7 @@
 #
 #
 import time
+from unittest.mock import AsyncMock
 from typing import Any, cast
 from unittest.mock import Mock, patch
 
@@ -237,6 +238,59 @@ class KeyringTestCase(unittest.HomeserverTestCase):
         d = kr.verify_json_for_server("server9", json1, 500)
         # self.assertFalse(d.called)
         self.get_success(d)
+
+    def test_verify_event_for_server_ignores_policy_server_key(self) -> None:
+        """`ed25519:policy_server` signatures should be ignored by
+        `verify_event_for_server` to avoid uncached key fetches over federation.
+        """
+        key1 = signedjson.key.generate_signing_key("1")
+        policy_key = signedjson.key.generate_signing_key("policy_server")
+
+        mock_fetcher = AsyncMock()
+        mock_fetcher.get_keys.return_value = {
+            get_key_id(key1): FetchKeyResult(
+                verify_key=get_verify_key(key1), valid_until_ts=1000
+            )
+        }
+        kr = keyring.Keyring(self.hs, test_only_key_fetchers=[mock_fetcher])
+
+        class FakeEvent:
+            signatures: dict[str, dict[str, str]] = {}
+
+            def get_pdu_json(self) -> JsonDict:
+                return {"signatures": self.signatures}
+
+        # Event signed with both a normal server key and ed25519:policy_server
+        event = FakeEvent()
+        event_json: JsonDict = {}
+        signedjson.sign.sign_json(event_json, "server9", key1)
+        signedjson.sign.sign_json(event_json, "server9", policy_key)
+        event.signatures = event_json["signatures"]
+
+        self.get_success(
+            kr.verify_event_for_server("server9", event, 500)  # type: ignore[arg-type]
+        )
+        # Ensure we only requested the normal signing key, not ed25519:policy_server
+        mock_fetcher.get_keys.assert_called_once_with(
+            "server9", [get_key_id(key1)], 500
+        )
+
+        # Event signed only with ed25519:policy_server should be rejected
+        mock_fetcher.get_keys.reset_mock()
+        policy_only_event = FakeEvent()
+        policy_only_json: JsonDict = {}
+        signedjson.sign.sign_json(policy_only_json, "server9", policy_key)
+        policy_only_event.signatures = policy_only_json["signatures"]
+
+        self.get_failure(
+            kr.verify_event_for_server(
+                "server9",
+                policy_only_event,
+                500,  # type: ignore[arg-type]
+            ),
+            SynapseError,
+        )
+        mock_fetcher.get_keys.assert_not_called()
 
     def _store_key_from_notary(
         self,

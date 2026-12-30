@@ -310,13 +310,20 @@ class Keyring:
         event: EventBase,
         validity_time: int,
     ) -> None:
-        await self.process_request(
-            VerifyJsonRequest.from_event(
-                server_name,
-                event,
-                validity_time,
-            )
+        verify_request = VerifyJsonRequest.from_event(
+            server_name,
+            event,
+            validity_time,
         )
+        # Policy server signatures are verified separately against the key in
+        # `m.room.policy`, and `ed25519:policy_server` is not served over
+        # `/_matrix/key/v2/*`. Ignore it here to avoid repeated uncached key fetches.
+        verify_request.key_ids = [
+            key_id
+            for key_id in verify_request.key_ids
+            if key_id != "ed25519:policy_server"
+        ]
+        await self.process_request(verify_request)
 
     async def process_request(self, verify_request: VerifyJsonRequest) -> None:
         """Processes the `VerifyJsonRequest`. Raises if the object is not signed
