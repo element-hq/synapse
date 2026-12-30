@@ -284,8 +284,8 @@ class KeyringTestCase(unittest.HomeserverTestCase):
         self.get_failure(
             kr.verify_event_for_server(
                 "server9",
-                policy_only_event,
-                500,  # type: ignore[arg-type]
+                policy_only_event,  # type: ignore[arg-type]
+                500,
             ),
             SynapseError,
         )
