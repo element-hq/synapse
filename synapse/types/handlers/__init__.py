@@ -19,9 +19,10 @@
 #
 
 
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from synapse.api.constants import EventTypes
+from synapse.types import JsonDict
 
 # Sliding Sync: The event types that clients should consider as new activity and affect
 # the `bump_stamp`
@@ -56,6 +57,10 @@ class ShutdownRoomParams(TypedDict):
             convey why the original room was shut down.
             Defaults to `Sharing illegal content on this server is not
             permitted and rooms in violation will be blocked.`
+        new_room_message_content:
+            A dict containing the full content of the first message to send in
+            the new room. If given, it takes precedence over `message`, which
+            allows sending formatted (HTML) messages. Not set by the v1 API.
         block:
             If set to `true`, this room will be added to a blocking list,
             preventing future attempts to join the room. Defaults to `false`.
@@ -70,6 +75,7 @@ class ShutdownRoomParams(TypedDict):
     new_room_user_id: str | None
     new_room_name: str | None
     message: str | None
+    new_room_message_content: NotRequired[JsonDict | None]
     block: bool
     purge: bool
     force_purge: bool
