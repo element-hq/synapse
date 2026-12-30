@@ -266,9 +266,10 @@ class KeyringTestCase(unittest.HomeserverTestCase):
         signedjson.sign.sign_json(event_json, "server9", policy_key)
         event.signatures = event_json["signatures"]
 
-        self.get_success(
-            kr.verify_event_for_server("server9", event, 500)  # type: ignore[arg-type]
-        )
+        with patch("synapse.crypto.keyring.redact_event", side_effect=lambda e: e):
+            self.get_success(
+                kr.verify_event_for_server("server9", event, 500)  # type: ignore[arg-type]
+            )
         # Ensure we only requested the normal signing key, not ed25519:policy_server
         mock_fetcher.get_keys.assert_called_once_with(
             "server9", [get_key_id(key1)], 500
