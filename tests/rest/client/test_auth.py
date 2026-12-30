@@ -1621,6 +1621,17 @@ class OidcBackchannelLogoutTests(unittest.HomeserverTestCase):
         with self.assertRaises(SynapseError):
             self.hs.get_sso_handler().get_mapping_session(user_mapping_session_id)
 
+    @override_config(
+        {
+            "oidc_providers": [
+                oidc_config(
+                    id="oidc",
+                    with_localpart_template=False,
+                    backchannel_logout_enabled=True,
+                )
+            ]
+        }
+    )
     def test_sub_only_logout_during_mapping(self) -> None:
         """
         It should stop an ongoing user mapping session when receiving a sub-only logout token

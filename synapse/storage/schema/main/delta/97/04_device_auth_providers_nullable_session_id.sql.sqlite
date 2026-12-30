@@ -10,8 +10,7 @@ INSERT INTO device_auth_providers_new (
     user_id, device_id, auth_provider_id, auth_provider_session_id
 )
 SELECT
-    user_id, device_id, auth_provider_id,
-    NULLIF(auth_provider_session_id, '')
+    user_id, device_id, auth_provider_id, auth_provider_session_id
 FROM device_auth_providers;
 
 DROP TABLE device_auth_providers;
