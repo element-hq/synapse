@@ -211,10 +211,17 @@ class MediaStorage:
 
         Actually yields a 2-tuple (file, media_filepath,), where file is a file
         like object that can be written to and media_filepath is the absolute path
-        of the file on disk.
+        the file will be stored at on disk.
 
-        media_filepath can be used to read the contents from after upload, e.g. to
-        generate thumbnails.
+        When there is a local media store, the file is written to a temporary
+        file next to `media_filepath`, and only moved to `media_filepath` once the
+        caller has finished writing it and it has passed the spam checker. That
+        way concurrent writers of the same file (e.g. two requests generating the
+        same thumbnail) never expose a partially written file to readers.
+
+        media_filepath can be used to read the contents from after the context
+        manager exits, e.g. to generate thumbnails. It must not be read from
+        before then, as it may not exist yet (or still hold an older version).
 
         Args:
             file_info: Info about the file to store
@@ -228,6 +235,9 @@ class MediaStorage:
         path = self._file_info_to_path(file_info)
         is_temp_file = False
         media_filepath: str | None = None
+        # The file actually written into, when it differs from `media_filepath`
+        # (i.e. it is moved into place once complete).
+        partial_filepath: str | None = None
 
         # The caller writes into the file while we are suspended at `yield`, so
         # that must happen inside the `try` to clean up the file if they raise.
@@ -236,8 +246,14 @@ class MediaStorage:
                 media_filepath = os.path.join(self.local_media_directory, path)  # type: ignore[arg-type]
                 os.makedirs(os.path.dirname(media_filepath), exist_ok=True)
 
+                # A unique name, so that concurrent writers don't write into the
+                # same file. It is in the same directory as `media_filepath` so
+                # that it is on the same filesystem, which makes `os.replace`
+                # below atomic.
+                partial_filepath = f"{media_filepath}.{uuid4().hex}.partial"
+
                 with start_active_span("writing to main media repo"):
-                    with open(media_filepath, "wb") as f:
+                    with open(partial_filepath, "wb") as f:
                         yield f, media_filepath
             else:
                 # No local provider, write to temp file
@@ -250,7 +266,10 @@ class MediaStorage:
             with start_active_span("spam checking and writing to storage providers"):
                 spam_check = (
                     await self._spam_checker_module_callbacks.check_media_file_for_spam(
-                        ReadableFileWrapper(self.clock, media_filepath), file_info
+                        ReadableFileWrapper(
+                            self.clock, partial_filepath or media_filepath
+                        ),
+                        file_info,
                     )
                 )
                 if spam_check != self._spam_checker_module_callbacks.NOT_SPAM:
@@ -261,6 +280,13 @@ class MediaStorage:
                     # We currently ignore any additional field returned by
                     # the spam-check API.
                     raise SpamMediaException(errcode=spam_check[0])
+
+                if partial_filepath is not None:
+                    # Atomically move the complete file into place. This must
+                    # happen before storing to the storage providers, as they
+                    # copy the file from the local media store.
+                    os.replace(partial_filepath, media_filepath)
+                    partial_filepath = None
 
                 for provider in self.storage_providers:
                     with start_active_span(str(provider)):
@@ -274,9 +300,13 @@ class MediaStorage:
                         pass
 
         except Exception as e:
-            if media_filepath is not None:
+            # If the file wasn't moved into place yet, only remove our own
+            # partial file: `media_filepath` may hold a complete copy written by
+            # someone else.
+            filepath_to_remove = partial_filepath or media_filepath
+            if filepath_to_remove is not None:
                 try:
-                    os.remove(media_filepath)
+                    os.remove(filepath_to_remove)
                 except Exception:
                     pass
 

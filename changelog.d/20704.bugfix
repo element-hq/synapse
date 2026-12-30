@@ -1,0 +1,1 @@
+Fix a bug where concurrent writes of the same media file could corrupt it, and partial file could be served. Contributed by @famedly @itsoyou.
