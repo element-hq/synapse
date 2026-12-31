@@ -1,0 +1,1 @@
+Better support for third party modules when sending events in batches internally.

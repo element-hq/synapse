@@ -590,6 +590,7 @@ class EventCreationHandler:
         state_map: StateMap[str] | None = None,
         for_batch: bool = False,
         current_state_group: int | None = None,
+        batched_events: Mapping[str, EventBase] | None = None,
         prev_state_events: StrCollection | None = None,
         delay_id: str | None = None,
     ) -> tuple[EventBase, UnpersistedEventContextBase]:
@@ -644,6 +645,10 @@ class EventCreationHandler:
             for_batch: whether the event is being created for batch persisting to the db
 
             current_state_group: the current state group, used only for creating events for
+                batch persisting
+
+            batched_events: the events created so far for the same batch, by event ID.
+                They are not in the database yet. Used only for creating events for
                 batch persisting
 
             prev_state_events:
@@ -757,6 +762,7 @@ class EventCreationHandler:
             state_map=state_map,
             for_batch=for_batch,
             current_state_group=current_state_group,
+            batched_events=batched_events,
             prev_state_events=prev_state_events,
         )
 
@@ -1256,6 +1262,7 @@ class EventCreationHandler:
         state_map: StateMap[str] | None = None,
         for_batch: bool = False,
         current_state_group: int | None = None,
+        batched_events: Mapping[str, EventBase] | None = None,
         prev_state_events: StrCollection | None = None,
     ) -> tuple[EventBase, UnpersistedEventContextBase]:
         """Create a new event for a local client. If bool for_batch is true, will
@@ -1296,6 +1303,10 @@ class EventCreationHandler:
             for_batch: whether the event is being created for batch persisting to the db
 
             current_state_group: the current state group, used only for creating events for
+                batch persisting
+
+            batched_events: the events created so far for the same batch, by event ID.
+                They are not in the database yet. Used only for creating events for
                 batch persisting
 
             prev_state_events:
@@ -1432,7 +1443,7 @@ class EventCreationHandler:
             )
 
         res, new_content = await self._third_party_event_rules.check_event_allowed(
-            event, context
+            event, context, batched_events
         )
         if res is False:
             logger.info(
@@ -1446,7 +1457,12 @@ class EventCreationHandler:
             # the third-party rules want to replace the event. We'll need to build a new
             # event.
             event, context = await self._rebuild_event_after_third_party_rules(
-                new_content, event
+                new_content,
+                event,
+                context,
+                for_batch=for_batch,
+                state_map=state_map,
+                current_state_group=current_state_group,
             )
 
         self.validator.validate_new(event, self.config)
@@ -2440,7 +2456,13 @@ class EventCreationHandler:
             del self._rooms_to_exclude_from_dummy_event_insertion[room_id]
 
     async def _rebuild_event_after_third_party_rules(
-        self, third_party_result: dict, original_event: EventBase
+        self,
+        third_party_result: dict,
+        original_event: EventBase,
+        original_context: UnpersistedEventContextBase,
+        for_batch: bool = False,
+        state_map: StateMap[str] | None = None,
+        current_state_group: int | None = None,
     ) -> tuple[EventBase, UnpersistedEventContextBase]:
         # the third_party_event_rules want to replace the event.
         # we do some basic checks, and then return the replacement event.
@@ -2491,37 +2513,81 @@ class EventCreationHandler:
         for k, v in original_event.internal_metadata.get_dict().items():
             setattr(builder.internal_metadata, k, v)
 
-        # Creation events using msc4242 and msc4291 rooms will not have a room_id, and
-        # will also not have prev_events nor prev_state_events(below).
-        prev_event_ids = []
-        if builder.room_id is not None and not (
-            builder.type == EventTypes.Create
-            and original_event.room_version.msc4291_room_ids_as_hashes
-        ):
-            prev_event_ids = await self.store.get_prev_events_for_room(builder.room_id)
-
-        prev_state_events: list[str] | None = (
-            [] if original_event.room_version.msc4242_state_dags else None
-        )
-        if (
-            original_event.room_version.msc4242_state_dags
-            and builder.type != EventTypes.Create
-            and builder.room_id is not None
-        ):
-            # modules can send new state events, so we re-calculate the auth events just
-            # in case.
-            prev_state_events = list(
-                await self.store.get_state_dag_extremities(builder.room_id)
+        # Determine the previous events, previous state events, auth events, and
+        # depth for the new event. This handle the case where the module sent an
+        # event during the handling of the given event.
+        #
+        # For events being sent as part of a batch, we cannot recalculate the
+        # previous events and state, as the batched events aren't yet persisted.
+        # This isn't ideal, as this causes the room to fork, but is the best we
+        # can do without major changes.
+        prev_event_ids: list[str]
+        prev_state_events: list[str] | None
+        auth_event_ids: list[str] | None
+        depth: int | None
+        if for_batch:
+            # The events before this one in the batch are not in the database yet, so
+            # the room's forward extremities and state there are out of date. Build the
+            # replacement on the same prev events and state as the original event.
+            assert state_map is not None
+            prev_event_ids = list(original_event.prev_event_ids())
+            prev_state_events = (
+                list(original_event.prev_state_events)
+                if supports_msc4242_state_dag(original_event)
+                else None
             )
+            auth_event_ids = self._event_auth_handler.compute_auth_events(
+                builder, state_map
+            )
+            depth = original_event.depth
+        else:
+            # Creation events using msc4242 and msc4291 rooms will not have a room_id,
+            # and will also not have prev_events nor prev_state_events(below).
+            prev_event_ids = []
+            if builder.room_id is not None and not (
+                builder.type == EventTypes.Create
+                and original_event.room_version.msc4291_room_ids_as_hashes
+            ):
+                prev_event_ids = await self.store.get_prev_events_for_room(
+                    builder.room_id
+                )
+
+            prev_state_events = (
+                [] if original_event.room_version.msc4242_state_dags else None
+            )
+            if (
+                original_event.room_version.msc4242_state_dags
+                and builder.type != EventTypes.Create
+                and builder.room_id is not None
+            ):
+                # modules can send new state events, so we re-calculate the auth events
+                # just in case.
+                prev_state_events = list(
+                    await self.store.get_state_dag_extremities(builder.room_id)
+                )
+
+            # `build` calculates the auth events and depth from the prev events.
+            auth_event_ids = None
+            depth = None
 
         event = await builder.build(
             prev_event_ids=prev_event_ids,
-            auth_event_ids=None,
+            auth_event_ids=auth_event_ids,
+            depth=depth,
             prev_state_events=prev_state_events,
         )
 
         # we rebuild the event context, to be on the safe side. If nothing else,
         # delta_ids might need an update.
-        context = await self.state.calculate_context_info(event)
+        if for_batch:
+            context = await self.state.calculate_context_info(
+                event,
+                state_ids_before_event=state_map,
+                partial_state=False,
+                state_group_before_event=current_state_group,
+            )
+        else:
+            context = await self.state.calculate_context_info(event)
+        context.app_service = original_context.app_service
 
         return event, context

@@ -1560,6 +1560,9 @@ class RoomCreationHandler:
         # created (but not persisted to the db) to determine state for future created events
         # (as this info can't be pulled from the db)
         state_map: MutableStateMap[str] = {}
+        # The events created so far, by event ID. They may not be in the database
+        # yet when a later event is created.
+        created_events: dict[str, EventBase] = {}
 
         async def create_event(
             etype: str,
@@ -1602,11 +1605,13 @@ class RoomCreationHandler:
                 # state_map since it is modified below.
                 state_map=dict(state_map),
                 for_batch=for_batch,
+                batched_events=created_events,
             )
 
             depth += 1
             prev_event = [new_event.event_id]
             state_map[(new_event.type, new_event.state_key)] = new_event.event_id
+            created_events[new_event.event_id] = new_event
             if room_version.msc4242_state_dags and event_exists_in_state_dag(new_event):
                 prev_state_events = [new_event.event_id]
             return new_event, new_unpersisted_context
