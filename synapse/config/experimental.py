@@ -445,3 +445,6 @@ class ExperimentalConfig(Config):
         # MSC4536: Additional endpoints for fetching user profiles
         # Tracked in: https://github.com/element-hq/synapse/issues/20471
         self.msc4536_enabled: bool = experimental.get("msc4536_enabled", False)
+
+        # MSC4587: Relaxing requirements for reauthentication on cross-signing-key upload
+        self.msc4587_enabled: bool = experimental.get("msc4587_enabled", False)
