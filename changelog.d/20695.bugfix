@@ -1,0 +1,1 @@
+Fix MatrixRTC `get_token` requests being rejected with a 403 shortly after joining a remote room.
