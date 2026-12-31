@@ -262,8 +262,7 @@ class KeyringTestCase(unittest.HomeserverTestCase):
             event.signatures.update(compute_event_signature(event, "server9", key))
         self.assertEqual(len(event.signatures["server9"]), 2)
 
-        with patch("synapse.crypto.keyring.redact_event", side_effect=lambda e: e):
-            self.get_success(kr.verify_event_for_server("server9", event, 500))
+        self.get_success(kr.verify_event_for_server("server9", event, 500))
 
         # Ensure we only requested the normal signing key, not ed25519:policy_server
         mock_fetcher.get_keys.assert_called_once_with(
