@@ -63,7 +63,6 @@ class RoomPolicyHandler:
         - The policy state event's public keys is missing an `ed25519` key.
         - The via server is not a valid server name.
         - The via server is not in the room.
-        - The via server is Synapse itself.
 
         Args:
             room_id: The room ID to get the policy server for.
@@ -93,9 +92,6 @@ class RoomPolicyHandler:
         if policy_server is None or not isinstance(policy_server, str):
             return None  # no policy server
 
-        if policy_server == self._hs.hostname:
-            return None  # Synapse itself can't be a policy server (currently)
-
         try:
             parse_and_validate_server_name(policy_server)
         except ValueError:
@@ -111,9 +107,6 @@ class RoomPolicyHandler:
 
     async def is_event_allowed(self, event: EventBase) -> bool:
         """Check if the given event is allowed in the room by the policy server.
-
-        Note: This will *always* return True if the room's policy server is Synapse
-        itself. This is because Synapse can't be a policy server (currently).
 
         If no policy server is configured in the room, this returns True. Similarly, if
         the policy server is invalid in any way (not joined, not a server, etc), this
@@ -220,8 +213,7 @@ class RoomPolicyHandler:
             # rather than simply `update` the signatures on the event.
             #
             # This situation can happen if the homeserver and policy server parts are
-            # logically the same server, but run by different software. For example, Synapse
-            # will not ask "itself" for a policy server signature, even if its server name
+            # logically the same server, but run by different software.
             # is the designated policy server, so it could send an event outwards that other
             # servers need to manually fetch signatures for. This is the code that allows
             # those events to continue working (because they're legally sent, even if missing
