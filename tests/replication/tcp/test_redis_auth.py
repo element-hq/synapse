@@ -58,3 +58,24 @@ class RedisUsernameAuthTestCase(BaseMultiWorkerStreamTestCase):
             [(self.USERNAME, self.PASSWORD)] * 4,
         )
         self.assertEqual(len(self._redis_server._subscribers_by_channel[b"test"]), 2)
+
+    def test_worker_retries_redis_dns_with_only_ipv6(self) -> None:
+        """Both the command and subscriber connections retry a failed lookup."""
+        self.reactor.advance(0)
+        self._redis_server.auth_attempts.clear()
+        redis = self.default_config()["redis"]
+        redis["host"] = "redis.test"
+        self.make_worker_hs("synapse.app.generic_worker", extra_config={"redis": redis})
+        self.reactor.advance(0)
+        self.assertEqual(self._redis_server.auth_attempts, [])
+
+        self.reactor.lookups["redis.test"] = "::1"
+        self.reactor.add_tcp_client_callback(
+            "::1", 6379, self.connect_any_redis_attempts
+        )
+        self.reactor.advance(5)
+
+        self.assertEqual(
+            self._redis_server.auth_attempts, [(self.USERNAME, self.PASSWORD)] * 2
+        )
+        self.assertEqual(len(self._redis_server._subscribers_by_channel[b"test"]), 2)

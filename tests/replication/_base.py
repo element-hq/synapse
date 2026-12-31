@@ -21,7 +21,7 @@ import logging
 from collections import defaultdict
 from typing import Any
 
-from twisted.internet.address import IPv4Address
+from twisted.internet.address import IPv4Address, IPv6Address
 from twisted.internet.protocol import Protocol, connectionDone
 from twisted.internet.testing import MemoryReactor
 from twisted.python.failure import Failure
@@ -260,6 +260,8 @@ class BaseMultiWorkerStreamTestCase(unittest.HomeserverTestCase):
         Redis port and accept fake TCP connections.
         """
         base = super().default_config()
+        # The external cache can connect while the homeserver is being built.
+        self.reactor.lookups.setdefault("localhost", "127.0.0.1")
         base["redis"] = {"enabled": True}
         base["instance_map"] = {"main": {"host": "testserv", "port": 8765}}
         return base
@@ -280,7 +282,6 @@ class BaseMultiWorkerStreamTestCase(unittest.HomeserverTestCase):
         self.database_pool = store.db_pool
 
         self.reactor.lookups["testserv"] = "1.2.3.4"
-        self.reactor.lookups["localhost"] = "127.0.0.1"
 
         # A map from a HS instance to the associated HTTP Site to use for
         # handling inbound HTTP requests to that instance.
@@ -288,7 +289,7 @@ class BaseMultiWorkerStreamTestCase(unittest.HomeserverTestCase):
 
         # Handle attempts to connect to fake redis server.
         self.reactor.add_tcp_client_callback(
-            "localhost",
+            self.reactor.lookups["localhost"],
             6379,
             self.connect_any_redis_attempts,
         )
@@ -461,14 +462,15 @@ class BaseMultiWorkerStreamTestCase(unittest.HomeserverTestCase):
         clients = self.reactor.tcpClients
         while clients:
             (host, port, client_factory, _timeout, _bindAddress) = clients.pop(0)
-            self.assertEqual(host, "localhost")
+            self.assertIn(host, (self.reactor.lookups["localhost"], "::1"))
             self.assertEqual(port, 6379)
 
-            client_address = IPv4Address("TCP", "127.0.0.1", 6379)
+            address_type = IPv6Address if ":" in host else IPv4Address
+            client_address = address_type("TCP", host, port)
             client_protocol = client_factory.buildProtocol(client_address)
             assert client_protocol is not None
 
-            server_address = IPv4Address("TCP", host, port)
+            server_address = address_type("TCP", host, port)
             server_protocol = self._redis_server.buildProtocol(server_address)
 
             client_to_server_transport = FakeTransport(
@@ -601,7 +603,9 @@ class FakeRedisPubSubServer:
 
         return len(self._subscribers_by_channel)
 
-    def buildProtocol(self, addr: IPv4Address) -> "FakeRedisPubSubProtocol":
+    def buildProtocol(
+        self, addr: IPv4Address | IPv6Address
+    ) -> "FakeRedisPubSubProtocol":
         return FakeRedisPubSubProtocol(self)
 
 
