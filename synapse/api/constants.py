@@ -544,3 +544,6 @@ class StateDag:
     """
     Max number of prev_state_events allowed on an MSC4242 event as per the MSC.
     """
+
+
+POLICY_SERVER_KEY_ID = "ed25519:policy_server"

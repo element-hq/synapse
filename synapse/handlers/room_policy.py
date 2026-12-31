@@ -21,7 +21,7 @@ import attr
 from signedjson.key import decode_verify_key_bytes
 from unpaddedbase64 import decode_base64
 
-from synapse.api.constants import EventTypes
+from synapse.api.constants import POLICY_SERVER_KEY_ID, EventTypes
 from synapse.api.errors import HttpResponseException, SynapseError
 from synapse.crypto.keyring import VerifyJsonRequest
 from synapse.events import EventBase
@@ -31,8 +31,6 @@ if TYPE_CHECKING:
     from synapse.server import HomeServer
 
 logger = logging.getLogger(__name__)
-
-POLICY_SERVER_KEY_ID = "ed25519:policy_server"
 
 
 @attr.s(slots=True, auto_attribs=True)

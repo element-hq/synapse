@@ -1,1 +1,1 @@
-Ignore `ed25519:policy_server` signatures in `Keyring.verify_event_for_server` to avoid uncached federation key fetches. Contributed by Bharath Krishnamurthy.
+Skip the `ed25519:policy_server` key when verifying events received over federation, to avoid unnecessary key requests. Contributed by Bharath Krishnamurthy.

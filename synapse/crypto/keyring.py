@@ -38,6 +38,7 @@ from unpaddedbase64 import decode_base64
 
 from twisted.internet import defer
 
+from synapse.api.constants import POLICY_SERVER_KEY_ID
 from synapse.api.errors import (
     Codes,
     HttpResponseException,
@@ -318,18 +319,10 @@ class Keyring:
         # Policy server signatures are verified separately against the key in
         # `m.room.policy`, and `ed25519:policy_server` is not served over
         # `/_matrix/key/v2/*`. Ignore it here to avoid repeated uncached key fetches.
-        filtered_key_ids = [
-            key_id
-            for key_id in verify_request.key_ids
-            if key_id != "ed25519:policy_server"
-        ]
-        if len(filtered_key_ids) != len(verify_request.key_ids):
-            verify_request = VerifyJsonRequest(
-                server_name=verify_request.server_name,
-                get_json_object=verify_request.get_json_object,
-                minimum_valid_until_ts=verify_request.minimum_valid_until_ts,
-                key_ids=filtered_key_ids,
-            )
+        verify_request = attr.evolve(
+            verify_request,
+            key_ids=[k for k in verify_request.key_ids if k != POLICY_SERVER_KEY_ID],
+        )
         await self.process_request(verify_request)
 
     async def process_request(self, verify_request: VerifyJsonRequest) -> None:
