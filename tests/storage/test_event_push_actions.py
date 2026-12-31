@@ -370,6 +370,61 @@ class EventPushActionsStoreTestCase(HomeserverTestCase):
         _mark_read(cutoff_event_id)
         _assert_count(0)
 
+    def test_repro_20708_leave_reinvite_rejoin_receipt_on_membership(self) -> None:
+        user_id, token, other_user_id, other_token, room_id = (
+            self._create_users_and_room()
+        )
+
+        # 1. A message arrives before the leave and gets rotated into summary.
+        self.helper.send_event(
+            room_id,
+            type="m.room.message",
+            content={"msgtype": "m.text", "body": "before leave"},
+            tok=other_token,
+        )
+        self.get_success(self.store._rotate_notifs())
+
+        # 2. User P leaves R.
+        self.helper.leave(room_id, user=user_id, tok=token)
+
+        # 3. User S invites P again.
+        self.helper.invite(room_id, src=other_user_id, targ=user_id, tok=other_token)
+
+        # 4. P joins R (newest event is a membership event).
+        join_event_id = self.helper.join(room_id, user=user_id, tok=token)
+        if isinstance(join_event_id, dict):
+            join_event_id = join_event_id["event_id"]
+
+        # 5. P sends m.read receipts (unthreaded and main) on the join event.
+        for tid in (None, "main"):
+            self.get_success(
+                self.store.insert_receipt(
+                    room_id,
+                    "m.read",
+                    user_id=user_id,
+                    event_ids=[join_event_id],
+                    thread_id=tid,
+                    data={},
+                )
+            )
+
+        # 6. Rotate notifications.
+        self.get_success(self.store._rotate_notifs())
+
+        # 7. Check both /sync count and aggregate badge count.
+        sync_counts = self.get_success(
+            self.store.get_unread_event_push_actions_by_room_for_user(room_id, user_id)
+        )
+        badge_counts = self.get_success(
+            self.store.db_pool.runInteraction(
+                "get-aggregate-unread-counts",
+                self.store._get_unread_counts_by_room_for_user_txn,
+                user_id,
+            )
+        )
+        self.assertEqual(sync_counts.main.notify_count, 0)
+        self.assertEqual(badge_counts.get(room_id, 0), 0)
+
     def test_count_aggregation_receipt_before_first_rotation(self) -> None:
         """
         Regression test: reading a highlight before the first rotation must not
