@@ -322,11 +322,18 @@ impl MSC4388RendezvousHandler {
         Ok((200, session.get_response(now)))
     }
 
+    /// Send a payload to a rendezvous session.
+    ///
+    /// `unstable` selects the error code returned on a concurrent write: the
+    /// unstable `IO_ELEMENT_MSC4388_CONCURRENT_WRITE` for requests made to the
+    /// unstable endpoint, or the stable `M_CONCURRENT_WRITE` otherwise.
+    #[pyo3(signature = (id, txn_id, twisted_request, unstable=false))]
     fn handle_put(
         &mut self,
         id: &str,
         txn_id: &str,
         twisted_request: &Bound<'_, PyAny>,
+        unstable: bool,
     ) -> PyResult<(u8, PutResponse)> {
         // The transaction ID is recorded against the session, so we enforce the
         // opaque identifier grammar (including its 255 byte limit) that MSC4388
@@ -373,7 +380,11 @@ impl MSC4388RendezvousHandler {
             Err(ConcurrentWrite) => Err(SynapseError::new(
                 StatusCode::CONFLICT,
                 "sequence_token does not match".to_owned(),
-                "IO_ELEMENT_MSC4388_CONCURRENT_WRITE",
+                if unstable {
+                    "IO_ELEMENT_MSC4388_CONCURRENT_WRITE"
+                } else {
+                    "M_CONCURRENT_WRITE"
+                },
                 None,
                 None,
             )),

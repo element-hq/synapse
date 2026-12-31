@@ -81,10 +81,13 @@ class MSC4108RendezvousServlet(RestServlet):
         self._handler.handle_post(request)
 
 
-class MSC4388CreateRendezvousServlet(RestServlet):
-    PATTERNS = client_patterns(
-        "/io.element.msc4388/rendezvous$", releases=[], v1=False, unstable=True
-    )
+class CreateRendezvousServlet(RestServlet):
+    """Discover whether a rendezvous session can be created, and create one, as
+    per MSC4388.
+    """
+
+    PATTERNS = client_patterns("/rendezvous$", releases=("v1",), unstable=False)
+    CATEGORY = "Client API requests"
 
     def __init__(
         self,
@@ -95,14 +98,13 @@ class MSC4388CreateRendezvousServlet(RestServlet):
         super().__init__()
         self._handler = hs.get_msc4388_rendezvous_handler()
         self.auth = hs.get_auth()
-        self.require_authentication = (
-            hs.config.experimental.msc4388_requires_authentication
-        )
+        self.require_authentication = hs.config.rendezvous.requires_authentication
         self._create_ratelimiter = create_ratelimiter
         self._requests_ratelimiter = requests_ratelimiter
 
     async def _get_requester(self, request: SynapseRequest) -> Requester | None:
-        """Get the requester, or None if no access token was supplied.
+        """Get the requester, or None if the request is to be treated as
+        unauthenticated: no access token was supplied, or it is that of a guest.
 
         An access token which is supplied must be valid, even if authentication
         is not required: the MSC requires that an invalid or expired token gets
@@ -110,9 +112,17 @@ class MSC4388CreateRendezvousServlet(RestServlet):
         unauthenticated, so that the client can tell that its token needs
         refreshing rather than that server policy does not permit it to create
         a session.
+
+        Anyone can become a guest, so a guest is treated in the same way as a
+        requester without an access token: they can only create a session if
+        authentication is not required, and are subject to the limits on
+        unauthenticated sessions.
         """
         # This will raise if the token is invalid or needs a refresh
-        return await self.auth.get_optional_user_by_req(request)
+        requester = await self.auth.get_optional_user_by_req(request, allow_guest=True)
+        if requester is not None and requester.is_guest:
+            return None
+        return requester
 
     def _can_create(self, requester: Requester | None) -> bool:
         """Whether server policy permits the requester to create a session."""
@@ -149,13 +159,13 @@ class MSC4388CreateRendezvousServlet(RestServlet):
         return self._handler.handle_post(request, requester is not None)
 
 
-class MSC4388UpdateRendezvousServlet(RestServlet):
+class RendezvousSessionServlet(RestServlet):
+    """Receive a payload from, or cancel, a rendezvous session, as per MSC4388."""
+
     PATTERNS = client_patterns(
-        "/io.element.msc4388/rendezvous/(?P<rendezvous_id>[^/]+)$",
-        releases=[],
-        v1=False,
-        unstable=True,
+        "/rendezvous/(?P<rendezvous_id>[^/]+)$", releases=("v1",), unstable=False
     )
+    CATEGORY = "Client API requests"
 
     def __init__(self, hs: "HomeServer", requests_ratelimiter: Ratelimiter) -> None:
         super().__init__()
@@ -179,8 +189,8 @@ class MSC4388UpdateRendezvousServlet(RestServlet):
         return self._handler.handle_delete(rendezvous_id)
 
 
-class MSC4388SendRendezvousServlet(RestServlet):
-    """Send a payload to a rendezvous session.
+class SendRendezvousServlet(RestServlet):
+    """Send a payload to a rendezvous session, as per MSC4388.
 
     The transaction ID in the path is used by the server to make retries of a
     send idempotent: repeating a request with the same transaction ID returns
@@ -188,11 +198,15 @@ class MSC4388SendRendezvousServlet(RestServlet):
     """
 
     PATTERNS = client_patterns(
-        "/io.element.msc4388/rendezvous/(?P<rendezvous_id>[^/]+)/(?P<txn_id>[^/]+)$",
-        releases=[],
-        v1=False,
-        unstable=True,
+        "/rendezvous/(?P<rendezvous_id>[^/]+)/(?P<txn_id>[^/]+)$",
+        releases=("v1",),
+        unstable=False,
     )
+    CATEGORY = "Client API requests"
+
+    # Whether this servlet serves the unstable endpoint, which returns the
+    # unstable error code for a concurrent write.
+    UNSTABLE = False
 
     def __init__(self, hs: "HomeServer", requests_ratelimiter: Ratelimiter) -> None:
         super().__init__()
@@ -205,7 +219,41 @@ class MSC4388SendRendezvousServlet(RestServlet):
         await self._requests_ratelimiter.ratelimit(
             None, request.getClientAddress().host
         )
-        return self._handler.handle_put(rendezvous_id, txn_id, request)
+        return self._handler.handle_put(
+            rendezvous_id, txn_id, request, unstable=self.UNSTABLE
+        )
+
+
+# The unstable endpoints from MSC4388 are retained for backwards compatibility
+# with clients that don't yet support the stable endpoints. They share sessions
+# with the stable endpoints, so that a client using either can sign in with a
+# client using the other.
+#
+# TODO: Remove these once enough of the client ecosystem supports the stable
+# endpoints. See https://github.com/element-hq/synapse/issues/19433
+
+
+class UnstableCreateRendezvousServlet(CreateRendezvousServlet):
+    PATTERNS = client_patterns(
+        "/io.element.msc4388/rendezvous$", releases=(), unstable=True
+    )
+
+
+class UnstableRendezvousSessionServlet(RendezvousSessionServlet):
+    PATTERNS = client_patterns(
+        "/io.element.msc4388/rendezvous/(?P<rendezvous_id>[^/]+)$",
+        releases=(),
+        unstable=True,
+    )
+
+
+class UnstableSendRendezvousServlet(SendRendezvousServlet):
+    PATTERNS = client_patterns(
+        "/io.element.msc4388/rendezvous/(?P<rendezvous_id>[^/]+)/(?P<txn_id>[^/]+)$",
+        releases=(),
+        unstable=True,
+    )
+    UNSTABLE = True
 
 
 def register_servlets(hs: "HomeServer", http_server: HttpServer) -> None:
@@ -215,21 +263,30 @@ def register_servlets(hs: "HomeServer", http_server: HttpServer) -> None:
     if hs.config.experimental.msc4108_delegation_endpoint is not None:
         MSC4108DelegationRendezvousServlet(hs).register(http_server)
 
-    if hs.config.experimental.msc4388_enabled:
+    if hs.config.rendezvous.enabled:
         # The rendezvous endpoints are ratelimited by client IP address, with
-        # the ratelimiters shared between the servlets.
+        # the ratelimiters shared between the servlets, and between the stable
+        # and unstable endpoints.
         create_ratelimiter = Ratelimiter(
             store=hs.get_datastores().main,
             clock=hs.get_clock(),
-            cfg=hs.config.experimental.msc4388_rc_create,
+            cfg=hs.config.ratelimiting.rc_rendezvous_create,
         )
         requests_ratelimiter = Ratelimiter(
             store=hs.get_datastores().main,
             clock=hs.get_clock(),
-            cfg=hs.config.experimental.msc4388_rc_requests,
+            cfg=hs.config.ratelimiting.rc_rendezvous_requests,
         )
-        MSC4388CreateRendezvousServlet(
-            hs, create_ratelimiter, requests_ratelimiter
-        ).register(http_server)
-        MSC4388UpdateRendezvousServlet(hs, requests_ratelimiter).register(http_server)
-        MSC4388SendRendezvousServlet(hs, requests_ratelimiter).register(http_server)
+        for create_servlet, session_servlet, send_servlet in (
+            (CreateRendezvousServlet, RendezvousSessionServlet, SendRendezvousServlet),
+            (
+                UnstableCreateRendezvousServlet,
+                UnstableRendezvousSessionServlet,
+                UnstableSendRendezvousServlet,
+            ),
+        ):
+            create_servlet(hs, create_ratelimiter, requests_ratelimiter).register(
+                http_server
+            )
+            session_servlet(hs, requests_ratelimiter).register(http_server)
+            send_servlet(hs, requests_ratelimiter).register(http_server)
