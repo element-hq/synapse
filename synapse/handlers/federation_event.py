@@ -2096,12 +2096,9 @@ class FederationEventHandler:
                 unknown = [
                     prev_state_event_id
                     for prev_state_event_id in missing
-                    if groups.get(prev_state_event_id) is None
+                    if prev_state_event_id not in groups
                 ]
                 if unknown:
-                    # `get_state_group_for_events` claims to raise when it can't
-                    # find a state group, but that only covers lookups which reached the
-                    # database :/ cached entries come back as None.
                     # We can't calculate the state at `event` without knowing the state groups
                     # for ALL prev_state_events so bail out if we're missing them.
                     raise RuntimeError(

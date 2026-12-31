@@ -699,17 +699,12 @@ class StateGroupWorkerStore(EventsWorkerStore, SQLBaseStore):
     )
     async def _get_state_group_for_events(
         self, event_ids: Collection[str]
-    ) -> Mapping[str, int]:
+    ) -> Mapping[str, int | None]:
         """Returns mapping event_id -> state_group.
 
-        XXX: the `@cachedList` wrapper swallows RuntimeError and the caller just gets partial results.
-        For the time-being, Callers MUST NOT rely on this to determine missing events,
-        as cached responses return None for the state group instead of raising.
-
-        TODO: audit every caller, as some of them may be relying on the current behaviour.
-
-        Raises:
-             RuntimeError if the state is unknown at any of the given events
+        The state group is None for events that are outliers or unknown. Use
+        `StateStorageController.get_state_group_for_events` instead, which leaves
+        those events out.
         """
         rows = cast(
             list[tuple[str, int]],
@@ -723,11 +718,7 @@ class StateGroupWorkerStore(EventsWorkerStore, SQLBaseStore):
             ),
         )
 
-        res = dict(rows)
-        for e in event_ids:
-            if e not in res:
-                raise RuntimeError("No state group for unknown or outlier event %s" % e)
-        return res
+        return dict(rows)
 
     async def get_referenced_state_groups(
         self, state_groups: Iterable[int]

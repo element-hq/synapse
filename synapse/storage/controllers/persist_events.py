@@ -559,7 +559,9 @@ class EventsPersistenceStorageController:
 
         state_groups = set(
             (
-                await self.main_store._get_state_group_for_events(latest_event_ids)
+                await self._state_controller.get_state_group_for_events(
+                    latest_event_ids, await_full_state=False
+                )
             ).values()
         )
 
@@ -1322,8 +1324,8 @@ class EventsPersistenceStorageController:
 
         if missing_event_ids:
             # Now pull out the state groups for any missing events from DB
-            event_to_groups = await self.main_store._get_state_group_for_events(
-                missing_event_ids
+            event_to_groups = await self._state_controller.get_state_group_for_events(
+                missing_event_ids, await_full_state=False
             )
             event_id_to_state_group.update(event_to_groups)
 

@@ -526,26 +526,28 @@ class StateStorageController:
     ) -> Mapping[str, int]:
         """Returns mapping event_id -> state_group
 
+        Events that we don't have a state group for (ie. they are outliers or
+        unknown) are left out of the result.
+
         Args:
             event_ids: events to get state groups for
             await_full_state: if true, will block if we do not yet have complete
                state at these events.
-
-        Raises:
-            RuntimeError if we don't have a state group for one or more of the events
-               (ie. they are outliers or unknown) AND the lookup reached the database.
-
-               XXX: `_get_state_group_for_events` raises `RuntimeError` for unknown events, but
-               the `@cachedList` wrapper swallows it and the caller just gets partial results.
-               For the time-being, Callers MUST NOT rely on this to determine missing events,
-               as cached responses return None for the state group instead of raising.
-
-               TODO: audit every caller, as some of them may be relying on the current behaviour.
         """
         if await_full_state:
             await self._partial_state_events_tracker.await_full_state(event_ids)
 
-        return await self.stores.main._get_state_group_for_events(event_ids)
+        event_to_groups = await self.stores.main._get_state_group_for_events(event_ids)
+
+        result = {}
+        for event_id, state_group in event_to_groups.items():
+            if state_group is None:
+                # An outlier gets a state group when it is de-outliered, and other
+                # workers do not invalidate their cache entry when that happens.
+                self.stores.main._get_state_group_for_event.invalidate((event_id,))
+            else:
+                result[event_id] = state_group
+        return result
 
     async def store_state_group(
         self,
