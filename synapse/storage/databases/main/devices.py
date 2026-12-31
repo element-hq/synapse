@@ -361,7 +361,7 @@ class DeviceWorkerStore(RoomMemberWorkerStore, EndToEndKeyWorkerStore):
                 if hidden:
                     raise StoreError(400, "The device ID is in use", Codes.FORBIDDEN)
 
-            if auth_provider_id and auth_provider_session_id:
+            if auth_provider_id:
                 await self.db_pool.simple_insert(
                     "device_auth_providers",
                     values={
@@ -561,6 +561,27 @@ class DeviceWorkerStore(RoomMemberWorkerStore, EndToEndKeyWorkerStore):
                 retcols=("user_id", "device_id"),
                 desc="get_devices_by_auth_provider_session_id",
             ),
+        )
+
+    async def get_devices_by_auth_provider_and_user(
+        self, auth_provider_id: str, user_id: str
+    ) -> list[str]:
+        """Retrieve the list of device IDs for a user associated with an SSO IdP.
+
+        Args:
+            auth_provider_id: The SSO IdP ID as defined in the server config
+            user_id: The Matrix user ID whose devices should be retrieved
+        Returns:
+            A list of device IDs associated with the user and provider
+        """
+        return await self.db_pool.simple_select_onecol(
+            table="device_auth_providers",
+            keyvalues={
+                "auth_provider_id": auth_provider_id,
+                "user_id": user_id,
+            },
+            retcol="device_id",
+            desc="get_devices_by_auth_provider_and_user",
         )
 
     @trace

@@ -1,0 +1,1 @@
+Support OIDC Back-Channel Logout tokens containing `sub` without `sid` to log out all user sessions for that provider. Contributed by Bharath Krishnamurthy.

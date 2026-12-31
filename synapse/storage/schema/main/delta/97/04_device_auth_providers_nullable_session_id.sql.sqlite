@@ -1,0 +1,23 @@
+-- Allow auth_provider_session_id to be NULL when an SSO login does not include a sid.
+CREATE TABLE device_auth_providers_new (
+    user_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    auth_provider_id TEXT NOT NULL,
+    auth_provider_session_id TEXT
+);
+
+INSERT INTO device_auth_providers_new (
+    user_id, device_id, auth_provider_id, auth_provider_session_id
+)
+SELECT
+    user_id, device_id, auth_provider_id, auth_provider_session_id
+FROM device_auth_providers;
+
+DROP TABLE device_auth_providers;
+
+CREATE INDEX device_auth_providers_devices
+    ON device_auth_providers_new (user_id, device_id);
+CREATE INDEX device_auth_providers_sessions
+    ON device_auth_providers_new (auth_provider_id, auth_provider_session_id);
+
+ALTER TABLE device_auth_providers_new RENAME TO device_auth_providers;
