@@ -20,6 +20,8 @@
 #
 
 import logging
+from typing import Any
+from unittest import mock
 
 from twisted.internet.testing import MemoryReactor
 
@@ -29,6 +31,7 @@ from synapse.events import EventBase
 from synapse.rest import admin
 from synapse.rest.client import login, room
 from synapse.server import HomeServer
+from synapse.storage.database import LoggingTransaction
 from synapse.types import StateMap
 from synapse.util.clock import Clock
 
@@ -107,6 +110,68 @@ class EventsTestCase(HomeserverTestCase):
             self._store.get_senders_for_event_ids(list(event_ids_to_senders.keys()))
         )
         self.assert_dict(event_ids_to_senders, response)
+
+    def test_get_events_from_db_parses_stored_json_directly(self) -> None:
+        """Events loaded from the database are parsed straight from the stored
+        JSON rather than going through a Python dict and canonical re-encoding.
+        """
+        user_id = self.register_user("user", "rabbit")
+        token = self.login("user", "rabbit")
+        room_id = self.helper.create_room_as(user_id, tok=token)
+        event_id = self.helper.send(room_id, body="Test", tok=token)["event_id"]
+
+        with mock.patch(
+            "synapse.storage.databases.main.events_worker.make_event_from_dict",
+            side_effect=AssertionError("should not be called"),
+        ):
+            result = self.get_success(self._store._get_events_from_db([event_id]))
+
+        self.assertIn(event_id, result)
+        self.assertEqual(result[event_id].event.event_id, event_id)
+
+    def test_fetch_event_rows_msc4293_redaction_lookup(self) -> None:
+        """MSC4293 redaction lookup uses the event row columns, falling back
+        to the event JSON for legacy rows without a sender column.
+        """
+        user_id = self.register_user("user", "rabbit")
+        token = self.login("user", "rabbit")
+        room_id = self.helper.create_room_as(user_id, tok=token)
+        event_id = self.helper.send(room_id, body="Test", tok=token)["event_id"]
+        redaction_event_id = "$redaction:test"
+
+        self.get_success(
+            self._store.db_pool.simple_insert(
+                "room_ban_redactions",
+                {
+                    "room_id": room_id,
+                    "user_id": user_id,
+                    "redacting_event_id": redaction_event_id,
+                    "redact_end_ordering": None,
+                },
+                desc="insert_room_ban_redaction",
+            )
+        )
+
+        def fetch_row(txn: LoggingTransaction) -> Any:
+            return self._store._fetch_event_rows(txn, [event_id])[event_id]
+
+        row = self.get_success(
+            self._store.db_pool.runInteraction("fetch_row", fetch_row)
+        )
+        self.assertEqual(row.unconfirmed_redactions, [redaction_event_id])
+
+        def clear_sender(txn: LoggingTransaction) -> None:
+            txn.execute(
+                "UPDATE events SET sender = NULL WHERE event_id = ?", (event_id,)
+            )
+
+        self.get_success(
+            self._store.db_pool.runInteraction("clear_sender", clear_sender)
+        )
+        row = self.get_success(
+            self._store.db_pool.runInteraction("fetch_row", fetch_row)
+        )
+        self.assertEqual(row.unconfirmed_redactions, [redaction_event_id])
 
 
 class ExtremPruneTestCase(HomeserverTestCase):
