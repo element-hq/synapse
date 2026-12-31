@@ -1,0 +1,1 @@
+Reduce the work done invalidating caches when a user with many forgotten rooms changes membership.

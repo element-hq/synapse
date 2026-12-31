@@ -474,9 +474,6 @@ class CacheInvalidationWorkerStore(SQLBaseStore):
                     room_id,
                 ),
             )
-            self._attempt_to_invalidate_cache(
-                "get_forgotten_rooms_for_user", (state_key,)
-            )
         elif etype == EventTypes.Create:
             self._attempt_to_invalidate_cache("get_room_type", (room_id,))
         elif etype == EventTypes.RoomEncryption:
@@ -546,7 +543,6 @@ class CacheInvalidationWorkerStore(SQLBaseStore):
             "get_sliding_sync_rooms_for_user_from_membership_snapshots", None
         )
         self._attempt_to_invalidate_cache("did_forget", None)
-        self._attempt_to_invalidate_cache("get_forgotten_rooms_for_user", None)
         self._attempt_to_invalidate_cache("get_references_for_event", None)
         self._attempt_to_invalidate_cache("get_thread_summary", None)
         self._attempt_to_invalidate_cache("get_thread_participated", None)
@@ -607,7 +603,6 @@ class CacheInvalidationWorkerStore(SQLBaseStore):
             "get_sliding_sync_rooms_for_user_from_membership_snapshots", None
         )
         self._attempt_to_invalidate_cache("did_forget", None)
-        self._attempt_to_invalidate_cache("get_forgotten_rooms_for_user", None)
         self._attempt_to_invalidate_cache("_get_membership_from_event_id", None)
         self._attempt_to_invalidate_cache("get_room_version_id", (room_id,))
         self._attempt_to_invalidate_cache("get_room_type", (room_id,))

@@ -3689,16 +3689,24 @@ class RoomForgottenTestCase(unittest.HomeserverTestCase):
         room_id = self.helper.create_room_as(user2_id, tok=user2_tok, is_public=True)
         self.helper.join(room_id, user1_id, tok=user1_tok)
 
-        # User1 is banned and forgets the room
+        def left_or_banned_room_ids() -> set[str]:
+            rooms = self.get_success(
+                self.store.get_rooms_for_local_user_where_membership_is(
+                    user1_id, [Membership.LEAVE, Membership.BAN]
+                )
+            )
+            return {room.room_id for room in rooms}
+
+        # User1 is banned. The lookup also fills the cache, so the next check
+        # shows that forgetting the room invalidates it.
         self.helper.ban(room_id, src=user2_id, targ=user1_id, tok=user2_tok)
+        self.assertIncludes(left_or_banned_room_ids(), {room_id}, exact=True)
+
         # User1 forgets the room
         self.get_success(self.store.forget(user1_id, room_id))
 
-        # The room should show up as forgotten
-        forgotten_room_ids = self.get_success(
-            self.store.get_forgotten_rooms_for_user(user1_id)
-        )
-        self.assertIncludes(forgotten_room_ids, {room_id}, exact=True)
+        # The room should be left out as forgotten
+        self.assertIncludes(left_or_banned_room_ids(), set(), exact=True)
 
         # Unban user1
         self.helper.change_membership(
@@ -3715,10 +3723,7 @@ class RoomForgottenTestCase(unittest.HomeserverTestCase):
         # room forgotten status should only be reset when the user decides to join again
         # (or is invited/knocks). This way the room remains forgotten for any ban/leave
         # transitions.
-        forgotten_room_ids = self.get_success(
-            self.store.get_forgotten_rooms_for_user(user1_id)
-        )
-        self.assertIncludes(forgotten_room_ids, set(), exact=True)
+        self.assertIncludes(left_or_banned_room_ids(), {room_id}, exact=True)
 
 
 class LabelsTestCase(unittest.HomeserverTestCase):

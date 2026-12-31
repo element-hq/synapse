@@ -500,18 +500,10 @@ class RoomMemberWorkerStore(EventsWorkerStore, CacheInvalidationWorkerStore):
             on_invalidate=on_invalidate,
         )
 
-        # Now we filter out forgotten and excluded rooms
-        rooms_to_exclude: AbstractSet[str] = set()
+        if not excluded_rooms:
+            return list(rooms)
 
-        # Users can't forget joined/invited rooms, so we skip the check for such look ups.
-        if any(m not in (Membership.JOIN, Membership.INVITE) for m in membership_list):
-            rooms_to_exclude = await self.get_forgotten_rooms_for_user(user_id)
-
-        if excluded_rooms is not None:
-            # Take a copy to avoid mutating the in-cache set
-            rooms_to_exclude = set(rooms_to_exclude)
-            rooms_to_exclude.update(excluded_rooms)
-
+        rooms_to_exclude = set(excluded_rooms)
         return [room for room in rooms if room.room_id not in rooms_to_exclude]
 
     @cached(max_entries=1000, tree=True)
@@ -541,6 +533,9 @@ class RoomMemberWorkerStore(EventsWorkerStore, CacheInvalidationWorkerStore):
         """Get all the rooms for this *local* user where the membership for this user
         matches one in the membership list.
 
+        Rooms the user has forgotten are left out. A room counts as forgotten when
+        the user's current membership event in it has `forgotten` set.
+
         Args:
             user_id: The user ID.
             membership_list: A list of synapse.api.constants.Membership
@@ -560,15 +555,28 @@ class RoomMemberWorkerStore(EventsWorkerStore, CacheInvalidationWorkerStore):
             self.database_engine, "c.membership", membership_list
         )
 
-        sql = """
-            SELECT room_id, e.sender, c.membership, event_id, e.instance_name, e.stream_ordering, r.room_version
+        # Users can't forget rooms they are joined or invited to, so only look up
+        # the `forgotten` flag when the list holds another membership, and ignore
+        # it on join and invite rows. A state reset can make an old join current
+        # again after the user forgot the room, and that row keeps its flag.
+        forgotten_join = ""
+        if any(m not in (Membership.JOIN, Membership.INVITE) for m in membership_list):
+            forgotten_join = """
+                INNER JOIN room_memberships AS m USING (event_id)
+            """
+            clause += " AND (c.membership IN (?, ?) OR m.forgotten = 0)"
+            args.extend((Membership.JOIN, Membership.INVITE))
+
+        sql = f"""
+            SELECT c.room_id, e.sender, c.membership, c.event_id, e.instance_name, e.stream_ordering, r.room_version
             FROM local_current_membership AS c
             INNER JOIN events AS e USING (room_id, event_id)
             INNER JOIN rooms AS r USING (room_id)
+            {forgotten_join}
             WHERE
-                user_id = ?
-                AND %s
-        """ % (clause,)
+                c.user_id = ?
+                AND {clause}
+        """
 
         txn.execute(sql, (user_id, *args))
         results = [
@@ -1393,44 +1401,6 @@ class RoomMemberWorkerStore(EventsWorkerStore, CacheInvalidationWorkerStore):
         count = await self.db_pool.runInteraction("did_forget_membership", f)
         return count == 0
 
-    @cached()
-    async def get_forgotten_rooms_for_user(self, user_id: str) -> AbstractSet[str]:
-        """Gets all rooms the user has forgotten.
-
-        Args:
-            user_id: The user ID to query the rooms of.
-
-        Returns:
-            The forgotten rooms.
-        """
-
-        def _get_forgotten_rooms_for_user_txn(txn: LoggingTransaction) -> set[str]:
-            # This is a slightly convoluted query that first looks up all rooms
-            # that the user has forgotten in the past, then rechecks that list
-            # to see if any have subsequently been updated. This is done so that
-            # we can use a partial index on `forgotten = 1` on the assumption
-            # that few users will actually forget many rooms.
-            #
-            # Note that a room is considered "forgotten" if *all* membership
-            # events for that user and room have the forgotten field set (as
-            # when a user forgets a room we update all rows for that user and
-            # room, not just the current one).
-            sql = """
-                SELECT room_id, (
-                    SELECT count(*) FROM room_memberships
-                    WHERE room_id = m.room_id AND user_id = m.user_id AND forgotten = 0
-                ) AS count
-                FROM room_memberships AS m
-                WHERE user_id = ? AND forgotten = 1
-                GROUP BY room_id, user_id;
-            """
-            txn.execute(sql, (user_id,))
-            return {row[0] for row in txn if row[1] == 0}
-
-        return await self.db_pool.runInteraction(
-            "get_forgotten_rooms_for_user", _get_forgotten_rooms_for_user_txn
-        )
-
     async def is_locally_forgotten_room(self, room_id: str) -> bool:
         """Returns whether all local users have forgotten this room_id.
 
@@ -1584,7 +1554,9 @@ class RoomMemberWorkerStore(EventsWorkerStore, CacheInvalidationWorkerStore):
 
             self._invalidate_cache_and_stream(txn, self.did_forget, (user_id, room_id))
             self._invalidate_cache_and_stream(
-                txn, self.get_forgotten_rooms_for_user, (user_id,)
+                txn,
+                self._get_rooms_for_local_user_where_membership_is_inner,
+                (user_id,),
             )
             self._invalidate_cache_and_stream(
                 txn,

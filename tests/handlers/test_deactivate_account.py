@@ -482,13 +482,16 @@ class DeactivateAccountTestCase(HomeserverTestCase):
         # Deactivate the account
         self._deactivate_my_account()
 
-        # Get all of the user's forgotten rooms
-        forgotten_rooms = self.get_success(
-            self._store.get_forgotten_rooms_for_user(self.user)
-        )
-
         # Validate that the created room is forgotten
-        self.assertTrue(room_id in forgotten_rooms)
+        self.assertTrue(self.get_success(self._store.did_forget(self.user, room_id)))
+
+        # Forgotten rooms are left out of the user's left rooms
+        left_rooms = self.get_success(
+            self._store.get_rooms_for_local_user_where_membership_is(
+                self.user, [Membership.LEAVE]
+            )
+        )
+        self.assertNotIn(room_id, {room.room_id for room in left_rooms})
 
     def _get_profile_row(self) -> str | None:
         """Return the `user_id` of `self.user`'s `profiles` row, or None if absent."""
