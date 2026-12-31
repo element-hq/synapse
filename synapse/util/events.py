@@ -115,6 +115,14 @@ class ThirdPartyInviteSigned(ParseModel):
     token: StrictStr
     signatures: dict[StrictStr, dict[StrictStr, StrictStr]]
 
+    sender: StrictStr | None = None
+    """
+    The user who sent the third-party invite.
+
+    `SignedThirdPartyInvite` doesn't mention this field, but the identity server signs
+    it in `/sign-ed25519`, so the signature can't be verified without it.
+    """
+
 
 class ThirdPartyInvite(ParseModel):
     """

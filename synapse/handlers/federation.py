@@ -2167,9 +2167,14 @@ class FederationHandler:
                 Codes.INVALID_PARAM,
             ) from e
 
+        signed = invite.content.third_party_invite.signed
         if not (
             invite.room_id == room_id
-            and invite.content.third_party_invite.signed.mxid == invite.state_key
+            and signed.mxid == invite.state_key
+            and (
+                "sender" not in signed.model_fields_set
+                or signed.sender == invite.sender
+            )
             and get_domain_from_id(invite.state_key) == origin
         ):
             logger.warning(
@@ -2191,7 +2196,7 @@ class FederationHandler:
         # Reconstruct the event dict from the validated model only so untrusted
         # fields (e.g. origin_server_ts, unsigned, redacts, sticky, or extra
         # content keys) cannot be smuggled into the locally signed event.
-        validated_event_dict: JsonDict = invite.model_dump()
+        validated_event_dict: JsonDict = invite.model_dump(exclude_unset=True)
 
         # NB: event_dict has a particular specced format we might need to fudge
         # if we change event formats too much.

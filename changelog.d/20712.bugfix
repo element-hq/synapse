@@ -1,0 +1,1 @@
+Fix a bug introduced in Synapse v1.167.1 where users invited by email could not join the room from the link in the email if their homeserver was not already in the room.
