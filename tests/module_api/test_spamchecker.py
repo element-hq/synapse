@@ -23,11 +23,12 @@ from synapse.api.constants import (
     EventContentFields,
     EventTypes,
     Membership,
+    RestrictedJoinRuleTypes,
 )
 from synapse.api.room_versions import RoomVersions
 from synapse.config.server import DEFAULT_ROOM_VERSION
 from synapse.events import make_event_from_dict
-from synapse.module_api import EventBase
+from synapse.module_api import ALLOW, EventBase
 from synapse.rest import admin, delayed_events, login, room, room_upgrade_rest_servlet
 from synapse.server import HomeServer
 from synapse.types import Codes, JsonDict
@@ -612,3 +613,198 @@ class FederatedEventSpamCheckMetadataTestCase(unittest.FederatingHomeserverTestC
             retrieved_non_spammy_event.internal_metadata.is_soft_failed(),
             "Non-spammy inbound event should not be soft-failed.",
         )
+
+
+class RestrictedJoinSpamCheckerTestCase(unittest.FederatingHomeserverTestCase):
+    """Tests for the `user_may_join_restricted_room` spam checker callback."""
+
+    servlets = [
+        admin.register_servlets,
+        login.register_servlets,
+        room.register_servlets,
+    ]
+
+    def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
+        super().prepare(reactor, clock, hs)
+        self._module_api = hs.get_module_api()
+        self._storage_controllers = hs.get_storage_controllers()
+
+        self.creator = self.register_user("creator", "pass")
+        self.creator_tok = self.login("creator", "pass")
+        self.joiner = self.register_user("joiner", "pass")
+        self.joiner_tok = self.login("joiner", "pass")
+
+        self.space_id = self.helper.create_room_as(
+            self.creator, tok=self.creator_tok, is_public=True
+        )
+        self.allow = [
+            {"type": RestrictedJoinRuleTypes.ROOM_MEMBERSHIP, "room_id": self.space_id},
+            {"type": "org.example.custom"},
+        ]
+        self.join_rules = {"join_rule": "restricted", "allow": self.allow}
+        self.room_id = self.helper.create_room_as(
+            self.creator,
+            tok=self.creator_tok,
+            room_version=RoomVersions.V12.identifier,
+            extra_content={
+                "initial_state": [
+                    {
+                        "type": EventTypes.JoinRules,
+                        "state_key": "",
+                        "content": self.join_rules,
+                    }
+                ]
+            },
+        )
+        self.calls: list[tuple[str, str, JsonDict]] = []
+
+    def _register(self, *results: object) -> None:
+        for result in results:
+
+            async def callback(
+                user_id: str,
+                room_id: str,
+                join_rules: JsonDict,
+                result: object = result,
+            ) -> object:
+                self.calls.append((user_id, room_id, join_rules))
+                return result
+
+            self._module_api.register_spam_checker_callbacks(
+                user_may_join_restricted_room=callback  # type: ignore[arg-type]
+            )
+
+    def _join(self) -> FakeChannel:
+        return self.make_request(
+            "POST",
+            f"/_matrix/client/v3/join/{self.room_id}",
+            {},
+            access_token=self.joiner_tok,
+        )
+
+    def test_allow(self) -> None:
+        """ALLOW lets a user join without meeting any allow condition."""
+        self._register(ALLOW)
+
+        channel = self._join()
+
+        self.assertEqual(channel.code, HTTPStatus.OK, channel.json_body)
+        self.assertEqual(
+            self.calls,
+            [
+                (
+                    self.joiner,
+                    self.room_id,
+                    self.join_rules,
+                )
+            ],
+        )
+
+    def test_deny_overrides_satisfied_condition(self) -> None:
+        """A rejection applies even if the user meets an allow condition."""
+        self.helper.join(self.space_id, self.joiner, tok=self.joiner_tok)
+        self._register((Codes.FORBIDDEN, {"another_field": "12345"}))
+
+        channel = self._join()
+
+        self.assertEqual(channel.code, HTTPStatus.FORBIDDEN, channel.json_body)
+        self.assertEqual(channel.json_body["errcode"], Codes.FORBIDDEN)
+        self.assertEqual(channel.json_body["another_field"], "12345")
+
+    def test_not_spam_falls_back_to_builtin_check(self) -> None:
+        """NOT_SPAM leaves the decision to Synapse's own allow condition checks."""
+        self._register("NOT_SPAM")
+        self.helper.join(self.space_id, self.joiner, tok=self.joiner_tok)
+
+        channel = self._join()
+
+        self.assertEqual(channel.code, HTTPStatus.OK, channel.json_body)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_not_spam_without_matching_condition(self) -> None:
+        """NOT_SPAM keeps the existing behaviour for users who meet no condition."""
+        self._register("NOT_SPAM")
+
+        channel = self._join()
+
+        self.assertNotEqual(channel.code, HTTPStatus.OK, channel.json_body)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_invalid_return_value_rejects(self) -> None:
+        """An unexpected return value, including a boolean, rejects the join."""
+        self.helper.join(self.space_id, self.joiner, tok=self.joiner_tok)
+        self._register(True)
+
+        channel = self._join()
+
+        self.assertEqual(channel.code, HTTPStatus.FORBIDDEN, channel.json_body)
+        self.assertEqual(channel.json_body["errcode"], Codes.FORBIDDEN)
+
+    def test_first_opinion_wins(self) -> None:
+        """Callbacks run in order and the first one with an opinion decides."""
+        self._register("NOT_SPAM", "ALLOW", Codes.FORBIDDEN)
+
+        channel = self._join()
+
+        self.assertEqual(channel.code, HTTPStatus.OK, channel.json_body)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_not_called_for_invited_user(self) -> None:
+        """The callback is skipped for users who already have an invite."""
+        self._register(Codes.FORBIDDEN)
+        self.helper.invite(
+            self.room_id, self.creator, self.joiner, tok=self.creator_tok
+        )
+
+        channel = self._join()
+
+        self.assertEqual(channel.code, HTTPStatus.OK, channel.json_body)
+        self.assertEqual(self.calls, [])
+
+    def _make_join(self, joining_user: str) -> FakeChannel:
+        return self.make_signed_federation_request(
+            "GET",
+            f"/_matrix/federation/v1/make_join/{self.room_id}/{joining_user}"
+            f"?ver={RoomVersions.V12.identifier}",
+        )
+
+    def test_remote_allow(self) -> None:
+        """ALLOW lets a remote user join via make_join and send_join."""
+        self._register("ALLOW")
+        joining_user = f"@remoteuser:{self.OTHER_SERVER_NAME}"
+
+        channel = self._make_join(joining_user)
+        self.assertEqual(channel.code, HTTPStatus.OK, channel.json_body)
+
+        join_event_dict = channel.json_body["event"]
+        self.assertEqual(
+            join_event_dict["content"][EventContentFields.AUTHORISING_USER],
+            self.creator,
+        )
+        self.add_hashes_and_signatures_from_other_server(
+            join_event_dict, RoomVersions.V12
+        )
+        channel = self.make_signed_federation_request(
+            "PUT",
+            f"/_matrix/federation/v2/send_join/{self.room_id}/x",
+            content=join_event_dict,
+        )
+        self.assertEqual(channel.code, HTTPStatus.OK, channel.json_body)
+
+        state = self.get_success(
+            self._storage_controllers.state.get_current_state(self.room_id)
+        )
+        self.assertEqual(state[(EventTypes.Member, joining_user)].membership, "join")
+        self.assertEqual(
+            self.calls,
+            [(joining_user, self.room_id, self.join_rules)] * 2,
+        )
+
+    def test_remote_deny(self) -> None:
+        """A rejection is returned to the remote server at make_join."""
+        self._register((Codes.FORBIDDEN, {"another_field": "12345"}))
+
+        channel = self._make_join(f"@remoteuser:{self.OTHER_SERVER_NAME}")
+
+        self.assertEqual(channel.code, HTTPStatus.FORBIDDEN, channel.json_body)
+        self.assertEqual(channel.json_body["errcode"], Codes.FORBIDDEN)

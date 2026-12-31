@@ -39,6 +39,7 @@ from synapse.events.builder import EventBuilder
 from synapse.handlers.room_member import get_users_which_can_issue_invite
 from synapse.types import StateMap, StrCollection
 from synapse.types.state import StateFilter
+from synapse.util.frozenutils import unfreeze
 
 if TYPE_CHECKING:
     from synapse.server import HomeServer
@@ -58,6 +59,7 @@ class EventAuthHandler:
         self._state_handler = hs.get_state_handler()
         self._server_name = hs.hostname
         self._is_mine_id = hs.is_mine_id
+        self._spam_checker_module_callbacks = hs.get_module_api_callbacks().spam_checker
 
     async def check_auth_rules_from_context(
         self,
@@ -281,6 +283,27 @@ class EventAuthHandler:
         # catch the cases of e.g. trying to join private rooms without an invite.
         if not await self.has_restricted_join_rules(state_ids, room_version):
             return
+
+        if self._spam_checker_module_callbacks.interested_in_restricted_joins():
+            join_rules_event = await self._store.get_event(
+                state_ids[(EventTypes.JoinRules, "")]
+            )
+            spam_check = (
+                await self._spam_checker_module_callbacks.user_may_join_restricted_room(
+                    user_id,
+                    join_rules_event.room_id,
+                    unfreeze(join_rules_event.content),
+                )
+            )
+            if spam_check == self._spam_checker_module_callbacks.ALLOW:
+                return
+            if spam_check != self._spam_checker_module_callbacks.NOT_SPAM:
+                raise AuthError(
+                    403,
+                    "You are not allowed to join this room.",
+                    errcode=spam_check[0],
+                    additional_fields=spam_check[1],
+                )
 
         # Get the rooms which allow access to this room and check if the user is
         # in any of them.

@@ -61,6 +61,10 @@ USER_MAY_JOIN_ROOM_CALLBACK = Callable[
     [str, str, bool],
     Awaitable[Literal["NOT_SPAM"] | Codes | tuple[Codes, JsonDict] | bool],
 ]
+USER_MAY_JOIN_RESTRICTED_ROOM_CALLBACK = Callable[
+    [str, str, JsonDict],
+    Awaitable[Literal["NOT_SPAM", "ALLOW"] | Codes | tuple[Codes, JsonDict]],
+]
 USER_MAY_INVITE_CALLBACK = Callable[
     [str, str, str],
     Awaitable[Literal["NOT_SPAM"] | Codes | tuple[Codes, JsonDict] | bool],
@@ -236,6 +240,7 @@ def load_legacy_spam_checkers(hs: "synapse.server.HomeServer") -> None:
 
 class SpamCheckerModuleApiCallbacks:
     NOT_SPAM: Literal["NOT_SPAM"] = "NOT_SPAM"
+    ALLOW: Literal["ALLOW"] = "ALLOW"
 
     def __init__(self, hs: "synapse.server.HomeServer") -> None:
         self.server_name = hs.hostname
@@ -246,6 +251,9 @@ class SpamCheckerModuleApiCallbacks:
             SHOULD_DROP_FEDERATED_EVENT_CALLBACK
         ] = []
         self._user_may_join_room_callbacks: list[USER_MAY_JOIN_ROOM_CALLBACK] = []
+        self._user_may_join_restricted_room_callbacks: list[
+            USER_MAY_JOIN_RESTRICTED_ROOM_CALLBACK
+        ] = []
         self._user_may_invite_callbacks: list[USER_MAY_INVITE_CALLBACK] = []
         self._federated_user_may_invite_callbacks: list[
             FEDERATED_USER_MAY_INVITE_CALLBACK
@@ -277,6 +285,8 @@ class SpamCheckerModuleApiCallbacks:
         check_event_for_spam: CHECK_EVENT_FOR_SPAM_CALLBACK | None = None,
         should_drop_federated_event: SHOULD_DROP_FEDERATED_EVENT_CALLBACK | None = None,
         user_may_join_room: USER_MAY_JOIN_ROOM_CALLBACK | None = None,
+        user_may_join_restricted_room: USER_MAY_JOIN_RESTRICTED_ROOM_CALLBACK
+        | None = None,
         user_may_invite: USER_MAY_INVITE_CALLBACK | None = None,
         federated_user_may_invite: FEDERATED_USER_MAY_INVITE_CALLBACK | None = None,
         user_may_send_3pid_invite: USER_MAY_SEND_3PID_INVITE_CALLBACK | None = None,
@@ -300,6 +310,11 @@ class SpamCheckerModuleApiCallbacks:
 
         if user_may_join_room is not None:
             self._user_may_join_room_callbacks.append(user_may_join_room)
+
+        if user_may_join_restricted_room is not None:
+            self._user_may_join_restricted_room_callbacks.append(
+                user_may_join_restricted_room
+            )
 
         if user_may_invite is not None:
             self._user_may_invite_callbacks.append(user_may_invite)
@@ -477,6 +492,61 @@ class SpamCheckerModuleApiCallbacks:
                     return synapse.api.errors.Codes.FORBIDDEN, {}
 
         # No spam-checker has rejected the request, let it pass.
+        return self.NOT_SPAM
+
+    def interested_in_restricted_joins(self) -> bool:
+        """
+        Whether any `user_may_join_restricted_room` callbacks are registered.
+        """
+        return len(self._user_may_join_restricted_room_callbacks) > 0
+
+    async def user_may_join_restricted_room(
+        self, user_id: str, room_id: str, join_rules: JsonDict
+    ) -> tuple[Codes, JsonDict] | Literal["NOT_SPAM", "ALLOW"]:
+        """Checks whether a user may join a room with restricted join rules,
+        before the homeserver evaluates the `allow` conditions itself.
+
+        Callbacks are run in the order modules are configured. The first callback
+        that returns something other than `NOT_SPAM` decides the outcome.
+
+        Args:
+            user_id: The ID of the user wanting to join the room
+            room_id: The ID of the room the user wants to join
+            join_rules: The content of the room's `m.room.join_rules` event
+
+        Returns:
+            ALLOW if a module permitted the join, skipping the homeserver's
+            own checks; [Codes, Dict] if a module rejected it; NOT_SPAM if no
+            module expressed an opinion.
+        """
+        for callback in self._user_may_join_restricted_room_callbacks:
+            with Measure(
+                self.clock,
+                name=f"{callback.__module__}.{callback.__qualname__}",
+                server_name=self.server_name,
+            ):
+                res = await delay_cancellation(
+                    callback(user_id, room_id, deepcopy(join_rules))
+                )
+                if res == self.NOT_SPAM:
+                    continue
+                elif res == self.ALLOW:
+                    return self.ALLOW
+                elif isinstance(res, synapse.api.errors.Codes):
+                    return res, {}
+                elif (
+                    isinstance(res, tuple)
+                    and len(res) == 2
+                    and isinstance(res[0], synapse.api.errors.Codes)
+                    and isinstance(res[1], dict)
+                ):
+                    return res
+                else:
+                    logger.warning(  # type: ignore[unreachable]
+                        "Module returned invalid value, rejecting restricted join"
+                    )
+                    return synapse.api.errors.Codes.FORBIDDEN, {}
+
         return self.NOT_SPAM
 
     async def user_may_invite(
