@@ -192,13 +192,15 @@ Changes in SCHEMA_VERSION = 96
 
 Changes in SCHEMA_VERSION = 97
     - Add nullable `chain_pos` and `same_state_as` columns to `state_groups`.
+    - Make `state_groups_state.event_id` nullable, and write tombstones there.
 """
 
 
 SCHEMA_COMPAT_VERSION = (
-    # Transitive links are no longer written to `event_auth_chain_links`
+    # `state_groups_state` holds tombstones (rows with a NULL `event_id`), which
+    # only readers from schema version 96 skip.
     # TODO: On the next compat bump, update the primary key of `delayed_events`
-    84
+    96
 )
 """Limit on how far the synapse codebase can be rolled back without breaking db compat
 

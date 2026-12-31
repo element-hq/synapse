@@ -50,8 +50,8 @@ from synapse.replication.http.state import ReplicationUpdateCurrentStateRestServ
 from synapse.state import v1, v2
 from synapse.storage.databases.main.event_federation import StateDifference
 from synapse.storage.databases.main.events_worker import EventRedactBehaviour
-from synapse.types import StateMap, StrCollection
-from synapse.types.state import StateFilter
+from synapse.types import StateKey, StateMap, StateMapDelta, StrCollection
+from synapse.types.state import StateFilter, StateMapWithDelta
 from synapse.util import MutableOverlayMapping
 from synapse.util.async_helpers import Linearizer
 from synapse.util.caches.expiringcache import ExpiringCache
@@ -101,7 +101,7 @@ class _StateCacheEntry:
         state: StateMap[str] | None,
         state_group: int | None,
         prev_group: int | None = None,
-        delta_ids: StateMap[str] | None = None,
+        delta_ids: StateMapDelta | None = None,
     ):
         if state is None and state_group is None and prev_group is None:
             raise Exception("One of state, state_group or prev_group must be not None")
@@ -144,9 +144,7 @@ class _StateCacheEntry:
             self.prev_group, state_filter
         )
 
-        # ChainMap expects MutableMapping, but since we're using it immutably
-        # its safe to give it immutable maps.
-        return ChainMap(self.delta_ids, prev_state)  # type: ignore[arg-type]
+        return StateMapWithDelta(prev_state, self.delta_ids)
 
     def set_state_group(self, state_group: int) -> None:
         """Update the state group assigned to this state (e.g. after we've
@@ -180,13 +178,15 @@ class _StateCacheEntry:
 def _state_map_size(state_map: Mapping[Any, Any]) -> int:
     """Estimate a proxy for the memory a state map holds, for sizing caches.
 
-    Since state maps are often combinations of `ChainMap` and
-    `MutableOverlayMapping`, we look at the total number of entries across all
-    layers rather than just the number of distinct keys. This is both faster and
-    a more accurate proxy for memory usage.
+    Since state maps are often combinations of `ChainMap`,
+    `MutableOverlayMapping` and `StateMapWithDelta`, we look at the total number
+    of entries across all layers rather than just the number of distinct keys.
+    This is both faster and a more accurate proxy for memory usage.
     """
     if isinstance(state_map, ChainMap):
         return sum(_state_map_size(layer) for layer in state_map.maps)
+    if isinstance(state_map, StateMapWithDelta):
+        return _state_map_size(state_map.base) + len(state_map.delta)
     if isinstance(state_map, MutableOverlayMapping):
         return state_map.total_entries()
     return len(state_map)
@@ -950,19 +950,17 @@ def _make_state_cache_entry(
     # increase cache hits, but we need to make sure that it doesn't
     # end up as a prev_group without being added to the database
 
-    # failing that, look for the closest match.
+    # failing that, look for the closest match. A key that the new state lacks
+    # maps to `None` in the delta.
     prev_group = None
-    delta_ids: StateMap[str] | None = None
+    delta_ids: StateMapDelta | None = None
 
     for old_group, old_state in state_groups_ids.items():
-        if old_state.keys() - new_state.keys():
-            # Currently we don't support deltas that remove keys from the state
-            # map, so we have to ignore this group as a candidate to base the
-            # new group on.
-            continue
-
-        n_delta_ids = {k: v for k, v in new_state.items() if old_state.get(k) != v}
-        if not delta_ids or len(n_delta_ids) < len(delta_ids):
+        n_delta_ids: dict[StateKey, str | None] = {
+            k: v for k, v in new_state.items() if old_state.get(k) != v
+        }
+        n_delta_ids.update((k, None) for k in old_state.keys() - new_state.keys())
+        if delta_ids is None or len(n_delta_ids) < len(delta_ids):
             prev_group = old_group
             delta_ids = n_delta_ids
 

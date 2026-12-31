@@ -51,8 +51,8 @@ from synapse.storage.databases.state.bg_updates import StateBackgroundUpdateStor
 from synapse.storage.engines import PostgresEngine
 from synapse.storage.types import Cursor
 from synapse.storage.util.sequence import build_sequence_generator
-from synapse.types import MutableStateMap, StateKey, StateMap
-from synapse.types.state import StateFilter
+from synapse.types import MutableStateMap, StateKey, StateMap, StateMapDelta
+from synapse.types.state import StateFilter, StateMapWithDelta
 from synapse.util.caches.descriptors import cached
 from synapse.util.caches.dictionary_cache import DictionaryCache
 from synapse.util.cancellation import cancellable
@@ -98,7 +98,8 @@ class _NewStateGroup:
     state_group: int
     event_id: str
     prev_group: int | None
-    # A skip group's rows can hold tombstones, see `_fold_rows_txn`.
+    # A `None` event ID is a tombstone: the key is absent from this group's
+    # state. Only a group with a `prev_group` has tombstones.
     rows: StateMap[str | None]
     chain_pos: int | None = None
     same_state_as: int | None = None
@@ -143,7 +144,7 @@ class _GetStateGroupDelta:
     """
 
     prev_group: int | None
-    delta_ids: StateMap[str] | None
+    delta_ids: StateMapDelta | None
 
     def __len__(self) -> int:
         return len(self.delta_ids) if self.delta_ids else 0
@@ -238,8 +239,7 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
 
         Returns:
             _GetStateGroupDelta containing prev_group and delta_ids, where both may
-            be None. Both are None if the group has no previous group, or if its
-            delta holds a tombstone (a row with a NULL `event_id`).
+            be None. A tombstone row (a NULL `event_id`) maps its key to `None`.
         """
 
         def _get_state_group_delta_txn(txn: LoggingTransaction) -> _GetStateGroupDelta:
@@ -270,20 +270,13 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
                 ),
             )
 
-            delta: dict[StateKey, str] = {}
-            for event_type, state_key, event_id in delta_ids:
-                if event_id is None:
-                    # Callers don't currently handle tombstones, so we return
-                    # (None, None) to indicate no delta. We do this for now as
-                    # the callers are used to create new state deltas to insert,
-                    # but we currently don't insert any tombstones.
-                    #
-                    # TODO: Handle tombstones properly in the callers once we
-                    # support inserting them.
-                    return _GetStateGroupDelta(None, None)
-                delta[(event_type, state_key)] = event_id
-
-            return _GetStateGroupDelta(prev_group, delta)
+            return _GetStateGroupDelta(
+                prev_group,
+                {
+                    (event_type, state_key): event_id
+                    for event_type, state_key, event_id in delta_ids
+                },
+            )
 
         return await self.db_pool.runInteraction(
             "get_state_group_delta", _get_state_group_delta_txn
@@ -1041,7 +1034,7 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
         event_id: str,
         room_id: str,
         prev_group: int | None,
-        delta_ids: StateMap[str] | None,
+        delta_ids: StateMapDelta | None,
         current_state_ids: StateMap[str] | None,
     ) -> int:
         """Store a new set of state, returning a newly assigned state group.
@@ -1054,8 +1047,9 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
             room_id
             prev_group: A previous state group for the room.
             delta_ids: The delta between state at `prev_group` and
-                `current_state_ids`, if `prev_group` was given. Same format as
-                `current_state_ids`.
+                `current_state_ids`, if `prev_group` was given. A key that maps
+                to `None` is absent from the new state, and is stored as a
+                tombstone, a row with a NULL `event_id`.
             current_state_ids: The state to store. Map of (type, state_key)
                 to event_id.
 
@@ -1070,7 +1064,7 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
             raise Exception("delta_ids is None when prev_group is not None")
 
         def insert_delta_group_txn(
-            txn: LoggingTransaction, prev_group: int, delta_ids: StateMap[str]
+            txn: LoggingTransaction, prev_group: int, delta_ids: StateMapDelta
         ) -> int | None:
             """Try and persist the new group as a delta.
 
@@ -1170,8 +1164,7 @@ class StateGroupDataStore(StateBackgroundUpdateStore, SQLBaseStore):
             assert prev_group is not None
             assert delta_ids is not None
             groups = await self._get_state_for_groups([prev_group])
-            current_state_ids = dict(groups[prev_group])
-            current_state_ids.update(delta_ids)
+            current_state_ids = StateMapWithDelta(groups[prev_group], delta_ids)
 
         state_group = await self.db_pool.runInteraction(
             "store_state_group.insert_full_state",

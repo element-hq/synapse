@@ -73,6 +73,7 @@ from synapse.types import (
     PersistedEventPosition,
     RoomStreamToken,
     StateMap,
+    StateMapDelta,
     get_domain_from_id,
 )
 from synapse.types.state import StateFilter
@@ -939,10 +940,7 @@ class EventsPersistenceStorageController:
         # given)
         delta = None
         if delta_ids is not None:
-            # If there is a delta we know that we've
-            # only added or replaced state, never
-            # removed keys entirely.
-            delta = DeltaState([], delta_ids)
+            delta = DeltaState.from_state_map_delta(delta_ids)
         elif current_state is not None:
             with Measure(
                 self._clock,
@@ -1031,10 +1029,7 @@ class EventsPersistenceStorageController:
         # given)
         delta = None
         if delta_ids is not None:
-            # If there is a delta we know that we've
-            # only added or replaced state, never
-            # removed keys entirely.
-            delta = DeltaState([], delta_ids)
+            delta = DeltaState.from_state_map_delta(delta_ids)
         elif current_state is not None:
             with Measure(
                 self._clock,
@@ -1245,7 +1240,7 @@ class EventsPersistenceStorageController:
         old_latest_event_ids: AbstractSet[str],
         new_latest_event_ids: set[str],
         should_prune: bool = True,
-    ) -> tuple[StateMap[str] | None, StateMap[str] | None, set[str]]:
+    ) -> tuple[StateMap[str] | None, StateMapDelta | None, set[str]]:
         """Calculate the current state dict after adding some new events to
         a room
 
@@ -1273,7 +1268,8 @@ class EventsPersistenceStorageController:
             extremities.
 
             The first state map is the full new current state and the second
-            is the delta to the existing current state. If both are None then
+            is the delta to the existing current state, in which a key that
+            maps to `None` is removed. If both are None then
             there has been no change. Either or neither can be None if there
             has been a change.
 

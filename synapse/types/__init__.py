@@ -91,6 +91,10 @@ StateKey = tuple[str, str]
 StateMap = Mapping[StateKey, T]
 MutableStateMap = MutableMapping[StateKey, T]
 
+# A change to a state map of event IDs. A key that maps to `None` is removed from
+# the state.
+StateMapDelta = Mapping[StateKey, str | None]
+
 # JSON types. These could be made stronger, but will do for now.
 # A "simple" (canonical) JSON value.
 SimpleJsonValue = str | int | bool | None

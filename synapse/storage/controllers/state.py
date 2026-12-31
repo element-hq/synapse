@@ -39,7 +39,13 @@ from synapse.storage.util.partial_state_events_tracker import (
     PartialStateEventsTracker,
 )
 from synapse.synapse_rust.acl import ServerAclEvaluator
-from synapse.types import MutableStateMap, StateMap, StreamToken, get_domain_from_id
+from synapse.types import (
+    MutableStateMap,
+    StateMap,
+    StateMapDelta,
+    StreamToken,
+    get_domain_from_id,
+)
 from synapse.types.state import StateFilter
 from synapse.util.async_helpers import Linearizer
 from synapse.util.caches import intern_string
@@ -89,7 +95,7 @@ class StateStorageController:
     @tag_args
     async def get_state_group_delta(
         self, state_group: int
-    ) -> tuple[int | None, StateMap[str] | None]:
+    ) -> tuple[int | None, StateMapDelta | None]:
         """Given a state group try to return a previous group and a delta between
         the old and the new.
 
@@ -97,8 +103,8 @@ class StateStorageController:
             state_group: The state group used to retrieve state deltas.
 
         Returns:
-            A tuple of the previous group and a state map of the event IDs which
-            make up the delta between the old and new state groups.
+            A tuple of the previous group and the delta between the old and new
+            state groups. A key that maps to `None` is removed.
         """
 
         state_group_delta = await self.stores.state.get_state_group_delta(state_group)
@@ -552,7 +558,7 @@ class StateStorageController:
         event_id: str,
         room_id: str,
         prev_group: int | None,
-        delta_ids: StateMap[str] | None,
+        delta_ids: StateMapDelta | None,
         current_state_ids: StateMap[str] | None,
     ) -> int:
         """Store a new set of state, returning a newly assigned state group.
@@ -562,8 +568,8 @@ class StateStorageController:
             room_id: ID of the room for which the state was calculated.
             prev_group: A previous state group for the room, optional.
             delta_ids: The delta between state at `prev_group` and
-                `current_state_ids`, if `prev_group` was given. Same format as
-                `current_state_ids`.
+                `current_state_ids`, if `prev_group` was given. A key that maps
+                to `None` is removed.
             current_state_ids: The state to store. Map of (type, state_key)
                 to event_id.
 
@@ -869,8 +875,12 @@ class StateStorageController:
                     user_id = state_key
                     known_joins = cache.hosts_to_joined_users.setdefault(host, set())
 
-                    event = await self.stores.main.get_event(event_id)
-                    if event.membership == Membership.JOIN:
+                    # A removed membership key means the user is not joined.
+                    membership = None
+                    if event_id is not None:
+                        event = await self.stores.main.get_event(event_id)
+                        membership = event.membership
+                    if membership == Membership.JOIN:
                         known_joins.add(user_id)
                     else:
                         known_joins.discard(user_id)
