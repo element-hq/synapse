@@ -150,6 +150,18 @@ class FederationTestCase(unittest.FederatingHomeserverTestCase):
                 ),
             ),
             ("missing_sender", lambda body: body.pop("sender")),
+            (
+                "signed_sender_does_not_match_sender",
+                lambda body: body["content"]["third_party_invite"]["signed"].update(
+                    sender="@someone_else:test"
+                ),
+            ),
+            (
+                "null_signed_sender",
+                lambda body: body["content"]["third_party_invite"]["signed"].update(
+                    sender=None
+                ),
+            ),
         ]
     )
     def test_exchange_rejects_anything_but_a_third_party_invite(
