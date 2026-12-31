@@ -445,3 +445,12 @@ class ExperimentalConfig(Config):
         # MSC4536: Additional endpoints for fetching user profiles
         # Tracked in: https://github.com/element-hq/synapse/issues/20471
         self.msc4536_enabled: bool = experimental.get("msc4536_enabled", False)
+
+        # Photon: `/sendToDevice` accepts the content once, with the recipient
+        # devices given as a delta against a set the server has cached from
+        # an earlier request, instead of the content repeated per device.
+        # Advertised in `/versions` as
+        # `org.matrix.experimental.photon.shared_to_device`.
+        self.photon_shared_to_device_enabled: bool = experimental.get(
+            "photon_shared_to_device_enabled", False
+        )
