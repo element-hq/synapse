@@ -21,7 +21,7 @@
 from typing import Any, Iterable
 from unittest import mock
 
-from twisted.internet.defer import ensureDeferred
+from twisted.internet.defer import Deferred, ensureDeferred
 from twisted.internet.testing import MemoryReactor
 
 from synapse.api.constants import (
@@ -34,10 +34,16 @@ from synapse.api.constants import (
     RoomEncryptionAlgorithms,
     RoomTypes,
 )
-from synapse.api.errors import AuthError, NotFoundError, SynapseError
+from synapse.api.errors import (
+    AuthError,
+    HttpResponseException,
+    NotFoundError,
+    SynapseError,
+)
 from synapse.api.room_versions import RoomVersions
 from synapse.federation.transport.client import TransportLayerClient
 from synapse.handlers.room_summary import _child_events_comparison_key, _RoomEntry
+from synapse.logging.context import LoggingContext, make_deferred_yieldable
 from synapse.rest import admin
 from synapse.rest.client import login, room
 from synapse.server import HomeServer
@@ -52,8 +58,14 @@ from tests.unittest import override_config
 def _create_event(
     room_id: str, order: Any | None = None, origin_server_ts: int = 0
 ) -> mock.Mock:
+    """Build a fake m.space.child event pointing at `room_id`.
+
+    The child room id is the event's state key (the event itself lives in the
+    parent space).
+    """
     result = mock.Mock(name=room_id)
-    result.room_id = room_id
+    result.state_key = room_id
+    result.room_id = "!parent:test"
     result.content = {}
     result.origin_server_ts = origin_server_ts
     if order is not None:
@@ -272,6 +284,82 @@ class SpaceSummaryTestCase(unittest.HomeserverTestCase):
         # Combine the results.
         result["rooms"] += result2["rooms"]
         self._assert_hierarchy(result, expected)
+
+    def test_cache_invalidation(self) -> None:
+        """Repeated requests are served from the cached room summaries, which
+        must reflect changes to the underlying data immediately.
+        """
+        requester = create_requester(self.user)
+        result = self.get_success(
+            self.handler.get_room_hierarchy(requester, self.space)
+        )
+        self._assert_hierarchy(result, [(self.space, [self.room]), (self.room, ())])
+
+        # Adding a child must be reflected on the next request.
+        room2 = self.helper.create_room_as(self.user, tok=self.token)
+        self._add_child(self.space, room2, self.token, order="a")
+        result = self.get_success(
+            self.handler.get_room_hierarchy(requester, self.space)
+        )
+        self._assert_hierarchy(
+            result,
+            [(self.space, [room2, self.room]), (room2, ()), (self.room, ())],
+        )
+
+        # Removing a child (clearing its via) likewise.
+        self.helper.send_state(
+            self.space,
+            event_type=EventTypes.SpaceChild,
+            body={},
+            tok=self.token,
+            state_key=room2,
+        )
+        result = self.get_success(
+            self.handler.get_room_hierarchy(requester, self.space)
+        )
+        self._assert_hierarchy(result, [(self.space, [self.room]), (self.room, ())])
+
+        # A room name change flows through the room stats tables; their write
+        # must also invalidate the cached summary.
+        self.helper.send_state(
+            self.space,
+            event_type=EventTypes.Name,
+            body={"name": "new name"},
+            tok=self.token,
+        )
+        result = self.get_success(
+            self.handler.get_room_hierarchy(requester, self.space)
+        )
+        self.assertEqual(result["rooms"][0]["name"], "new name")
+
+    def test_cache_invalidation_on_redaction(self) -> None:
+        """Redacting an m.space.child event must remove the child from the
+        (cached) hierarchy, even though it does not change the current state.
+        """
+        requester = create_requester(self.user)
+        result = self.get_success(
+            self.handler.get_room_hierarchy(requester, self.space)
+        )
+        self._assert_hierarchy(result, [(self.space, [self.room]), (self.room, ())])
+
+        child_event = self.get_success(
+            self.hs.get_storage_controllers().state.get_current_state_event(
+                self.space, EventTypes.SpaceChild, self.room
+            )
+        )
+        assert child_event is not None
+        channel = self.make_request(
+            "PUT",
+            f"/_matrix/client/v3/rooms/{self.space}/redact/{child_event.event_id}/txn1",
+            content={},
+            access_token=self.token,
+        )
+        self.assertEqual(channel.code, 200, channel.json_body)
+
+        result = self.get_success(
+            self.handler.get_room_hierarchy(requester, self.space)
+        )
+        self._assert_hierarchy(result, [(self.space, [])])
 
     def test_visibility(self) -> None:
         """A user not in a space cannot inspect it."""
@@ -1086,6 +1174,143 @@ class SpaceSummaryTestCase(unittest.HomeserverTestCase):
                 self.handler.get_room_hierarchy(create_requester(self.user), self.space)
             )
         self._assert_hierarchy(result, expected)
+
+    def test_fed_room_linked_from_two_spaces(self) -> None:
+        """
+        A room linked from two spaces is summarised using the via of the edge
+        the traversal actually reaches it by.
+
+        Summaries for upcoming rooms are fetched concurrently, ahead of the
+        strictly-ordered traversal; a room can be in the queue more than once
+        (it is only deduplicated when popped), and each queue entry carries the
+        via to summarise it with. The summary that gets used must therefore be
+        the one belonging to the entry that is popped, not any other entry for
+        the same room.
+        """
+        root_via = "root." + self.hs.hostname
+        subspace_via = "subspace." + self.hs.hostname
+        fed_room = "#linked-twice:" + self.hs.hostname + "2"
+
+        # A local subspace, ordered ahead of the federated room so it is
+        # traversed first — which pushes its own edge to the federated room onto
+        # the queue while the root's edge to it is still there.
+        subspace = self.helper.create_room_as(
+            self.user,
+            tok=self.token,
+            extra_content={
+                "creation_content": {EventContentFields.ROOM_TYPE: RoomTypes.SPACE}
+            },
+        )
+        self._add_child(self.space, subspace, self.token, order="a")
+        self._add_child(self.space, fed_room, self.token, order="b", via=[root_via])
+        self._add_child(subspace, fed_room, self.token, via=[subspace_via])
+
+        destinations: list[str] = []
+
+        async def get_room_hierarchy(
+            _self: TransportLayerClient,
+            destination: str,
+            room_id: str,
+            suggested_only: bool,
+        ) -> JsonDict:
+            destinations.append(destination)
+            # Only the subspace's via can actually serve the room, so summarising
+            # the wrong edge loses the room entirely.
+            if destination == root_via:
+                raise HttpResponseException(502, "Bad Gateway", b"{}")
+            return {
+                "room": {"room_id": fed_room, "world_readable": True},
+                "children": [],
+                "inaccessible_children": [],
+            }
+
+        with mock.patch(
+            "synapse.federation.transport.client.TransportLayerClient.get_room_hierarchy",
+            new=get_room_hierarchy,
+        ):
+            result = self.get_success(
+                self.handler.get_room_hierarchy(create_requester(self.user), self.space)
+            )
+
+        # The subspace's edge is the one the traversal pops, so that is the via
+        # the room must have been summarised with…
+        self.assertIn(subspace_via, destinations)
+
+        # …and the room is returned (exactly once), listed under both parents.
+        self._assert_hierarchy(
+            result,
+            [
+                (self.space, [subspace, fed_room, self.room]),
+                (subspace, [fed_room]),
+                (fed_room, ()),
+                (self.room, ()),
+            ],
+        )
+
+    def test_unused_prefetch_outlives_request(self) -> None:
+        """
+        Summaries are fetched ahead of the traversal, so a request can finish
+        while some are still in flight. The request must not wait for them, and
+        they must not use its logcontext once it has finished.
+        """
+        # A local subspace whose children fill the page, ordered ahead of some
+        # federated rooms which are prefetched but never reached.
+        subspace = self.helper.create_room_as(
+            self.user,
+            tok=self.token,
+            extra_content={
+                "creation_content": {EventContentFields.ROOM_TYPE: RoomTypes.SPACE}
+            },
+        )
+        self._add_child(self.space, subspace, self.token, order="a")
+        for _ in range(2):
+            child = self.helper.create_room_as(self.user, tok=self.token)
+            self._add_child(subspace, child, self.token)
+        for i in range(2):
+            self._add_child(
+                self.space, f"#fed{i}:remote", self.token, order="b", via=["remote"]
+            )
+
+        # Federation requests hang until we resolve these.
+        pending: list["Deferred[None]"] = []
+
+        async def get_room_hierarchy(
+            _self: TransportLayerClient,
+            destination: str,
+            room_id: str,
+            suggested_only: bool,
+        ) -> JsonDict:
+            d: "Deferred[None]" = Deferred()
+            pending.append(d)
+            await make_deferred_yieldable(d)
+            return {
+                "room": {"room_id": room_id, "world_readable": True},
+                "children": [],
+                "inaccessible_children": [],
+            }
+
+        async def do_request() -> JsonDict:
+            with LoggingContext(name="request", server_name=self.hs.hostname):
+                return await self.handler.get_room_hierarchy(
+                    create_requester(self.user), self.space, limit=4
+                )
+
+        with mock.patch(
+            "synapse.federation.transport.client.TransportLayerClient.get_room_hierarchy",
+            new=get_room_hierarchy,
+        ):
+            # The request completes even though the federation requests have not.
+            result = self.get_success(do_request())
+            self.assertEqual(len(result["rooms"]), 4)
+            self.assertIn("next_batch", result)
+            self.assertEqual(len(pending), 2)
+
+            # Resuming the prefetches must not restart the request's logcontext,
+            # which would be logged as a warning.
+            with self.assertNoLogs("synapse.logging.context", level="WARNING"):
+                for d in pending:
+                    d.callback(None)
+                self.pump()
 
     def test_fed_caching(self) -> None:
         """

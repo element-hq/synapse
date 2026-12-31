@@ -28,7 +28,7 @@ from synapse.api.constants import RoomTypes
 from synapse.rest import admin
 from synapse.rest.client import login, room
 from synapse.server import HomeServer
-from synapse.storage.databases.main.room import _BackgroundUpdates
+from synapse.storage.databases.main.room import RoomStats, _BackgroundUpdates
 from synapse.util.clock import Clock
 
 from tests.unittest import HomeserverTestCase
@@ -69,6 +69,38 @@ class RoomBackgroundUpdateStoreTestCase(HomeserverTestCase):
         # Now let's actually drive the updates to completion
         self.wait_for_background_updates()
 
+    def _get_uncached_room_with_stats(self, room_id: str) -> RoomStats:
+        """Call `get_room_with_stats`, dropping any existing cache entry first.
+
+        This leaves the cache holding what is currently in the database.
+        """
+        self.store.get_room_with_stats.invalidate((room_id,))
+        return self._get_room_with_stats(room_id)
+
+    def _get_room_with_stats(self, room_id: str) -> RoomStats:
+        room = self.get_success(self.store.get_room_with_stats(room_id))
+        assert room is not None
+        return room
+
+    def test_background_add_rooms_room_version_column(self) -> None:
+        """Test that the background update to populate the rooms `room_version`
+        column works properly, including for rooms which are already cached.
+        """
+        room_id = self._generate_room(room_version="10")
+        self.get_success(
+            self.store.db_pool.simple_update(
+                table="rooms",
+                keyvalues={"room_id": room_id},
+                updatevalues={"room_version": None},
+                desc="test",
+            )
+        )
+        self.assertIsNone(self._get_uncached_room_with_stats(room_id).version)
+
+        self.run_background_updates(_BackgroundUpdates.ADD_ROOMS_ROOM_VERSION_COLUMN)
+
+        self.assertEqual(self._get_room_with_stats(room_id).version, "10")
+
     def test_background_populate_rooms_creator_column(self) -> None:
         """Test that the background update to populate the rooms creator column
         works properly.
@@ -106,6 +138,9 @@ class RoomBackgroundUpdateStoreTestCase(HomeserverTestCase):
         )
         self.assertEqual(room_creator_before, None)
 
+        # Cache the room without a creator.
+        self.assertIsNone(self._get_uncached_room_with_stats(room_id).creator)
+
         self.run_background_updates(_BackgroundUpdates.POPULATE_ROOMS_CREATOR_COLUMN)
 
         # Make sure the background update filled in the room creator
@@ -118,6 +153,9 @@ class RoomBackgroundUpdateStoreTestCase(HomeserverTestCase):
             )
         )
         self.assertEqual(room_creator_after, self.user_id)
+
+        # ... and that the cached entry was invalidated.
+        self.assertEqual(self._get_room_with_stats(room_id).creator, self.user_id)
 
     def test_background_add_room_type_column(self) -> None:
         """Test that the background update to populate the `room_type` column in
@@ -157,6 +195,9 @@ class RoomBackgroundUpdateStoreTestCase(HomeserverTestCase):
             )
         )
 
+        # Cache the room without a type.
+        self.assertIsNone(self._get_uncached_room_with_stats(room_id).room_type)
+
         self.run_background_updates(_BackgroundUpdates.ADD_ROOM_TYPE_COLUMN)
 
         # Make sure the background update filled in the room type
@@ -169,6 +210,9 @@ class RoomBackgroundUpdateStoreTestCase(HomeserverTestCase):
             )
         )
         self.assertEqual(room_type_after, RoomTypes.SPACE)
+
+        # ... and that the cached entry was invalidated.
+        self.assertEqual(self._get_room_with_stats(room_id).room_type, RoomTypes.SPACE)
 
     def test_populate_stats_broken_rooms(self) -> None:
         """Ensure that re-populating room stats skips broken rooms."""
