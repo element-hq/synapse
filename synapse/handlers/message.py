@@ -1507,6 +1507,9 @@ class EventCreationHandler:
             if len(aggregation_key) > 500:
                 raise SynapseError(400, "Aggregation key is too long")
 
+            if "\x00" in aggregation_key:
+                raise SynapseError(400, "Aggregation key cannot contain null bytes")
+
             already_exists = await self.store.has_user_annotated_event(
                 relation.parent_id, event.type, aggregation_key, event.sender
             )

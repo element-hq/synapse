@@ -188,6 +188,9 @@ class EventValidator:
             if not isinstance(getattr(event, s), str):
                 raise SynapseError(400, "Not '%s' a string type" % (s,))
 
+        if hasattr(event, "state_key") and "\x00" in event.state_key:
+            raise SynapseError(400, "'state_key' cannot contain null bytes")
+
         if not create_event_as_room_id:
             assert event.room_id is not None
             RoomID.from_string(event.room_id)

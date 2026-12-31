@@ -240,6 +240,15 @@ class RelationsTestCase(BaseRelationsTestCase):
             RelationTypes.ANNOTATION, "m.reaction", "a", expected_response_code=400
         )
 
+    def test_deny_null_byte_in_reaction_key(self) -> None:
+        """Test that reaction annotation keys containing null bytes are rejected with 400."""
+        self._send_relation(
+            RelationTypes.ANNOTATION,
+            "m.reaction",
+            key="a\u0000b",
+            expected_response_code=400,
+        )
+
     def test_deny_forked_thread(self) -> None:
         """It is invalid to start a thread off a thread."""
         channel = self._send_relation(

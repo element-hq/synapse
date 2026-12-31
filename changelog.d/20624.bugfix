@@ -1,0 +1,1 @@
+Reject null bytes (`\x00`) in reaction annotation keys and `state_key` with HTTP 400 instead of returning HTTP 500. Contributed by Bharath Krishnamurthy.
