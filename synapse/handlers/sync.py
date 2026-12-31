@@ -3730,10 +3730,14 @@ class SyncHandler:
                     continue
                 if invite_config.get_invite_rule(event.sender) == InviteRule.IGNORE:
                     continue
-                invite = await self.store.get_event(event.event_id)
+                invite = await self.store.get_event(
+                    event.event_id, get_prev_content=True
+                )
                 invited.append(InvitedSyncResult(room_id=event.room_id, invite=invite))
             elif event.membership == Membership.KNOCK:
-                knock = await self.store.get_event(event.event_id)
+                knock = await self.store.get_event(
+                    event.event_id, get_prev_content=True
+                )
                 knocked.append(KnockedSyncResult(room_id=event.room_id, knock=knock))
             elif event.membership in (Membership.LEAVE, Membership.BAN):
                 # Former members of an announcement room get the synthetic join

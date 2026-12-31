@@ -1,0 +1,1 @@
+Add the `state` key to invited and knocked rooms in the `/sync` response, as per [MSC4319](https://github.com/matrix-org/matrix-spec-proposals/pull/4319). Invites that answer a knock over federation now carry the knock as `prev_content`.

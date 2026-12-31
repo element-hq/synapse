@@ -491,7 +491,14 @@ class SyncRestServlet(RestServlet):
             invited_state = list(invited_state)
             # MSC4319: Add the invite itself
             invited_state.append(strip_event(room.invite))
-            invited[room.room_id] = {"invite_state": {"events": invited_state}}
+            invited[room.room_id] = {
+                "invite_state": {"events": invited_state},
+                "state": {"events": [invite]},
+                # FIXME(msc4319): Clients implemented against the unstable prefix
+                # (https://github.com/ruma/ruma/pull/2322) read only this name. Remove
+                # once they read `state`.
+                "org.matrix.msc4319.state": {"events": [invite]},
+            }
 
         return invited
 
@@ -527,6 +534,7 @@ class SyncRestServlet(RestServlet):
 
             # Duplicate the dictionary in order to avoid modifying the original
             unsigned = dict(unsigned)
+            knock["unsigned"] = unsigned
 
             # Extract the stripped room state from the unsigned dict
             # This is for clients to get a little bit of information about
@@ -544,7 +552,12 @@ class SyncRestServlet(RestServlet):
 
             # Build the `knock_state` dictionary, which will contain the state of the
             # room that the client has knocked on
-            knocked[room.room_id] = {"knock_state": {"events": knocked_state}}
+            knocked[room.room_id] = {
+                "knock_state": {"events": knocked_state},
+                "state": {"events": [knock]},
+                # FIXME(msc4319): See `encode_invited`.
+                "org.matrix.msc4319.state": {"events": [knock]},
+            }
 
         return knocked
 
