@@ -257,6 +257,8 @@ class PerDestinationQueue:
         # (room ID, receipt type, user ID, thread ID) tuple.
         self._pending_receipt_edus: list[dict[str, dict[str, dict[str, dict]]]] = []
 
+        self._pending_profile_update_edus: list[dict[str, dict[str, dict]]] = []
+
         # stream_id of last successfully sent to-device message.
         # NB: may be a long or an int.
         self._last_device_stream_id = 0
@@ -369,6 +371,31 @@ class PerDestinationQueue:
                     receipt.room_id: {
                         receipt.receipt_type: {receipt.user_id: serialized_receipt}
                     }
+                }
+            )
+
+        self.mark_new_data()
+
+    def queue_profile_update(self, profile_update: dict) -> None:
+        """Add a profile update to the list to be sent. Doesn't start the transmission
+        loop yet (see flush_read_receipts_for_room).
+
+        Args:
+            profile_update: profile update to be queued
+        """
+        for edu in self._pending_profile_update_edus:
+            # Add to an existing EDU if one is found.
+            if edu["user_id"] == profile_update["user_id"]:
+                # Merge, preferring the new information
+                edu["fields"] = edu["fields"] | profile_update["fields"]
+                break
+        else:
+            # If no matching EDU was found, create a new one, making a clean copy
+            # from the update.
+            self._pending_profile_update_edus.append(
+                {
+                    "user_id": profile_update["user_id"],
+                    "fields": dict(profile_update["fields"]),
                 }
             )
 
@@ -795,6 +822,25 @@ class PerDestinationQueue:
         if not self._pending_receipt_edus:
             self._rrs_pending_flush = False
 
+    def _get_profile_update_edus(self, limit: int) -> Iterable[Edu]:
+        if not self._pending_profile_update_edus:
+            return
+
+        # Send at most limit EDUs for profile updates.
+        for content in self._pending_profile_update_edus[:limit]:
+            yield Edu(
+                origin=self.server_name,
+                destination=self._destination,
+                edu_type=EduTypes.PROFILE_UPDATE,
+                content=content,
+            )
+        self._pending_profile_update_edus = self._pending_profile_update_edus[limit:]
+
+        # If there are still pending profile updates, don't reset the pending flush
+        # flag.
+        if not self._pending_profile_update_edus:
+            self._rrs_pending_flush = False
+
     def _pop_pending_edus(self, limit: int) -> list[Edu]:
         pending_edus = self._pending_edus
         pending_edus, self._pending_edus = pending_edus[:limit], pending_edus[limit:]
@@ -1006,6 +1052,10 @@ class PerDestinationQueue:
 
         pending_edus.extend(device_update_edus)
         edu_limit -= len(device_update_edus)
+
+        # Add profile update EDUs.
+        pending_edus.extend(self._get_profile_update_edus(limit=5))
+        edu_limit = MAX_EDUS_PER_TRANSACTION - len(pending_edus)
 
         # Finally add any other types of EDUs if there is room.
         other_edus = self._pop_pending_edus(edu_limit)

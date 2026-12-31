@@ -52,6 +52,7 @@ from synapse.api.presence import UserPresenceState
 from synapse.federation.sender import AbstractFederationSender, FederationSender
 from synapse.metrics import SERVER_NAME_LABEL, LaterGauge
 from synapse.replication.tcp.streams.federation import FederationStream
+from synapse.storage.databases.main.profile import ProfileUpdate
 from synapse.types import JsonDict, ReadReceipt, RoomStreamToken, StrCollection
 from synapse.util.duration import Duration
 from synapse.util.metrics import Measure
@@ -252,6 +253,14 @@ class FederationRemoteSendQueue(AbstractFederationSender):
 
         Args:
             receipt:
+        """
+        # nothing to do here: the replication listener will handle it.
+
+    async def send_profile_update(self, profile_update: ProfileUpdate) -> None:
+        """As per FederationSender
+
+        Args:
+            profile_update:
         """
         # nothing to do here: the replication listener will handle it.
 

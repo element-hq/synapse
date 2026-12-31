@@ -134,6 +134,7 @@ import logging
 from collections import OrderedDict
 from typing import (
     TYPE_CHECKING,
+    Any,
     Collection,
     Hashable,
     Iterable,
@@ -146,7 +147,13 @@ from prometheus_client import Counter
 from twisted.internet import defer
 
 import synapse.metrics
-from synapse.api.constants import EventTypes, Membership
+from synapse.api.constants import (
+    EventTypes,
+    Membership,
+    ProfileFields,
+    ProfileUpdateAction,
+)
+from synapse.api.errors import StoreError
 from synapse.api.presence import UserPresenceState
 from synapse.events import EventBase
 from synapse.events.py_protocol import supports_msc4242_state_dag
@@ -167,11 +174,13 @@ from synapse.metrics import (
 from synapse.metrics.background_process_metrics import (
     wrap_as_background_process,
 )
+from synapse.storage.databases.main.profile import ProfileUpdate
 from synapse.types import (
     JsonDict,
     ReadReceipt,
     RoomStreamToken,
     StrCollection,
+    UserID,
     get_domain_from_id,
 )
 from synapse.util.clock import Clock
@@ -254,6 +263,15 @@ class AbstractFederationSender(metaclass=abc.ABCMeta):
 
         Args:
             receipt: receipt to be sent
+        """
+        raise NotImplementedError()
+
+    @abc.abstractmethod
+    async def send_profile_update(self, profile_update: ProfileUpdate) -> None:
+        """Send a profile update to any other interested servers
+
+        Args:
+            profile_update: profile update to be sent
         """
         raise NotImplementedError()
 
@@ -994,6 +1012,88 @@ class FederationSender(AbstractFederationSender):
 
             # ... and schedule the destination to be woken up.
             self._destination_wakeup_queue.add_to_queue(domain)
+
+    async def send_profile_update(self, profile_update: ProfileUpdate) -> None:
+        """Send a profile update to any other interested servers
+
+        Args:
+            profile_update: profile update to be sent
+        """
+        if not profile_update.affected_fields:
+            return
+
+        if profile_update.action != ProfileUpdateAction.UPDATE:
+            return
+
+        # Get the rooms
+        rooms = await self.store.get_rooms_for_user(profile_update.user_id)
+        if not rooms:
+            return
+
+        # Figure out domains
+        # TODO this whole section is copied from the receipts side above,
+        # consider unifying into a method?
+        domains_set: set[str] = set()
+        for room in rooms:
+            # TODO surely we can avoid this loop somehow?
+            # Work out which remote servers should be poked and poke them.
+            domains_set.update(
+                await self._storage_controllers.state.get_current_hosts_in_room_or_partial_state_approximation(
+                    room
+                )
+            )
+        domains: StrCollection = [
+            d
+            for d in domains_set
+            if not self.is_mine_server_name(d)
+            and self._federation_shard_config.should_handle(self._instance_name, d)
+        ]
+
+        domains = await filter_destinations_by_retry_limiter(
+            domains,
+            clock=self.clock,
+            store=self.store,
+            retry_due_within_ms=CATCHUP_RETRY_INTERVAL,
+        )
+
+        if not domains:
+            return
+
+        # Get the current field value
+        # TODO refactor store so we can use one method
+        user_id = UserID.from_string(profile_update.user_id)
+        profileinfo = await self.store.get_profileinfo(user_id)
+        try:
+            extra_fields = await self.store.get_profile_fields(user_id)
+        except StoreError as e:
+            if e.code != 404:
+                raise
+            # The whole profile has been deleted since the update was made.
+            extra_fields = {}
+
+        # TODO better typing
+        update: dict[str, Any] = {
+            "user_id": user_id.to_string(),
+            "fields": {},
+        }
+        # We send the current values, so the field may have been removed.
+        # Removed fields are sent as `null`.
+        for field in profile_update.affected_fields:
+            if field == ProfileFields.DISPLAYNAME:
+                update["fields"][field] = profileinfo.display_name
+            elif field == ProfileFields.AVATAR_URL:
+                update["fields"][field] = profileinfo.avatar_url
+            else:
+                update["fields"][field] = extra_fields.get(field)
+
+        # Queue
+        for domain in domains:
+            # Add to destination queue and wake the destination up
+            queue = self._get_per_destination_queue(domain)
+            if queue is None:
+                continue
+            queue.queue_profile_update(update)
+            queue.attempt_new_transaction()
 
     async def send_presence_to_destinations(
         self, states: Iterable[UserPresenceState], destinations: Iterable[str]

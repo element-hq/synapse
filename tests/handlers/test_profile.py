@@ -19,19 +19,23 @@
 #
 #
 from typing import Any, Awaitable, Callable
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, Mock, patch
 
 from parameterized import parameterized
 
+from twisted.internet.defer import Deferred
 from twisted.internet.testing import MemoryReactor
 
 import synapse.types
 from synapse.api.constants import (
+    EduTypes,
     EventTypes,
     ProfileFields,
     ProfileUpdateAction,
 )
 from synapse.api.errors import AuthError, Codes, SynapseError
+from synapse.logging.context import make_deferred_yieldable
+from synapse.replication.tcp.streams._base import ProfileUpdatesStream
 from synapse.rest import admin
 from synapse.rest.client import knock, login, room
 from synapse.server import HomeServer
@@ -44,6 +48,242 @@ from synapse.util.task_scheduler import TaskStatus
 
 from tests import unittest
 from tests.unittest import override_config
+
+
+def _expect_edu_transaction(
+    edu_type: str, content: JsonDict, origin: str = "test"
+) -> JsonDict:
+    return {
+        "origin": origin,
+        "origin_server_ts": ANY,
+        "pdus": [],
+        "edus": [{"edu_type": edu_type, "content": content}],
+    }
+
+
+class ProfileFederationTestCase(unittest.HomeserverTestCase):
+    """Tests sending profile updates over federation."""
+
+    servlets = [
+        admin.register_servlets,
+    ]
+
+    def make_homeserver(self, reactor: MemoryReactor, clock: Clock) -> HomeServer:
+        # Transaction IDs are based on the time the homeserver was created, so start
+        # from a known time.
+        self.reactor.pump((1000,))
+
+        self.mock_federation_client = AsyncMock(spec=["put_json", "agent"])
+        self.mock_federation_client.put_json = AsyncMock(return_value={})
+
+        return self.setup_test_homeserver(
+            federation_http_client=self.mock_federation_client,
+        )
+
+    def prepare(self, reactor: MemoryReactor, clock: Clock, hs: HomeServer) -> None:
+        self.handler = hs.get_profile_handler()
+
+        self.frank = UserID.from_string("@1234abcd:test")
+        self.register_user(self.frank.localpart, "frankpassword")
+
+        # Pretend that Frank shares a room with a user on a remote server.
+        self.hosts_in_room = {"test", "remote"}
+        hs.get_datastores().main.get_rooms_for_user = AsyncMock(
+            return_value=frozenset({"!room:test"})
+        )
+        hs.get_storage_controllers().state.get_current_hosts_in_room_or_partial_state_approximation = AsyncMock(  # type: ignore[method-assign]
+            return_value=self.hosts_in_room
+        )
+
+    @override_config(
+        {
+            "include_profile_updates_in_sync": True,
+            "federation_sender_instances": None,
+        }
+    )
+    def test_profile_update_edu_delivered(self) -> None:
+        """Profile updates are added to the federation queue for EDU sending."""
+        self.get_success(
+            self.handler.set_field(
+                target_user=self.frank,
+                requester=synapse.types.create_requester(self.frank),
+                field_name=ProfileFields.DISPLAYNAME,
+                new_value="Frank",
+            )
+        )
+        self.reactor.advance(0)
+        self.mock_federation_client.put_json.assert_called_once_with(
+            "remote",
+            path="/_matrix/federation/v1/send/1000000",
+            data=_expect_edu_transaction(
+                EduTypes.PROFILE_UPDATE,
+                content={
+                    "user_id": self.frank.to_string(),
+                    "fields": {
+                        "displayname": "Frank",
+                    },
+                },
+            ),
+            json_data_callback=ANY,
+            long_retries=True,
+            try_trailing_slash_on_400=True,
+            backoff_on_all_error_codes=True,
+        )
+
+    def _set_frank_field(self, field_name: str, new_value: str) -> None:
+        self.get_success(
+            self.handler.set_field(
+                target_user=self.frank,
+                requester=synapse.types.create_requester(self.frank),
+                field_name=field_name,
+                new_value=new_value,
+            )
+        )
+
+    def _block_sending_to(self, blocked_destination: str) -> "Deferred[None]":
+        """Make transactions to the given destination hang until the returned deferred
+        is resolved."""
+        unblock: "Deferred[None]" = Deferred()
+
+        async def put_json(destination: str, **kwargs: Any) -> JsonDict:
+            if destination == blocked_destination:
+                await make_deferred_yieldable(unblock)
+            return {}
+
+        self.mock_federation_client.put_json.side_effect = put_json
+        return unblock
+
+    def _get_sent_edus(self, destination: str) -> list[list[JsonDict]]:
+        """Get the EDUs in each transaction sent to the given destination."""
+        return [
+            call.kwargs["data"]["edus"]
+            for call in self.mock_federation_client.put_json.call_args_list
+            if call.args[0] == destination
+        ]
+
+    def _profile_edu(self, fields: JsonDict) -> JsonDict:
+        return {
+            "edu_type": EduTypes.PROFILE_UPDATE,
+            "content": {"user_id": self.frank.to_string(), "fields": fields},
+        }
+
+    @override_config(
+        {
+            "include_profile_updates_in_sync": True,
+            "federation_sender_instances": None,
+        }
+    )
+    def test_profile_update_edu_merges_multiple_updates(self) -> None:
+        """Updates queued while a transaction is in flight are merged into one EDU."""
+        unblock = self._block_sending_to("remote")
+
+        # The first update is sent immediately, and the rest have to wait for it.
+        self._set_frank_field(ProfileFields.DISPLAYNAME, "Frank")
+        self._set_frank_field(ProfileFields.DISPLAYNAME, "Frank 2")
+        self._set_frank_field("somethingelse", "a value")
+        self._set_frank_field(ProfileFields.DISPLAYNAME, "Frank 3")
+        first_transaction = [self._profile_edu({"displayname": "Frank"})]
+        self.assertEqual(self._get_sent_edus("remote"), [first_transaction])
+
+        unblock.callback(None)
+        self.pump()
+
+        # The latest value should win for fields that were updated multiple times.
+        self.assertEqual(
+            self._get_sent_edus("remote"),
+            [
+                first_transaction,
+                [
+                    self._profile_edu(
+                        {"displayname": "Frank 3", "somethingelse": "a value"}
+                    )
+                ],
+            ],
+        )
+
+    @override_config(
+        {
+            "include_profile_updates_in_sync": True,
+            "federation_sender_instances": None,
+        }
+    )
+    def test_profile_update_edu_delivered_for_deleted_field(self) -> None:
+        """Removed fields are sent as `null`."""
+        self._set_frank_field("somethingelse", "a value")
+        self.mock_federation_client.put_json.reset_mock()
+
+        self.get_success(
+            self.handler.delete_profile_field(
+                target_user=self.frank,
+                requester=synapse.types.create_requester(self.frank),
+                field_name="somethingelse",
+            )
+        )
+        self.pump()
+
+        self.assertEqual(
+            self._get_sent_edus("remote"),
+            [[self._profile_edu({"somethingelse": None})]],
+        )
+
+    def _replicate_frank_updates(self, *field_names: str) -> None:
+        """Pretend that another instance changed the given fields, each in their own
+        row of a single batch."""
+        store = self.hs.get_datastores().main
+        # This doesn't work with `get_rooms_for_user` mocked out.
+        store.get_rooms_for_users = AsyncMock(return_value={})  # type: ignore[method-assign]
+
+        self.get_success(
+            self.hs.get_replication_data_handler().on_rdata(
+                ProfileUpdatesStream.NAME,
+                "another_instance",
+                store.get_max_profile_updates_stream_id() + 1,
+                [
+                    ProfileUpdatesStream.parse_row(
+                        [self.frank.to_string(), ProfileUpdateAction.UPDATE, [name]]
+                    )
+                    for name in field_names
+                ],
+            )
+        )
+        self.pump()
+
+    @override_config(
+        {
+            "include_profile_updates_in_sync": True,
+            "federation_sender_instances": None,
+        }
+    )
+    def test_profile_updates_from_replication_with_deleted_field(self) -> None:
+        """A removed field doesn't stop other replicated updates from being sent."""
+        self._set_frank_field("somethingelse", "a value")
+        self.mock_federation_client.put_json.reset_mock()
+
+        self._replicate_frank_updates("deleted", "somethingelse")
+
+        merged_fields: JsonDict = {}
+        for edus in self._get_sent_edus("remote"):
+            for edu in edus:
+                self.assertEqual(edu["content"]["user_id"], self.frank.to_string())
+                merged_fields.update(edu["content"]["fields"])
+        self.assertEqual(merged_fields, {"deleted": None, "somethingelse": "a value"})
+
+    @override_config(
+        {
+            "include_profile_updates_in_sync": True,
+            "federation_sender_instances": None,
+        }
+    )
+    def test_profile_updates_from_replication_with_deleted_profile(self) -> None:
+        """Fields are sent as removed if the whole profile has since been deleted."""
+        self.get_success(self.hs.get_datastores().main.delete_profile(self.frank))
+
+        self._replicate_frank_updates("somethingelse")
+
+        self.assertEqual(
+            self._get_sent_edus("remote"),
+            [[self._profile_edu({"somethingelse": None})]],
+        )
 
 
 class ProfileTestCase(unittest.HomeserverTestCase):

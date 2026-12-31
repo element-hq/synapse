@@ -210,6 +210,7 @@ class EduTypes:
     SIGNING_KEY_UPDATE: Final = "m.signing_key_update"
     UNSTABLE_SIGNING_KEY_UPDATE: Final = "org.matrix.signing_key_update"
     DIRECT_TO_DEVICE: Final = "m.direct_to_device"
+    PROFILE_UPDATE: Final = "uk.tcpip.msc4259.profile"
 
 
 class RejectedReason:

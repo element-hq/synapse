@@ -522,6 +522,13 @@ class FederationSenderHandler:
             hosts = {row.entity for row in rows if not row.entity.startswith("@")}
             await self.federation_sender.send_device_messages(hosts)
 
+        elif stream_name == ProfileUpdatesStream.NAME:
+            for row in rows:
+                # Only send for our own users
+                if not self._is_mine_id(row.user_id):
+                    continue
+                await self.federation_sender.send_profile_update(row)
+
     async def _on_new_receipts(
         self, rows: Iterable[ReceiptsStream.ReceiptsStreamRow]
     ) -> None:

@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING
 
 from twisted.internet.defer import CancelledError
 
-from synapse.api.constants import ProfileFields
+from synapse.api.constants import ProfileFields, ProfileUpdateAction
 from synapse.api.errors import (
     AuthError,
     Codes,
@@ -39,6 +39,7 @@ from synapse.replication.http.profile import (
     ReplicationProfileSetField,
 )
 from synapse.storage.databases.main.media_repository import LocalMedia, RemoteMedia
+from synapse.storage.databases.main.profile import ProfileUpdate
 from synapse.storage.roommember import ProfileInfo
 from synapse.types import (
     JsonDict,
@@ -92,6 +93,14 @@ class ProfileHandler:
         hs.get_federation_registry().register_query_handler(
             "profile", self.on_profile_query
         )
+
+        # We only need to poke the federation sender explicitly if it's on the
+        # same instance. Other federation sender instances will get notified by
+        # `synapse.app.generic_worker.FederationSenderHandler` when it sees it
+        # in the profile updates stream.
+        self.federation_sender = None
+        if hs.should_send_federation():
+            self.federation_sender = hs.get_federation_sender()
 
         self.user_directory_handler = hs.get_user_directory_handler()
         self.request_ratelimiter = hs.get_request_ratelimiter()
@@ -488,6 +497,9 @@ class ProfileHandler:
 
         Profile update streams are NOT updated in any way; this happens when the
         event persister processes the room leave events triggered elsewhere as above.
+
+        TODO due to MSC4259 including federation of profile fields, we might want
+        to change the above assumption and include deleted fields due to deactivation?
         """
         if not self.hs.is_mine(target_user):
             raise SynapseError(400, "User is not hosted on this homeserver")
@@ -743,6 +755,34 @@ class ProfileHandler:
                     users=[target_user],
                 )
 
+            await self._send_update_over_federation(target_user, field_name, stream_id)
+
+    async def _send_update_over_federation(
+        self, target_user: UserID, field_name: str, stream_id: int
+    ) -> None:
+        """Queue sending a profile field change to other servers, if we're the
+        federation sender.
+
+        If we're not the federation sender, the right instance will pick up this update
+        via replication.
+
+        Args:
+            target_user: The user whose profile was changed.
+            field_name: The name of the field that was set or removed.
+            stream_id: The profile updates stream ID of the change.
+        """
+        if not self.federation_sender:
+            return
+
+        await self.federation_sender.send_profile_update(
+            ProfileUpdate(
+                stream_id=stream_id,
+                user_id=target_user.to_string(),
+                action=ProfileUpdateAction.UPDATE,
+                affected_fields=frozenset([field_name]),
+            )
+        )
+
     async def set_profile_field(
         self,
         *,
@@ -895,6 +935,8 @@ class ProfileHandler:
                     stream_id,
                     users=[target_user],
                 )
+
+            await self._send_update_over_federation(target_user, field_name, stream_id)
 
     async def on_profile_query(self, args: JsonDict) -> JsonDict:
         """Handles federation profile query requests."""
