@@ -3752,6 +3752,19 @@ class SyncHandler:
 
                 left_or_banned.append(event)
 
+        if left_or_banned and not sync_config.filter_collection.lazy_load_members():
+            # As with joined rooms in get_sync_result_builder, working out their
+            # state could block until the room is fully stated, possibly forever.
+            # Invites and knocks do not need room state.
+            partial_state_rooms = await self.store.is_partial_state_room_batched(
+                {event.room_id for event in left_or_banned}
+            )
+            left_or_banned = [
+                event
+                for event in left_or_banned
+                if not partial_state_rooms[event.room_id]
+            ]
+
         membership_events = await self.store.get_events(
             [event.event_id for event in left_or_banned]
         )

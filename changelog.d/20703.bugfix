@@ -1,0 +1,1 @@
+Fix a bug where an initial `/sync` without lazy-loading of members could hang if the user had left, or been kicked or banned from, a room whose state was still partial (faster joins). Contributed by Lenin Mookiah.

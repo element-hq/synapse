@@ -66,7 +66,10 @@ from synapse.util.duration import Duration
 import tests.unittest
 import tests.utils
 from tests.test_utils.event_builders import make_test_pdu_event
-from tests.test_utils.event_injection import inject_member_event
+from tests.test_utils.event_injection import (
+    inject_member_event,
+    mark_event_as_partial_state,
+)
 from tests.unittest import override_config
 
 _request_key = 0
@@ -885,6 +888,59 @@ class SyncTestCase(tests.unittest.HomeserverTestCase):
         else:
             # ... And the state should be empty
             self.assertEqual(sync_room_result.state, {})
+
+    @parameterized.expand(
+        [
+            ("kick", Membership.LEAVE),
+            ("ban", Membership.BAN),
+        ]
+    )
+    def test_initial_sync_partial_state_departure(
+        self, _: str, membership: str
+    ) -> None:
+        alice = self.register_user("alice", "password")
+        alice_tok = self.login(alice, "password")
+        bob = self.register_user("bob", "password")
+        bob_tok = self.login(bob, "password")
+
+        left_room = self.helper.create_room_as(bob, tok=bob_tok)
+        self.helper.join(left_room, alice, tok=alice_tok)
+        departure = self.helper.change_membership(
+            left_room, bob, alice, membership, tok=bob_tok
+        )["event_id"]
+        self.get_success(mark_event_as_partial_state(self.hs, departure, left_room))
+
+        invited_room = self.helper.create_room_as(bob, tok=bob_tok)
+        invite = self.helper.invite(invited_room, bob, alice, tok=bob_tok)["event_id"]
+        self.get_success(mark_event_as_partial_state(self.hs, invite, invited_room))
+
+        for lazy in (True, False):
+            with self.subTest(lazy_load_members=lazy):
+                result = self.get_success(
+                    self.sync_handler.wait_for_sync_for_user(
+                        create_requester(alice),
+                        generate_sync_config(
+                            alice,
+                            filter_collection=FilterCollection(
+                                self.hs,
+                                {"room": {"state": {"lazy_load_members": lazy}}},
+                            ),
+                            use_state_after=self.use_state_after,
+                        ),
+                        request_key=generate_request_key(),
+                    )
+                )
+                self.assertEqual(
+                    [(r.room_id, r.invite.event_id) for r in result.invited],
+                    [(invited_room, invite)],
+                )
+                self.assertEqual(
+                    [
+                        (r.room_id, r.timeline.events[-1].event.event_id)
+                        for r in result.archived
+                    ],
+                    [(left_room, departure)] if lazy else [],
+                )
 
     def test_state_after_leave_last_local_user(self) -> None:
         """When the leaving user is the last local user in the room (causing the
