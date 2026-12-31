@@ -54,7 +54,7 @@ from synapse.types import JsonDict
 from synapse.util.clock import Clock
 
 from tests import unittest
-from tests.events.utils import make_test_event  # type: ignore[import-untyped]
+from tests.test_utils.event_builders import make_test_event
 from tests.unittest import logcontext_clean, override_config
 
 
