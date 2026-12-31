@@ -3944,6 +3944,7 @@ class SyncHandler:
                 )
             ]
 
+            # Skip the room when there is nothing to report.
             if not (
                 always_include
                 or batch
@@ -3951,6 +3952,10 @@ class SyncHandler:
                 or ephemeral
                 or full_state
                 or sticky_event_ids
+                # `state_after` is not subject to the timeline filter: the room's
+                # new events may have changed its state even though none of them
+                # are in `batch`.
+                or (sync_config.use_state_after and events)
             ):
                 return
 
