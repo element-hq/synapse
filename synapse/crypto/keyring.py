@@ -38,6 +38,7 @@ from unpaddedbase64 import decode_base64
 
 from twisted.internet import defer
 
+from synapse.api.constants import POLICY_SERVER_KEY_ID
 from synapse.api.errors import (
     Codes,
     HttpResponseException,
@@ -310,13 +311,19 @@ class Keyring:
         event: EventBase,
         validity_time: int,
     ) -> None:
-        await self.process_request(
-            VerifyJsonRequest.from_event(
-                server_name,
-                event,
-                validity_time,
-            )
+        verify_request = VerifyJsonRequest.from_event(
+            server_name,
+            event,
+            validity_time,
         )
+        # Policy server signatures are verified separately against the key in
+        # `m.room.policy`, and `ed25519:policy_server` is not served over
+        # `/_matrix/key/v2/*`. Ignore it here to avoid repeated uncached key fetches.
+        verify_request = attr.evolve(
+            verify_request,
+            key_ids=[k for k in verify_request.key_ids if k != POLICY_SERVER_KEY_ID],
+        )
+        await self.process_request(verify_request)
 
     async def process_request(self, verify_request: VerifyJsonRequest) -> None:
         """Processes the `VerifyJsonRequest`. Raises if the object is not signed

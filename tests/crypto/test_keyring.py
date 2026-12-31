@@ -20,7 +20,7 @@
 #
 import time
 from typing import Any, cast
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import attr
 import canonicaljson
@@ -34,7 +34,9 @@ from twisted.internet.defer import Deferred, ensureDeferred
 from twisted.internet.testing import MemoryReactor
 
 from synapse.api.errors import SynapseError
+from synapse.api.room_versions import RoomVersions
 from synapse.crypto import keyring
+from synapse.crypto.event_signing import compute_event_signature
 from synapse.crypto.keyring import (
     PerspectivesKeyFetcher,
     ServerKeyFetcher,
@@ -52,6 +54,7 @@ from synapse.types import JsonDict
 from synapse.util.clock import Clock
 
 from tests import unittest
+from tests.test_utils.event_builders import make_test_event
 from tests.unittest import logcontext_clean, override_config
 
 
@@ -237,6 +240,52 @@ class KeyringTestCase(unittest.HomeserverTestCase):
         d = kr.verify_json_for_server("server9", json1, 500)
         # self.assertFalse(d.called)
         self.get_success(d)
+
+    def test_verify_event_for_server_ignores_policy_server_key(self) -> None:
+        """`ed25519:policy_server` signatures should be ignored by
+        `verify_event_for_server` to avoid uncached key fetches over federation.
+        """
+        key1 = signedjson.key.generate_signing_key("1")
+        policy_key = signedjson.key.generate_signing_key("policy_server")
+
+        mock_fetcher = AsyncMock()
+        mock_fetcher.get_keys.return_value = {
+            get_key_id(key1): FetchKeyResult(
+                verify_key=get_verify_key(key1), valid_until_ts=1000
+            )
+        }
+        kr = keyring.Keyring(self.hs, test_only_key_fetchers=[mock_fetcher])
+
+        # Event signed with both a normal server key and ed25519:policy_server
+        event = make_test_event(sender="@alice:server9", room_version=RoomVersions.V11)
+        for key in (key1, policy_key):
+            event.signatures.update(compute_event_signature(event, "server9", key))
+        self.assertEqual(len(event.signatures["server9"]), 2)
+
+        self.get_success(kr.verify_event_for_server("server9", event, 500))
+
+        # Ensure we only requested the normal signing key, not ed25519:policy_server
+        mock_fetcher.get_keys.assert_called_once_with(
+            "server9", [get_key_id(key1)], 500
+        )
+
+    def test_verify_event_for_server_rejects_policy_server_key_only(self) -> None:
+        """An event signed only with `ed25519:policy_server` should be rejected
+        without fetching keys over federation.
+        """
+        policy_key = signedjson.key.generate_signing_key("policy_server")
+
+        mock_fetcher = AsyncMock()
+        kr = keyring.Keyring(self.hs, test_only_key_fetchers=[mock_fetcher])
+
+        event = make_test_event(sender="@alice:server9", room_version=RoomVersions.V11)
+        event.signatures.update(compute_event_signature(event, "server9", policy_key))
+
+        self.get_failure(
+            kr.verify_event_for_server("server9", event, 500),
+            SynapseError,
+        )
+        mock_fetcher.get_keys.assert_not_called()
 
     def _store_key_from_notary(
         self,

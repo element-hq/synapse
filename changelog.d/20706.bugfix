@@ -1,0 +1,1 @@
+Skip the `ed25519:policy_server` key when verifying events received over federation, to avoid unnecessary key requests. Contributed by Bharath Krishnamurthy.
