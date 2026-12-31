@@ -1,0 +1,1 @@
+Refactor `MediaStorage.fetch_media` to try the local provider and storage providers in a single loop. Refactor `MediaRepository` to share the code that removes media files and thumbnails from disk. Contributed by @famedly @itsoyou.
