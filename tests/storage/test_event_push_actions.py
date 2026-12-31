@@ -371,7 +371,8 @@ class EventPushActionsStoreTestCase(HomeserverTestCase):
         _assert_count(0)
 
     def test_repro_20708_leave_reinvite_rejoin_receipt_on_membership(self) -> None:
-        user_id, token, other_user_id, other_token, room_id = (
+        # Unpack in reverse so other_user_id is the room creator and can re-invite user_id.
+        other_user_id, other_token, user_id, token, room_id = (
             self._create_users_and_room()
         )
 
