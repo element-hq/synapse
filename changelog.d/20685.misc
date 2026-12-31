@@ -1,0 +1,1 @@
+Refactor `MediaRepository` to share the remote media download code between the federation and legacy media endpoints. Contributed by @famedly @itsoyou.
