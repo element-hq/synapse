@@ -721,6 +721,16 @@ class UserRegisterServlet(RestServlet):
                 HTTPStatus.BAD_REQUEST, "refresh_token must be a boolean"
             )
 
+        device_id = body.get("device_id")
+        if device_id is not None and (
+            not isinstance(device_id, str) or len(device_id) > 512
+        ):
+            raise SynapseError(
+                HTTPStatus.BAD_REQUEST,
+                "device_id must be a string no longer than 512 characters.",
+                errcode=Codes.INVALID_PARAM,
+            )
+
         # Reuse the parts of RegisterRestServlet to reduce code duplication
         from synapse.rest.client.register import RegisterRestServlet
 

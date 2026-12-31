@@ -25,6 +25,12 @@ body containing the nonce, username, password, whether they are an admin
 (optional, False by default), and a HMAC digest of the content. Also you can
 set the displayname (optional, `username` by default).
 
+Unless `inhibit_login` is set to `true`, registration also logs the new user
+in and returns an access token. As with the client login API, you can specify
+the `device_id` for that session (a string of at most 512 characters) and an
+`initial_device_display_name`. If `device_id` is omitted, Synapse generates
+one.
+
 As an example:
 
 ```
