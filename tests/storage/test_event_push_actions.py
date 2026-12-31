@@ -422,7 +422,7 @@ class EventPushActionsStoreTestCase(HomeserverTestCase):
                 user_id,
             )
         )
-        self.assertEqual(sync_counts.main.notify_count, 0)
+        self.assertEqual(sync_counts.main_timeline.notify_count, 0)
         self.assertEqual(badge_counts.get(room_id, 0), 0)
 
     def test_count_aggregation_receipt_before_first_rotation(self) -> None:
