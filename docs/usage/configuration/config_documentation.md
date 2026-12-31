@@ -4729,7 +4729,7 @@ This setting has the following sub-options:
 
 * `enabled` (boolean): Whether to use Redis support. Defaults to `false`.
 
-* `host` (string): Optional host to use to connect to Redis. Defaults to `"localhost"`.
+* `host` (string): Hostname or IP address to use to connect to Redis. Both IPv4 and IPv6 are supported. Defaults to `"localhost"`.
 
 * `port` (integer): Optional port to use to connect to Redis. Defaults to `6379`.
 

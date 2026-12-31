@@ -32,8 +32,11 @@ from txredisapi import (
 )
 from zope.interface import implementer
 
+from twisted.application.internet import ClientService, backoffPolicy
 from twisted.internet.address import IPv4Address, IPv6Address
-from twisted.internet.interfaces import IAddress, IConnector
+from twisted.internet.endpoints import HostnameEndpoint
+from twisted.internet.interfaces import IAddress, IConnector, IProtocolFactory
+from twisted.protocols.tls import TLSMemoryBIOFactory
 from twisted.python.failure import Failure
 
 from synapse.logging.context import PreserveLoggingContext, make_deferred_yieldable
@@ -322,6 +325,29 @@ class SynapseRedisFactory(RedisFactory):
 
         hs.get_clock().looping_call(self._send_ping, Duration(seconds=30))
 
+    def connect_tcp(self, host: str, port: int) -> None:
+        """Connect to Redis using both IPv4 and IPv6 DNS records."""
+        reactor = self.hs.get_reactor()
+        factory: IProtocolFactory = self
+        if self.hs.config.redis.redis_use_tls:
+            factory = TLSMemoryBIOFactory(
+                ClientContextFactory(self.hs.config.redis), True, self
+            )
+
+        # HostnameEndpoint supports AAAA records, unlike reactor.connectTCP.
+        # Endpoints don't call ReconnectingClientFactory's retry hooks, so use
+        # ClientService to reconnect (and resolve the hostname again) on loss.
+        service = ClientService(
+            HostnameEndpoint(reactor, host, port),
+            factory,
+            retryPolicy=backoffPolicy(maxDelay=self.maxDelay),
+            clock=reactor,
+        )
+        self.hs.register_async_shutdown_handler(
+            phase="before", eventType="shutdown", shutdown_func=service.stopService
+        )
+        service.startService()
+
     @wrap_as_background_process("redis_ping")
     async def _send_ping(self) -> None:
         for connection in self.pool:
@@ -450,26 +476,7 @@ def lazyConnection(
     )
     factory.continueTrying = reconnect
 
-    reactor = hs.get_reactor()
-
-    if hs.config.redis.redis_use_tls:
-        ssl_context_factory = ClientContextFactory(hs.config.redis)
-        reactor.connectSSL(
-            host,
-            port,
-            factory,
-            ssl_context_factory,
-            timeout=30,
-            bindAddress=None,
-        )
-    else:
-        reactor.connectTCP(
-            host,
-            port,
-            factory,
-            timeout=30,
-            bindAddress=None,
-        )
+    factory.connect_tcp(host, port)
 
     return factory.handler
 

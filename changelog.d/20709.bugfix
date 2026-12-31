@@ -1,0 +1,1 @@
+Fix a bug that prevented workers from connecting to Redis when its hostname resolved only to IPv6 addresses.

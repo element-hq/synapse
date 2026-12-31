@@ -49,7 +49,6 @@ from synapse.replication.tcp.commands import (
     UserIpCommand,
     UserSyncCommand,
 )
-from synapse.replication.tcp.context import ClientContextFactory
 from synapse.replication.tcp.protocol import IReplicationConnection
 from synapse.replication.tcp.streams import (
     STREAMS_MAP,
@@ -433,24 +432,8 @@ class ReplicationCommandHandler:
                 checkPID=False,
             )
 
-        elif hs.config.redis.redis_use_tls:
-            ssl_context_factory = ClientContextFactory(hs.config.redis)
-            reactor.connectSSL(
-                redis_config.redis_host,
-                redis_config.redis_port,
-                self._factory,
-                ssl_context_factory,
-                timeout=30,
-                bindAddress=None,
-            )
         else:
-            reactor.connectTCP(
-                redis_config.redis_host,
-                redis_config.redis_port,
-                self._factory,
-                timeout=30,
-                bindAddress=None,
-            )
+            self._factory.connect_tcp(redis_config.redis_host, redis_config.redis_port)
 
     def get_streams(self) -> dict[str, Stream]:
         """Get a map from stream name to all streams."""
