@@ -1005,6 +1005,7 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
 
         is_host_in_room = await self._is_host_in_room(partial_state_before_join)
 
+        oob_invite: EventBase | None = None
         if (
             effective_membership_state == Membership.LEAVE
             and is_host_in_room
@@ -1073,7 +1074,13 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
                     same_content = content == old_state.content
                     same_membership = old_membership == effective_membership_state
                     same_sender = requester.user.to_string() == old_state.sender
-                    if same_sender and same_membership and same_content:
+                    if (
+                        same_sender
+                        and same_membership
+                        and same_content
+                        # The user is rejecting an invite they got after `old_state`
+                        and oob_invite is None
+                    ):
                         # duplicate event.
                         # we know it was persisted, so must have a stream ordering.
                         assert old_state.internal_metadata.stream_ordering
@@ -1363,8 +1370,8 @@ class RoomMemberHandler(metaclass=abc.ABCMeta):
         `prev_event_ids`, would pass the auth rules.
 
         This mirrors how `EventBuilder.build` picks the auth events for the leave: the
-        user's membership from the room state, plus their out-of-band invite if the room
-        state allows it. Keep the two in sync.
+        user's out-of-band invite if the room state allows it, otherwise their membership
+        from the room state. Keep the two in sync.
 
         Must only be called when this server is in the room: otherwise `state_ids`
         isn't the room state.

@@ -44,7 +44,7 @@ from synapse.http.matrixfederationclient import (
 )
 from synapse.http.types import QueryParams
 from synapse.rest import admin
-from synapse.rest.client import login, room, sync
+from synapse.rest.client import knock, login, room, sync
 from synapse.server import HomeServer
 from synapse.types import JsonDict, MutableStateMap, StateMap, create_requester
 from synapse.types.handlers.sliding_sync import (
@@ -883,6 +883,7 @@ class _OutOfBandInviteTestCase(unittest.FederatingHomeserverTestCase):
 
     servlets = [
         admin.register_servlets,
+        knock.register_servlets,
         login.register_servlets,
         room.register_servlets,
         sync.register_servlets,
@@ -1139,15 +1140,12 @@ class OutOfBandInviteNotInRoomStateTests(_OutOfBandInviteTestCase):
         self.assertEqual(membership, Membership.LEAVE)
         self.assertEqual(member_event_id, leave_event.event_id)
 
-    def test_can_join_with_valid_invite_not_yet_received_over_send(self) -> None:
-        """
-        A valid invite from a remote member of the room, which we have received over
-        `/invite` but not yet over `/send`, can still be used to join (#18075).
-        """
-        room_version = RoomVersions.V12
-        room_id = self._alice_creates_private_room(room_version)
-
-        # rita joins from the remote server
+    def _send_valid_invite_not_yet_received_over_send(
+        self, room_id: str, room_version: RoomVersion, *, target: str
+    ) -> str:
+        """Join rita to the room, then send an invite to `target` from her over
+        federation `/invite` only. The room state allows the invite, but it isn't part
+        of the room state."""
         self.get_success(
             event_injection.inject_member_event(
                 self.hs, room_id, self.alice, Membership.INVITE, target=self.rita
@@ -1161,18 +1159,55 @@ class OutOfBandInviteNotInRoomStateTests(_OutOfBandInviteTestCase):
         state = self.get_success(
             self.storage_controllers.state.get_current_state_ids(room_id)
         )
+        auth_events = [
+            state[(EventTypes.PowerLevels, "")],
+            state[(EventTypes.JoinRules, "")],
+            rita_join.event_id,
+        ]
+        target_member_event_id = state.get((EventTypes.Member, target))
+        if target_member_event_id is not None:
+            auth_events.append(target_member_event_id)
 
-        invite_event_id = self._send_remote_invite(
+        return self._send_remote_invite(
             room_id,
             room_version,
             sender=self.rita,
-            target=self.bob,
-            auth_events=[
-                state[(EventTypes.PowerLevels, "")],
-                state[(EventTypes.JoinRules, "")],
-                rita_join.event_id,
-            ],
+            target=target,
+            auth_events=auth_events,
             prev_events=[rita_join.event_id],
+        )
+
+    def _set_bobs_membership_in_room_state(self, room_id: str, membership: str) -> None:
+        """Give bob a membership in the state of alice's room. The room must have the
+        `knock` join rule for bob to be able to knock."""
+        if membership == "never_joined":
+            pass
+        elif membership == "left":
+            self.helper.invite(room_id, self.alice, self.bob, tok=self.alice_tok)
+            self.helper.join(room_id, self.bob, tok=self.bob_tok)
+            self.helper.leave(room_id, self.bob, tok=self.bob_tok)
+        elif membership == "invited":
+            self.helper.invite(room_id, self.alice, self.bob, tok=self.alice_tok)
+        elif membership == "knocked":
+            self.helper.knock(room_id, self.bob, tok=self.bob_tok)
+        else:
+            raise AssertionError(f"Unexpected membership {membership}")
+
+    @parameterized.expand([("never_joined",), ("left",), ("invited",), ("knocked",)])
+    def test_can_join_with_valid_invite_not_yet_received_over_send(
+        self, previous_membership: str
+    ) -> None:
+        """
+        A valid invite from a remote member of the room, which we have received over
+        `/invite` but not yet over `/send`, can still be used to join (#18075),
+        whatever older membership the user has in the room state.
+        """
+        room_version = RoomVersions.V12
+        room_id = self._alice_creates_private_room(room_version, join_rule="knock")
+        self._set_bobs_membership_in_room_state(room_id, previous_membership)
+
+        invite_event_id = self._send_valid_invite_not_yet_received_over_send(
+            room_id, room_version, target=self.bob
         )
 
         self.helper.join(room_id, self.bob, tok=self.bob_tok)
@@ -1185,6 +1220,46 @@ class OutOfBandInviteNotInRoomStateTests(_OutOfBandInviteTestCase):
         join_event = self.get_success(self.store.get_event(join_event_id))
         self.assertIn(invite_event_id, join_event.auth_event_ids())
         self.assertIn(self.bob, self.get_success(self.store.get_users_in_room(room_id)))
+
+    @parameterized.expand([("never_joined",), ("left",), ("invited",), ("knocked",)])
+    def test_can_reject_valid_invite_not_yet_received_over_send(
+        self, previous_membership: str
+    ) -> None:
+        """
+        A valid invite from a remote member of the room, which we have received over
+        `/invite` but not yet over `/send`, can be rejected with a leave event in the
+        room, whatever older membership the user has in the room state.
+        """
+        room_version = RoomVersions.V12
+        room_id = self._alice_creates_private_room(room_version, join_rule="knock")
+        self._set_bobs_membership_in_room_state(room_id, previous_membership)
+
+        invite_event_id = self._send_valid_invite_not_yet_received_over_send(
+            room_id, room_version, target=self.bob
+        )
+
+        # (If bob already left, this request is identical to his previous leave, which
+        # must not be returned as a duplicate.)
+        self.helper.leave(room_id, self.bob, tok=self.bob_tok)
+
+        membership, leave_event_id = self.get_success(
+            self.store.get_local_current_membership_for_user_in_room(self.bob, room_id)
+        )
+        self.assertEqual(membership, Membership.LEAVE)
+        assert leave_event_id is not None
+        leave_event = self.get_success(self.store.get_event(leave_event_id))
+        self.assertIn(invite_event_id, leave_event.auth_event_ids())
+
+        # The leave is part of the room state.
+        state = self.get_success(
+            self.storage_controllers.state.get_current_state_ids(room_id)
+        )
+        self.assertEqual(state[(EventTypes.Member, self.bob)], leave_event_id)
+
+        # The invite is no longer shown to bob.
+        channel = self.make_request("GET", "/sync", access_token=self.bob_tok)
+        self.assertEqual(channel.code, HTTPStatus.OK, channel.json_body)
+        self.assertNotIn(room_id, channel.json_body.get("rooms", {}).get("invite", {}))
 
 
 class OutOfBandInviteReceivedWhileNotInRoomTests(_OutOfBandInviteTestCase):

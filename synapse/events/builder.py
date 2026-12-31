@@ -247,9 +247,7 @@ class EventBuilder:
                 )
                 if (
                     member_event_id is not None
-                    # We only need to be careful about duplicating the event in the
-                    # `auth_event_ids` list (duplicate `type`/`state_key` is part of the
-                    # authorization rules)
+                    # Nothing to do if this membership is already part of the room state.
                     and member_event_id not in auth_event_ids
                     # An out-of-band membership has not been checked against the room state:
                     # a remote server can send us an invite over `/invite` for any
@@ -261,7 +259,18 @@ class EventBuilder:
                         member_event_id, self.room_id, prev_event_ids
                     )
                 ):
-                    auth_event_ids.append(member_event_id)
+                    # Use the out-of-band membership in place of any older membership
+                    # that the room state has for this user (e.g. they knocked, or left
+                    # the room, before being invited). We can't have both in the
+                    # `auth_events`, as a duplicate `type`/`state_key` is forbidden by
+                    # the authorization rules.
+                    auth_event_ids = self._event_auth_handler.compute_auth_events(
+                        self,
+                        {
+                            **state_ids,
+                            (EventTypes.Member, self.state_key): member_event_id,
+                        },
+                    )
                     # Also make sure to point to the previous membership event that will
                     # allow this one to happen so the computed state works out.
                     prev_event_ids.append(member_event_id)

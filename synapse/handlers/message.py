@@ -912,6 +912,15 @@ class EventCreationHandler:
             prev_content = encode_canonical_json(prev_event.content)
             next_content = encode_canonical_json(event.content)
             if prev_content == next_content:
+                if (
+                    event.type == EventTypes.Member
+                    and prev_event_id not in event.auth_event_ids()
+                ):
+                    # This event follows a newer out-of-band membership rather than
+                    # `prev_event` (see `EventBuilder.build`), so it isn't a duplicate.
+                    # e.g. the user left the room, then got invited over federation, and
+                    # is now rejecting that invite.
+                    return None
                 return prev_event
         return None
 

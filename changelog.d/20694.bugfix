@@ -1,0 +1,1 @@
+Fix a bug where accepting or rejecting an invite received over federation, or changing the display name in a room, could fail with a "duplicate auth_events" error, and where rejecting such an invite could do nothing. Contributed by @b84330808.
