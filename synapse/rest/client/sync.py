@@ -812,8 +812,6 @@ class SlidingSyncRestServlet(RestServlet):
                     "prev_batch": "t111_222_333",
                     "joined_count": 41,
                     "invited_count": 1,
-                    "notification_count": 1,
-                    "highlight_count": 0,
                     "num_live": 2"
                 },
                 // rooms from list
@@ -838,8 +836,6 @@ class SlidingSyncRestServlet(RestServlet):
                     "prev_batch": "t111_222_333",
                     "joined_count": 4,
                     "invited_count": 0,
-                    "notification_count": 54,
-                    "highlight_count": 3,
                     "num_live": 1,
                 },
                  // ... 99 more items
@@ -995,10 +991,7 @@ class SlidingSyncRestServlet(RestServlet):
             if not room_result:
                 continue
 
-            serialized_rooms[room_id] = {
-                "notification_count": room_result.notification_count,
-                "highlight_count": room_result.highlight_count,
-            }
+            serialized_rooms[room_id] = {}
 
             if room_result.bump_stamp is not None:
                 serialized_rooms[room_id]["bump_stamp"] = room_result.bump_stamp
@@ -1036,9 +1029,9 @@ class SlidingSyncRestServlet(RestServlet):
             if room_result.initial:
                 serialized_rooms[room_id]["initial"] = room_result.initial
 
-            if room_result.unstable_expanded_timeline:
-                serialized_rooms[room_id]["unstable_expanded_timeline"] = (
-                    room_result.unstable_expanded_timeline
+            if room_result.expanded_timeline:
+                serialized_rooms[room_id]["expanded_timeline"] = (
+                    room_result.expanded_timeline
                 )
 
             # This will be omitted for invite/knock rooms with `stripped_state`
@@ -1091,13 +1084,7 @@ class SlidingSyncRestServlet(RestServlet):
                 room_result.stripped_state is not None
                 and len(room_result.stripped_state) > 0
             ):
-                # TODO: `knocked_state` but that isn't specced yet.
-                #
-                # TODO: Instead of adding `knocked_state`, it would be good to rename
-                # this to `stripped_state` so it can be shared between invite and knock
-                # rooms, see
-                # https://github.com/matrix-org/matrix-spec-proposals/pull/3575#discussion_r1117629919
-                serialized_rooms[room_id]["invite_state"] = room_result.stripped_state
+                serialized_rooms[room_id]["stripped_state"] = room_result.stripped_state
 
         return serialized_rooms
 
@@ -1587,8 +1574,10 @@ class LegacySlidingSyncRestServlet(RestServlet):
                 continue
 
             serialized_rooms[room_id] = {
-                "notification_count": room_result.notification_count,
-                "highlight_count": room_result.highlight_count,
+                # These are just dummy values, kept for compatibility with clients
+                # of the old draft of MSC4186.
+                "notification_count": 0,
+                "highlight_count": 0,
             }
 
             if room_result.bump_stamp is not None:
@@ -1627,9 +1616,9 @@ class LegacySlidingSyncRestServlet(RestServlet):
             if room_result.initial:
                 serialized_rooms[room_id]["initial"] = room_result.initial
 
-            if room_result.unstable_expanded_timeline:
+            if room_result.expanded_timeline:
                 serialized_rooms[room_id]["unstable_expanded_timeline"] = (
-                    room_result.unstable_expanded_timeline
+                    room_result.expanded_timeline
                 )
 
             # This will be omitted for invite/knock rooms with `stripped_state`

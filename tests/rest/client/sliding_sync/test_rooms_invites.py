@@ -49,7 +49,7 @@ class SlidingSyncRoomsInvitesTestCase(SlidingSyncBase):
 
     Invites behave a lot different than other rooms because we don't include the
     `timeline` (`num_live`, `limited`, `prev_batch`) or `required_state` in favor of
-    some stripped state under the `invite_state` key.
+    some stripped state under the `stripped_state` key.
 
     Knocks probably have the same behavior but the spec doesn't mention knocks yet.
     """
@@ -111,7 +111,7 @@ class SlidingSyncRoomsInvitesTestCase(SlidingSyncBase):
 
     def test_rooms_invite_shared_history_initial_sync(self) -> None:
         """
-        Test that `rooms` we are invited to have some stripped `invite_state` during an
+        Test that `rooms` we are invited to have some stripped `stripped_state` during an
         initial sync.
 
         This is an `invite` room so we should only have `stripped_state` (no `timeline`)
@@ -183,7 +183,7 @@ class SlidingSyncRoomsInvitesTestCase(SlidingSyncBase):
         # room (we don't care about the order). The exception is the creation event
         # which is a full PDU format from room v12 and newer
         self.assertHasSubset(
-            response_body["rooms"][room_id1]["invite_state"],
+            response_body["rooms"][room_id1]["stripped_state"],
             [
                 {
                     "content": {
@@ -216,7 +216,7 @@ class SlidingSyncRoomsInvitesTestCase(SlidingSyncBase):
 
     def test_rooms_invite_shared_history_incremental_sync(self) -> None:
         """
-        Test that `rooms` we are invited to have some stripped `invite_state` during an
+        Test that `rooms` we are invited to have some stripped `stripped_state` during an
         incremental sync.
 
         This is an `invite` room so we should only have `stripped_state` (no `timeline`)
@@ -295,7 +295,7 @@ class SlidingSyncRoomsInvitesTestCase(SlidingSyncBase):
         # room (we don't care about the order). The exception is the creation event
         # which is a full PDU format from room v12 and newer
         self.assertHasSubset(
-            response_body["rooms"][room_id1]["invite_state"],
+            response_body["rooms"][room_id1]["stripped_state"],
             [
                 {
                     "content": {
@@ -328,7 +328,7 @@ class SlidingSyncRoomsInvitesTestCase(SlidingSyncBase):
 
     def test_rooms_invite_world_readable_history_initial_sync(self) -> None:
         """
-        Test that `rooms` we are invited to have some stripped `invite_state` during an
+        Test that `rooms` we are invited to have some stripped `stripped_state` during an
         initial sync.
 
         This is an `invite` room so we should only have `stripped_state` (no `timeline`)
@@ -418,7 +418,7 @@ class SlidingSyncRoomsInvitesTestCase(SlidingSyncBase):
         # room (we don't care about the order). The exception is the creation event
         # which is a full PDU format from room v12 and newer
         self.assertHasSubset(
-            response_body["rooms"][room_id1]["invite_state"],
+            response_body["rooms"][room_id1]["stripped_state"],
             [
                 {
                     "content": {
@@ -451,7 +451,7 @@ class SlidingSyncRoomsInvitesTestCase(SlidingSyncBase):
 
     def test_rooms_invite_world_readable_history_incremental_sync(self) -> None:
         """
-        Test that `rooms` we are invited to have some stripped `invite_state` during an
+        Test that `rooms` we are invited to have some stripped `stripped_state` during an
         incremental sync.
 
         This is an `invite` room so we should only have `stripped_state` (no `timeline`)
@@ -546,7 +546,7 @@ class SlidingSyncRoomsInvitesTestCase(SlidingSyncBase):
         # room (we don't care about the order). The exception is the creation event
         # which is a full PDU format from room v12 and newer
         self.assertHasSubset(
-            response_body["rooms"][room_id1]["invite_state"],
+            response_body["rooms"][room_id1]["stripped_state"],
             [
                 {
                     "content": {

@@ -861,7 +861,7 @@ class SlidingSyncReceiptsExtensionTestCase(SlidingSyncBase):
         )
 
     def test_read_receipts_expanded_timeline(self) -> None:
-        """Test that we get read receipts when we expand the timeline limit (`unstable_expanded_timeline`)."""
+        """Test that we get read receipts when we expand the timeline limit (`expanded_timeline`)."""
 
         user1_id = self.register_user("user1", "pass")
         user1_tok = self.login(user1_id, "pass")
@@ -919,7 +919,7 @@ class SlidingSyncReceiptsExtensionTestCase(SlidingSyncBase):
         # Assert that we did actually get an expanded timeline
         room_response = response_body["rooms"][room_id1]
         self.assertNotIn("initial", room_response)
-        self.assertEqual(room_response["unstable_expanded_timeline"], True)
+        self.assertEqual(room_response["expanded_timeline"], True)
 
         # We should now see user2 read receipt, as its in the expanded timeline
         self.assertIncludes(

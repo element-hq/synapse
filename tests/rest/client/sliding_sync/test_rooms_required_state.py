@@ -151,7 +151,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             },
             exact=True,
         )
-        self.assertIsNone(response_body["rooms"][room_id1].get("invite_state"))
+        self.assertIsNone(response_body["rooms"][room_id1].get("stripped_state"))
 
     def test_rooms_required_state_incremental_sync(self) -> None:
         """
@@ -191,7 +191,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         # We only return updates but only if we've sent the room down the
         # connection before.
         self.assertIsNone(response_body["rooms"][room_id1].get("required_state"))
-        self.assertIsNone(response_body["rooms"][room_id1].get("invite_state"))
+        self.assertIsNone(response_body["rooms"][room_id1].get("stripped_state"))
 
     def test_rooms_incremental_sync_restart(self) -> None:
         """
@@ -294,7 +294,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             state_map.values(),
             exact=True,
         )
-        self.assertIsNone(response_body["rooms"][room_id1].get("invite_state"))
+        self.assertIsNone(response_body["rooms"][room_id1].get("stripped_state"))
 
     def test_rooms_required_state_wildcard_event_type(self) -> None:
         """
@@ -353,7 +353,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             # events when the `event_type` is a wildcard.
             exact=False,
         )
-        self.assertIsNone(response_body["rooms"][room_id1].get("invite_state"))
+        self.assertIsNone(response_body["rooms"][room_id1].get("stripped_state"))
 
     def test_rooms_required_state_wildcard_state_key(self) -> None:
         """
@@ -394,7 +394,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             },
             exact=True,
         )
-        self.assertIsNone(response_body["rooms"][room_id1].get("invite_state"))
+        self.assertIsNone(response_body["rooms"][room_id1].get("stripped_state"))
 
     def test_rooms_required_state_lazy_loading_room_members_initial_sync(self) -> None:
         """
@@ -445,7 +445,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             },
             exact=True,
         )
-        self.assertIsNone(response_body["rooms"][room_id1].get("invite_state"))
+        self.assertIsNone(response_body["rooms"][room_id1].get("stripped_state"))
 
     def test_rooms_required_state_lazy_loading_room_members_incremental_sync(
         self,
@@ -509,7 +509,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             },
             exact=True,
         )
-        self.assertIsNone(response_body["rooms"][room_id1].get("invite_state"))
+        self.assertIsNone(response_body["rooms"][room_id1].get("stripped_state"))
 
     @parameterized.expand(
         [
@@ -651,7 +651,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             },
             exact=True,
         )
-        self.assertIsNone(response_body["rooms"][room_id1].get("invite_state"))
+        self.assertIsNone(response_body["rooms"][room_id1].get("stripped_state"))
 
     def test_rooms_required_state_expand_lazy_loading_room_members_incremental_sync(
         self,
@@ -722,7 +722,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             },
             exact=True,
         )
-        self.assertIsNone(response_body["rooms"][room_id1].get("invite_state"))
+        self.assertIsNone(response_body["rooms"][room_id1].get("stripped_state"))
 
         # Send a message so the room comes down sync.
         self.helper.send(room_id1, "7", tok=user2_tok)
@@ -740,7 +740,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             set(),
             exact=True,
         )
-        self.assertIsNone(response_body["rooms"][room_id1].get("invite_state"))
+        self.assertIsNone(response_body["rooms"][room_id1].get("stripped_state"))
 
     def test_rooms_required_state_expand_retract_expand_lazy_loading_room_members_incremental_sync(
         self,
@@ -1336,7 +1336,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             },
             exact=True,
         )
-        self.assertIsNone(response_body["rooms"][room_id1].get("invite_state"))
+        self.assertIsNone(response_body["rooms"][room_id1].get("stripped_state"))
 
     @parameterized.expand([(Membership.LEAVE,), (Membership.BAN,)])
     def test_rooms_required_state_leave_ban_initial(self, stop_membership: str) -> None:
@@ -1448,7 +1448,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             },
             exact=True,
         )
-        self.assertIsNone(response_body["rooms"][room_id1].get("invite_state"))
+        self.assertIsNone(response_body["rooms"][room_id1].get("stripped_state"))
 
     @parameterized.expand([(Membership.LEAVE,), (Membership.BAN,)])
     def test_rooms_required_state_leave_ban_incremental(
@@ -1567,7 +1567,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             },
             exact=True,
         )
-        self.assertIsNone(response_body["rooms"][room_id1].get("invite_state"))
+        self.assertIsNone(response_body["rooms"][room_id1].get("stripped_state"))
 
     def test_rooms_required_state_combine_superset(self) -> None:
         """
@@ -1640,7 +1640,7 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
             },
             exact=True,
         )
-        self.assertIsNone(response_body["rooms"][room_id1].get("invite_state"))
+        self.assertIsNone(response_body["rooms"][room_id1].get("stripped_state"))
 
     def test_rooms_required_state_partial_state(self) -> None:
         """
