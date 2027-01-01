@@ -288,7 +288,7 @@ The following fields are returned in the JSON response body:
   - `last_seen_ts` - integer - The user's last activity timestamp in ms.
   - `locked` - bool - Status if that user has been marked as locked. Note: Introduced in v1.93.
 - `next_token`: string representing a positive integer - Indication for pagination. See above.
-- `total` - integer - Total number of media.
+- `total` - integer - Total number of users matching the filters, before pagination.
 
 *Added in Synapse 1.93:* the `locked` query parameter and response field.
 
