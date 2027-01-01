@@ -18,6 +18,7 @@ from typing import cast
 from twisted.test.proto_helpers import MemoryReactor
 
 import synapse.rest.admin
+from synapse.api.errors import Codes
 from synapse.rest.client import login, room, sync, thread_subscriptions
 from synapse.server import HomeServer
 from synapse.types import JsonDict
@@ -350,6 +351,25 @@ class SlidingSyncThreadSubscriptionsExtensionTestCase(SlidingSyncBase):
         self.assertEqual(
             len(thread_subscriptions["subscribed"][room_id]), 3, thread_subscriptions
         )
+
+    def test_non_positive_limit_rejected(self) -> None:
+        """
+        Test that a `limit` that is not greater than zero is rejected.
+        """
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+
+        for limit in (0, -1):
+            with self.subTest(limit=limit):
+                sync_body = {
+                    "lists": {},
+                    "extensions": {EXT_NAME: {"enabled": True, "limit": limit}},
+                }
+                channel = self.make_sync_request(sync_body, tok=user1_tok)
+                self.assertEqual(channel.code, 400, channel.json_body)
+                self.assertEqual(
+                    channel.json_body["errcode"], Codes.BAD_JSON, channel.json_body
+                )
 
     def test_limit_and_companion_backpagination(self) -> None:
         """

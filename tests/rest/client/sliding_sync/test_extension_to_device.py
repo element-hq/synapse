@@ -18,6 +18,7 @@ from parameterized import parameterized_class
 from twisted.internet.testing import MemoryReactor
 
 import synapse.rest.admin
+from synapse.api.errors import Codes
 from synapse.rest.client import login, sendtodevice, sync
 from synapse.server import HomeServer
 from synapse.types import JsonDict, StreamKeyType
@@ -91,6 +92,30 @@ class SlidingSyncToDeviceExtensionTestCase(SlidingSyncBase):
 
         # We expect no to-device messages
         self._assert_to_device_response(response_body, [])
+
+    def test_non_positive_limit_rejected(self) -> None:
+        """Test that a `limit` that is not a positive integer is rejected
+        (MSC4538)
+        """
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+
+        for limit in (0, -1):
+            with self.subTest(limit=limit):
+                sync_body = {
+                    "lists": {},
+                    "extensions": {
+                        "to_device": {
+                            "enabled": True,
+                            "limit": limit,
+                        }
+                    },
+                }
+                channel = self.make_sync_request(sync_body, tok=user1_tok)
+                self.assertEqual(channel.code, 400, channel.json_body)
+                self.assertEqual(
+                    channel.json_body["errcode"], Codes.BAD_JSON, channel.json_body
+                )
 
     def test_data_initial_sync(self) -> None:
         """Test that we get to-device messages when we don't specify a since

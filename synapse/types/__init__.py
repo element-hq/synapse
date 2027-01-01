@@ -241,6 +241,13 @@ the Matrix specification (and would risk backing us into a backward compatibilit
 hole where we had to support input forms we didn't intend).
 """
 
+PositiveStrictInt = Annotated[StrictInt, annotated_types.Gt(0)]
+"""A strict integer that must be greater than zero.
+
+See `NonNegativeStrictInt` for why this is preferred over Pydantic's own
+(lax) PositiveInt.
+"""
+
 
 # Note that this seems to require inheriting *directly* from Interface in order
 # for mypy-zope to realize it is an interface.

@@ -18,6 +18,8 @@
 # [This file includes modifications made by New Vector Limited]
 #
 #
+from typing import TypeVar
+
 import pydantic_core.core_schema
 from pydantic import (
     ConfigDict,
@@ -33,9 +35,20 @@ from pydantic import (
 from typing_extensions import Annotated, Self
 
 from synapse.api.constants import SlidingSync, StickyEvent
-from synapse.types import Absent, AbsentType, NonNegativeStrictInt
+from synapse.types import (
+    Absent,
+    AbsentType,
+    PositiveStrictInt,
+)
 from synapse.types.rest import RequestBodyModel
 from synapse.util.threepids import validate_email
+
+T = TypeVar("T")
+
+
+def _none_to_absent(value: T | None) -> T | AbsentType:
+    """Map a `None` (from a legacy request body) onto `Absent`."""
+    return Absent if value is None else value
 
 
 class AuthenticationData(RequestBodyModel):
@@ -266,15 +279,15 @@ class SlidingSyncBody(RequestBodyModel):
                     list of favourite rooms again.
             """
 
-            is_dm: StrictBool | None = None
-            spaces: list[StrictStr] | None = None
-            is_encrypted: StrictBool | None = None
-            is_invite: StrictBool | None = None
-            room_types: list[StrictStr | None] | None = None
-            not_room_types: list[StrictStr | None] | None = None
-            room_name_like: StrictStr | None = None
-            tags: list[StrictStr] | None = None
-            not_tags: list[StrictStr] | None = None
+            is_dm: StrictBool | AbsentType = Absent
+            spaces: list[StrictStr] | AbsentType = Absent
+            is_encrypted: StrictBool | AbsentType = Absent
+            is_invite: StrictBool | AbsentType = Absent
+            room_types: list[StrictStr | None] | AbsentType = Absent
+            not_room_types: list[StrictStr | None] | AbsentType = Absent
+            room_name_like: StrictStr | AbsentType = Absent
+            tags: list[StrictStr] | AbsentType = Absent
+            not_tags: list[StrictStr] | AbsentType = Absent
 
         ranges: (
             list[
@@ -286,10 +299,10 @@ class SlidingSyncBody(RequestBodyModel):
                     Field(strict=False),
                 ]
             ]
-            | None
-        ) = None
-        slow_get_all_rooms: StrictBool | None = False
-        filters: Filters | None = None
+            | AbsentType
+        ) = Absent
+        slow_get_all_rooms: StrictBool = False
+        filters: Filters | AbsentType = Absent
 
     class RoomSubscription(CommonRoomParameters):
         pass
@@ -312,19 +325,21 @@ class SlidingSyncBody(RequestBodyModel):
                 since: The `next_batch` from the previous sync response
             """
 
-            enabled: StrictBool | None = False
-            limit: StrictInt = 100
-            since: StrictStr | None = None
+            enabled: StrictBool = False
+            limit: PositiveStrictInt = 100
+            since: StrictStr | AbsentType = Absent
 
             @field_validator("since")
             @classmethod
-            def since_token_check(cls, value: StrictStr | None) -> StrictStr | None:
+            def since_token_check(
+                cls, value: StrictStr | AbsentType
+            ) -> StrictStr | AbsentType:
+                if value is Absent:
+                    return value
+
                 # `since` comes in as an opaque string token but we know that it's just
                 # an integer representing the position in the device inbox stream. We
                 # want to pre-validate it to make sure it works fine in downstream code.
-                if value is None:
-                    return value
-
                 try:
                     int(value)
                 except ValueError:
@@ -403,7 +418,7 @@ class SlidingSyncBody(RequestBodyModel):
             """
 
             enabled: StrictBool = False
-            limit: StrictInt = 100
+            limit: PositiveStrictInt = 100
 
         class StickyEventsExtension(RequestBodyModel):
             """The Sticky Events extension (MSC4354 / MSC4480)
@@ -419,9 +434,7 @@ class SlidingSyncBody(RequestBodyModel):
             """
 
             enabled: StrictBool = False
-            limit: NonNegativeStrictInt = (
-                StickyEvent.MAX_EVENTS_PER_ROOM_IN_SLIDING_SYNC
-            )
+            limit: PositiveStrictInt = StickyEvent.MAX_EVENTS_PER_ROOM_IN_SLIDING_SYNC
             # Process all lists defined in the Sliding Window API. (This is the default.)
             lists: list[StrictStr] = [SlidingSync.EXTENSION_WILDCARD]
             # Process all room subscriptions defined in the Room Subscription API. (This is the default.)
@@ -439,13 +452,13 @@ class SlidingSyncBody(RequestBodyModel):
             # Optionally filter on specific fields
             fields: list[StrictStr] | AbsentType = Absent
 
-        to_device: ToDeviceExtension | None = None
-        e2ee: E2eeExtension | None = None
-        account_data: AccountDataExtension | None = None
-        receipts: ReceiptsExtension | None = None
-        typing: TypingExtension | None = None
-        thread_subscriptions: ThreadSubscriptionsExtension | None = Field(
-            None, alias="io.element.msc4308.thread_subscriptions"
+        to_device: ToDeviceExtension | AbsentType = Absent
+        e2ee: E2eeExtension | AbsentType = Absent
+        account_data: AccountDataExtension | AbsentType = Absent
+        receipts: ReceiptsExtension | AbsentType = Absent
+        typing: TypingExtension | AbsentType = Absent
+        thread_subscriptions: ThreadSubscriptionsExtension | AbsentType = Field(
+            Absent, alias="io.element.msc4308.thread_subscriptions"
         )
         sticky_events: StickyEventsExtension | AbsentType = Field(
             Absent, alias="org.matrix.msc4354.sticky_events"
@@ -454,24 +467,23 @@ class SlidingSyncBody(RequestBodyModel):
             Absent, alias="org.matrix.msc4262.profiles"
         )
 
-    conn_id: StrictStr | None = None
-    lists: (
-        dict[
-            Annotated[str, StringConstraints(max_length=64, strict=True)],
-            SlidingSyncList,
-        ]
-        | None
-    ) = None
-    room_subscriptions: dict[StrictStr, RoomSubscription] | None = None
-    extensions: Extensions | None = None
+    # This defaulting to empty string is slightly out of spec (or rather: spec is ambiguous about
+    # whether empty string and absent field should be distinguished),
+    # but it's what Synapse has always done and it probably won't cause any problems.
+    conn_id: StrictStr = ""
+    lists: dict[
+        Annotated[str, StringConstraints(max_length=64, strict=True)],
+        SlidingSyncList,
+    ] = {}
+    room_subscriptions: dict[StrictStr, RoomSubscription] = {}
+    extensions: Extensions = Field(default_factory=Extensions)
 
     @field_validator("lists")
     @classmethod
     def lists_length_check(
-        cls, value: dict[str, SlidingSyncList] | None
-    ) -> dict[str, SlidingSyncList] | None:
-        if value is not None:
-            assert len(value) <= 100, f"Max lists: 100 but saw {len(value)}"
+        cls, value: dict[str, SlidingSyncList]
+    ) -> dict[str, SlidingSyncList]:
+        assert len(value) <= 100, f"Max lists: 100 but saw {len(value)}"
         return value
 
 
@@ -502,25 +514,21 @@ class LegacySlidingSyncBody(RequestBodyModel):
 
     def convert(self) -> SlidingSyncBody:
         return SlidingSyncBody.model_construct(
-            conn_id=self.conn_id,
-            lists=(
-                {
-                    list_key: sliding_sync_list.convert()
-                    for list_key, sliding_sync_list in self.lists.items()
-                }
-                if self.lists is not None
-                else None
-            ),
-            room_subscriptions=(
-                {
-                    room_id: room_subscription.convert()
-                    for room_id, room_subscription in self.room_subscriptions.items()
-                }
-                if self.room_subscriptions is not None
-                else None
-            ),
+            conn_id=self.conn_id or "",
+            lists={
+                list_key: sliding_sync_list.convert()
+                for list_key, sliding_sync_list in (self.lists or {}).items()
+            },
+            room_subscriptions={
+                room_id: room_subscription.convert()
+                for room_id, room_subscription in (
+                    self.room_subscriptions or {}
+                ).items()
+            },
             extensions=(
-                self.extensions.convert() if self.extensions is not None else None
+                self.extensions.convert()
+                if self.extensions is not None
+                else SlidingSyncBody.Extensions()
             ),
         )
 
@@ -596,9 +604,11 @@ class LegacySlidingSyncBody(RequestBodyModel):
             return SlidingSyncBody.SlidingSyncList.model_construct(
                 required_state=self.required_state,
                 timeline_limit=self.timeline_limit,
-                ranges=self.ranges,
-                slow_get_all_rooms=self.slow_get_all_rooms,
-                filters=self.filters.convert() if self.filters is not None else None,
+                ranges=_none_to_absent(self.ranges),
+                slow_get_all_rooms=bool(self.slow_get_all_rooms),
+                filters=(
+                    self.filters.convert() if self.filters is not None else Absent
+                ),
             )
 
         class Filters(RequestBodyModel):
@@ -651,15 +661,15 @@ class LegacySlidingSyncBody(RequestBodyModel):
 
             def convert(self) -> SlidingSyncBody.SlidingSyncList.Filters:
                 return SlidingSyncBody.SlidingSyncList.Filters.model_construct(
-                    is_dm=self.is_dm,
-                    spaces=self.spaces,
-                    is_encrypted=self.is_encrypted,
-                    is_invite=self.is_invite,
-                    room_types=self.room_types,
-                    not_room_types=self.not_room_types,
-                    room_name_like=self.room_name_like,
-                    tags=self.tags,
-                    not_tags=self.not_tags,
+                    is_dm=_none_to_absent(self.is_dm),
+                    spaces=_none_to_absent(self.spaces),
+                    is_encrypted=_none_to_absent(self.is_encrypted),
+                    is_invite=_none_to_absent(self.is_invite),
+                    room_types=_none_to_absent(self.room_types),
+                    not_room_types=_none_to_absent(self.not_room_types),
+                    room_name_like=_none_to_absent(self.room_name_like),
+                    tags=_none_to_absent(self.tags),
+                    not_tags=_none_to_absent(self.not_tags),
                 )
 
             is_dm: StrictBool | None = None
@@ -707,19 +717,19 @@ class LegacySlidingSyncBody(RequestBodyModel):
             return SlidingSyncBody.Extensions.model_construct(
                 to_device=(
                     SlidingSyncBody.Extensions.ToDeviceExtension.model_construct(
-                        enabled=self.to_device.enabled,
+                        enabled=bool(self.to_device.enabled),
                         limit=self.to_device.limit,
-                        since=self.to_device.since,
+                        since=_none_to_absent(self.to_device.since),
                     )
                     if self.to_device is not None
-                    else None
+                    else Absent
                 ),
                 e2ee=(
                     SlidingSyncBody.Extensions.E2eeExtension.model_construct(
                         enabled=self.e2ee.enabled,
                     )
                     if self.e2ee is not None
-                    else None
+                    else Absent
                 ),
                 account_data=(
                     SlidingSyncBody.Extensions.AccountDataExtension.model_construct(
@@ -728,7 +738,7 @@ class LegacySlidingSyncBody(RequestBodyModel):
                         rooms=self.account_data.rooms,
                     )
                     if self.account_data is not None
-                    else None
+                    else Absent
                 ),
                 receipts=(
                     SlidingSyncBody.Extensions.ReceiptsExtension.model_construct(
@@ -737,7 +747,7 @@ class LegacySlidingSyncBody(RequestBodyModel):
                         rooms=self.receipts.rooms,
                     )
                     if self.receipts is not None
-                    else None
+                    else Absent
                 ),
                 typing=(
                     SlidingSyncBody.Extensions.TypingExtension.model_construct(
@@ -746,7 +756,7 @@ class LegacySlidingSyncBody(RequestBodyModel):
                         rooms=self.typing.rooms,
                     )
                     if self.typing is not None
-                    else None
+                    else Absent
                 ),
                 thread_subscriptions=(
                     SlidingSyncBody.Extensions.ThreadSubscriptionsExtension.model_construct(
@@ -754,7 +764,7 @@ class LegacySlidingSyncBody(RequestBodyModel):
                         limit=self.thread_subscriptions.limit,
                     )
                     if self.thread_subscriptions is not None
-                    else None
+                    else Absent
                 ),
                 sticky_events=(
                     SlidingSyncBody.Extensions.StickyEventsExtension.model_construct(
@@ -786,7 +796,7 @@ class LegacySlidingSyncBody(RequestBodyModel):
             """
 
             enabled: StrictBool | None = False
-            limit: StrictInt = 100
+            limit: PositiveStrictInt = 100
             since: StrictStr | None = None
 
             @field_validator("since")
@@ -876,7 +886,7 @@ class LegacySlidingSyncBody(RequestBodyModel):
             """
 
             enabled: StrictBool = False
-            limit: StrictInt = 100
+            limit: PositiveStrictInt = 100
 
         class StickyEventsExtension(RequestBodyModel):
             """The Sticky Events extension (MSC4354 / MSC4480)
@@ -892,9 +902,7 @@ class LegacySlidingSyncBody(RequestBodyModel):
             """
 
             enabled: StrictBool = False
-            limit: NonNegativeStrictInt = (
-                StickyEvent.MAX_EVENTS_PER_ROOM_IN_SLIDING_SYNC
-            )
+            limit: PositiveStrictInt = StickyEvent.MAX_EVENTS_PER_ROOM_IN_SLIDING_SYNC
             # Process all lists defined in the Sliding Window API. (This is the default.)
             lists: list[StrictStr] = [SlidingSync.EXTENSION_WILDCARD]
             # Process all room subscriptions defined in the Room Subscription API. (This is the default.)
