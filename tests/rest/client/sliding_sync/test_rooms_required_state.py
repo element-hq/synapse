@@ -233,11 +233,10 @@ class SlidingSyncRoomsRequiredStateTestCase(SlidingSyncBase):
         )
 
         # Make the Sliding Sync request
-        channel = self.make_request(
-            method="POST",
-            path=self.sync_endpoint + f"?pos={from_token}",
-            content=sync_body,
-            access_token=user1_tok,
+        channel = self.make_sync_request(
+            sync_body,
+            since=from_token,
+            tok=user1_tok,
         )
         self.assertEqual(channel.code, 400, channel.json_body)
         self.assertEqual(

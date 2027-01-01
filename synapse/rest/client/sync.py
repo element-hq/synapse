@@ -65,6 +65,7 @@ from synapse.http.site import SynapseRequest
 from synapse.logging.opentracing import log_kv, set_tag, trace_with_opname
 from synapse.rest.admin.experimental_features import ExperimentalFeature
 from synapse.types import (
+    Absent,
     JsonDict,
     JsonMapping,
     Requester,
@@ -743,10 +744,6 @@ class SlidingSyncRestServlet(RestServlet):
         - thread subscriptions (MSC4308)
         - sticky events (MSC4354)
 
-    Request query parameters:
-        timeout: How long to wait for new events in milliseconds.
-        pos: Stream position token when asking for incremental deltas.
-
     Request body::
         {
             // Sliding Window API
@@ -866,21 +863,15 @@ class SlidingSyncRestServlet(RestServlet):
         requester = await self.auth.get_user_by_req(request, allow_guest=True)
         user = requester.user
 
-        timeout = parse_integer(request, "timeout", default=0)
-        # Position in the stream
-        from_token_string = parse_string(request, "pos")
-
-        from_token = None
-        if from_token_string is not None:
-            from_token = await SlidingSyncStreamToken.from_string(
-                self.store, from_token_string
-            )
-
         # TODO: We currently don't know whether we're going to use sticky params or
         # maybe some filters like sync v2  where they are built up once and referenced
         # by filter ID. For now, we will just prototype with always passing everything
         # in.
         body = parse_and_validate_json_object_from_request(request, SlidingSyncBody)
+
+        from_token = None
+        if body.pos is not Absent:
+            from_token = await SlidingSyncStreamToken.from_string(self.store, body.pos)
 
         # Tag and log useful data to differentiate requests.
         set_tag(
@@ -896,9 +887,7 @@ class SlidingSyncRestServlet(RestServlet):
                     }
                     for list_name, list_config in body.lists.items()
                 },
-                "sliding_sync.room_subscriptions": list(
-                    body.room_subscriptions.keys()
-                ),
+                "sliding_sync.room_subscriptions": list(body.room_subscriptions.keys()),
                 # We also include the number of room subscriptions because logs are
                 # limited to 1024 characters and the large room ID list above can be cut
                 # off.
@@ -928,7 +917,7 @@ class SlidingSyncRestServlet(RestServlet):
             requester,
             sync_config,
             from_token,
-            timeout,
+            body.timeout,
         )
         # Knowing whether we waited is useful in traces to filter out long-running
         # requests where we were just waiting.
@@ -1470,7 +1459,10 @@ class LegacySlidingSyncRestServlet(RestServlet):
         # in.
         body = parse_and_validate_json_object_from_request(
             request, LegacySlidingSyncBody
-        ).convert()
+        ).convert(
+            pos=from_token_string if from_token_string is not None else Absent,
+            timeout=timeout,
+        )
 
         # Tag and log useful data to differentiate requests.
         set_tag(
@@ -1486,9 +1478,7 @@ class LegacySlidingSyncRestServlet(RestServlet):
                     }
                     for list_name, list_config in body.lists.items()
                 },
-                "sliding_sync.room_subscriptions": list(
-                    body.room_subscriptions.keys()
-                ),
+                "sliding_sync.room_subscriptions": list(body.room_subscriptions.keys()),
                 # We also include the number of room subscriptions because logs are
                 # limited to 1024 characters and the large room ID list above can be cut
                 # off.

@@ -24,6 +24,7 @@ from synapse.rest.client import login, room, sync
 from synapse.server import HomeServer
 from synapse.types import JsonDict
 from synapse.util.clock import Clock
+from synapse.util.duration import Duration
 
 from tests.rest.client.sliding_sync.test_sliding_sync import SlidingSyncBase
 
@@ -160,11 +161,11 @@ class SlidingSyncRoomSubscriptionsTestCase(SlidingSyncBase):
             }
         }
 
-        channel = self.make_request(
-            "POST",
-            self.sync_endpoint + f"?timeout=10000&pos={from_token}",
-            content=sync_body,
-            access_token=user1_tok,
+        channel = self.make_sync_request(
+            sync_body,
+            since=from_token,
+            tok=user1_tok,
+            timeout=Duration(seconds=10),
             await_result=False,
         )
         channel.await_result(timeout_ms=3000)
@@ -225,11 +226,11 @@ class SlidingSyncRoomSubscriptionsTestCase(SlidingSyncBase):
             [EventTypes.Name, ""],
         ]
 
-        channel = self.make_request(
-            "POST",
-            self.sync_endpoint + f"?timeout=10000&pos={from_token}",
-            content=sync_body,
-            access_token=user1_tok,
+        channel = self.make_sync_request(
+            sync_body,
+            since=from_token,
+            tok=user1_tok,
+            timeout=Duration(seconds=10),
             await_result=False,
         )
         channel.await_result(timeout_ms=3000)
