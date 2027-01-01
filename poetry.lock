@@ -175,24 +175,6 @@ html5lib = ["html5lib"]
 lxml = ["lxml"]
 
 [[package]]
-name = "bleach"
-version = "6.4.0"
-description = "An easy safelist-based HTML-sanitizing tool."
-optional = false
-python-versions = ">=3.10"
-groups = ["main"]
-files = [
-    {file = "bleach-6.4.0-py3-none-any.whl", hash = "sha256:4b6b6a54fff2e69a3dde9d21cc6301220bee3c3cb792187d11403fd795031081"},
-    {file = "bleach-6.4.0.tar.gz", hash = "sha256:4202482733d85cedd04e59fcb2f89f4e4c7c385a78d3c3c23c30446843a37452"},
-]
-
-[package.dependencies]
-webencodings = "*"
-
-[package.extras]
-css = ["tinycss2 (>=1.1.0)"]
-
-[[package]]
 name = "canonicaljson"
 version = "2.0.0"
 description = "Canonical JSON"
@@ -3223,6 +3205,67 @@ dev = ["httpbin (==0.7.0)", "pep8", "pyflakes", "werkzeug (==2.0.3)"]
 docs = ["sphinx", "sphinx-rtd-theme"]
 
 [[package]]
+name = "turbohtml"
+version = "1.16.5"
+description = "A fast, fully typed HTML toolkit for Python, powered by a C-accelerated core."
+optional = false
+python-versions = ">=3.11"
+groups = ["main"]
+files = [
+    {file = "turbohtml-1.16.5-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:3be1d254d159c3db738cd91c15e5d1594abf63ab151688fc7c77a899e1e6d17e"},
+    {file = "turbohtml-1.16.5-cp311-cp311-manylinux_2_28_aarch64.whl", hash = "sha256:b22187339d10e9473ee46cb594aa21555ecdc299c614ad1d09128aaefb073781"},
+    {file = "turbohtml-1.16.5-cp311-cp311-manylinux_2_28_x86_64.whl", hash = "sha256:e5adc09d3bfb099056dcf7e0a1fc0924b8c983e17e13444e15ff9370ae469df6"},
+    {file = "turbohtml-1.16.5-cp311-cp311-musllinux_1_2_aarch64.whl", hash = "sha256:81cca7352d60c7507b449a5558f52327c94604f8b3a58c5d2644630b613b6f61"},
+    {file = "turbohtml-1.16.5-cp311-cp311-musllinux_1_2_x86_64.whl", hash = "sha256:60098f5143ee333920c03318275414e101a95d48b1b3dffc444f9c4ffbec614a"},
+    {file = "turbohtml-1.16.5-cp311-cp311-win_amd64.whl", hash = "sha256:6066dd3f884afed74bbe6b0f4cf0263f68b9c66033da4033e3fcf154a67757ff"},
+    {file = "turbohtml-1.16.5-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:aad97562c56d6f14730588da3ad6c5d3746379e5fc3d66efc3f38a16e14c4726"},
+    {file = "turbohtml-1.16.5-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:58b37c9b187c8c2a291fd6f021d89002d0a4a45d6648051b23913b27493ae575"},
+    {file = "turbohtml-1.16.5-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:4e51b2763419d7cd412a84c31ce99e7e198b69e2308fd78cc642149ba107296f"},
+    {file = "turbohtml-1.16.5-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:04c1d840a007fd76873d71f9ef2296dc5d2aa6ea3ce535d52414fbee4dae423c"},
+    {file = "turbohtml-1.16.5-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:e01b121a57c2acfce8d1fc1853cdb29cd16139f2323f47b6c391782295fc4789"},
+    {file = "turbohtml-1.16.5-cp312-cp312-win_amd64.whl", hash = "sha256:4597c1fcaf0892bf160bca9e4b12b59500affd43aff28bdc879a5081117d98ff"},
+    {file = "turbohtml-1.16.5-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:df13312b96cb5c3719f03067fb6d2dc412fb85f287c5f751149370daa3683697"},
+    {file = "turbohtml-1.16.5-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:c4b015ddf05a701928095731e9ce181b82c6a50578aa7e1b38643c94710bdb88"},
+    {file = "turbohtml-1.16.5-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:9ca5bb4cbd3e8fadc3bb13cce2ec2dfeac54493907bf007dadd36d66887b9fa2"},
+    {file = "turbohtml-1.16.5-cp313-cp313-musllinux_1_2_aarch64.whl", hash = "sha256:83b5768bdcc71327b1e038feb8d43fb69868452f00d20dda7f8f7dc5a64ceae9"},
+    {file = "turbohtml-1.16.5-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:b1d1a1dd986466762e2ccc94e9802616197c5056d8c4355a4f59c519c01ef554"},
+    {file = "turbohtml-1.16.5-cp313-cp313-win_amd64.whl", hash = "sha256:8946cbf5ed2deefe3cc7fd86808f47dc06b09c32d7012ec8655044f4adf89dd7"},
+    {file = "turbohtml-1.16.5-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:c9fe16d06714388da9cbbe4fcc6d96ffa7491f9925adb09f3e17564574895dc3"},
+    {file = "turbohtml-1.16.5-cp314-cp314-manylinux_2_28_aarch64.whl", hash = "sha256:14f2fa89ca67f03d74462632a0da29f37112bc5d82e387807d91a679f1729453"},
+    {file = "turbohtml-1.16.5-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:21a13b559e99696ad534ff044d1757d627a0d8463caa44fb0b2dc9cd637905f4"},
+    {file = "turbohtml-1.16.5-cp314-cp314-musllinux_1_2_aarch64.whl", hash = "sha256:12e0e3b53ba3704955a76b62ddc394438f08fa7af40533d5be1c85598d8311df"},
+    {file = "turbohtml-1.16.5-cp314-cp314-musllinux_1_2_x86_64.whl", hash = "sha256:e16ecd78d959343fc2cc767b2ffba97ea0e76600ea750a9fc841c30199359041"},
+    {file = "turbohtml-1.16.5-cp314-cp314-win_amd64.whl", hash = "sha256:5169dcf1fcd9954b3151d4ee853381b2b373522588d7a1769955d179f8772369"},
+    {file = "turbohtml-1.16.5-cp314-cp314t-macosx_11_0_arm64.whl", hash = "sha256:2a552ac9be53bf94016ecbcc9f9e6c99aaa0e69f650b7c7c84ba3f765efd801b"},
+    {file = "turbohtml-1.16.5-cp314-cp314t-manylinux_2_28_aarch64.whl", hash = "sha256:8ded72e4ff46182aa4278a685f07bc610e115a01c95085d150566ebdd6ce7f5e"},
+    {file = "turbohtml-1.16.5-cp314-cp314t-manylinux_2_28_x86_64.whl", hash = "sha256:393b343b460753c491146b07f98166279e578085816bfb2ff8e5087802dd3381"},
+    {file = "turbohtml-1.16.5-cp314-cp314t-musllinux_1_2_aarch64.whl", hash = "sha256:508db4c717808aa528d882b1ba5516e8e24d6cf88e5bba7ccc64e5598e07574f"},
+    {file = "turbohtml-1.16.5-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:dffd1cb9597d12692c205eb72846e8edb0cde8a3b2dcef41ff0e5559be9b63b1"},
+    {file = "turbohtml-1.16.5-cp314-cp314t-win_amd64.whl", hash = "sha256:794fa980b6cbc4c1316c712b19549d028bc37843e47704e3beb411e7df28d85d"},
+    {file = "turbohtml-1.16.5-cp315-cp315-macosx_11_0_arm64.whl", hash = "sha256:2ace6e47bf274091c1e0a13d4743156c89c7bb1223bbc461687dce363a0cf294"},
+    {file = "turbohtml-1.16.5-cp315-cp315-manylinux_2_28_aarch64.whl", hash = "sha256:472affe022eca2c71c89f27c85371f1fe63ffe9562ed928abc4121ec73938991"},
+    {file = "turbohtml-1.16.5-cp315-cp315-manylinux_2_28_x86_64.whl", hash = "sha256:acbfa8f6645533464d6e633bc41e8e685ac8195c2eb9d6983d296f15ce19bb6b"},
+    {file = "turbohtml-1.16.5-cp315-cp315-musllinux_1_2_aarch64.whl", hash = "sha256:295968da8afe54b9fd0b9ff44b98a3a3e65f3b4ad1e4f0ef41946ac6532a5d2f"},
+    {file = "turbohtml-1.16.5-cp315-cp315-musllinux_1_2_x86_64.whl", hash = "sha256:87657c8cffc944d770bdeeebda49455c4ef3097e422be4bca351417bfd59fc11"},
+    {file = "turbohtml-1.16.5-cp315-cp315-win_amd64.whl", hash = "sha256:fc20579a0b50e216cad8364fb4b87ea60ec58bd168ec97717e88c16e75c8e333"},
+    {file = "turbohtml-1.16.5-cp315-cp315t-macosx_11_0_arm64.whl", hash = "sha256:1c1eea5c7426b34c0b8496bd4d3b91e5f994d55d31a32f7b24d4aefc6211e305"},
+    {file = "turbohtml-1.16.5-cp315-cp315t-manylinux_2_28_aarch64.whl", hash = "sha256:56445d731d71c415bea57f53fe5aa5c23658ebffef3f1bb6505a32748c02f75c"},
+    {file = "turbohtml-1.16.5-cp315-cp315t-manylinux_2_28_x86_64.whl", hash = "sha256:4736455a256c956cb0f341ce3841cccd1d1a0379bfc352abdd5ac014fd3b18be"},
+    {file = "turbohtml-1.16.5-cp315-cp315t-musllinux_1_2_aarch64.whl", hash = "sha256:c70c51cbd8b269afd747c1c7a3c90b602a62feec0bf973e47e6357c44053e370"},
+    {file = "turbohtml-1.16.5-cp315-cp315t-musllinux_1_2_x86_64.whl", hash = "sha256:3d0cf6880170d8bc71801ee67229064453f8b79d705e96d8248704e0cbb4aef3"},
+    {file = "turbohtml-1.16.5-cp315-cp315t-win_amd64.whl", hash = "sha256:2e6d454f43019fc7f4d57d953fd4e16f51e887f2046851ae2a03d9a1acc22295"},
+    {file = "turbohtml-1.16.5-pp311-pypy311_pp80-macosx_11_0_arm64.whl", hash = "sha256:6f617d6bb5b505e7bb566f22d542796685b2ac5065fc47a4f988249d32336708"},
+    {file = "turbohtml-1.16.5-pp311-pypy311_pp80-manylinux_2_28_aarch64.whl", hash = "sha256:cf4ebd2d90802e1c134708de457dc828b82a3f67363dffc6259dccd44d68ac01"},
+    {file = "turbohtml-1.16.5-pp311-pypy311_pp80-manylinux_2_28_x86_64.whl", hash = "sha256:c9951578e66857bab6bac00578f5031ba3775f39f08f659057aaf9f032348cb9"},
+    {file = "turbohtml-1.16.5-pp311-pypy311_pp80-win_amd64.whl", hash = "sha256:f751d362367081d470bd342d86d422c1a1c8744cbcfaad3858c2b41256d89fc6"},
+    {file = "turbohtml-1.16.5-pp312-pypy312_pp80-macosx_11_0_arm64.whl", hash = "sha256:17cb8875b858fa256cfe383a92fe3c9a00e8a8a75d26e31246bd5318d4795ac0"},
+    {file = "turbohtml-1.16.5-pp312-pypy312_pp80-manylinux_2_28_aarch64.whl", hash = "sha256:2795b35f9ccbba7f86c2e497eed6689e6dcd0acbe1b4b2e2a7d1952db324438d"},
+    {file = "turbohtml-1.16.5-pp312-pypy312_pp80-manylinux_2_28_x86_64.whl", hash = "sha256:8d630e2c5798c706fbb07ef12e023454a5c4cd436f88f4415228d789f266f41d"},
+    {file = "turbohtml-1.16.5-pp312-pypy312_pp80-win_amd64.whl", hash = "sha256:7e7157a7ec3de33254273c95a5dc3a2ca325457372fb8db0e8ba979863dda69a"},
+    {file = "turbohtml-1.16.5.tar.gz", hash = "sha256:2d098eb40fceaa7db0e1b32bdf816d08b693d20c75cea2a0eb97adc0179148b0"},
+]
+
+[[package]]
 name = "twine"
 version = "6.2.0"
 description = "Collection of utilities for publishing packages on PyPI"
@@ -3306,21 +3349,6 @@ six = "*"
 twisted = "*"
 
 [[package]]
-name = "types-bleach"
-version = "6.3.0.20251115"
-description = "Typing stubs for bleach"
-optional = false
-python-versions = ">=3.9"
-groups = ["dev"]
-files = [
-    {file = "types_bleach-6.3.0.20251115-py3-none-any.whl", hash = "sha256:f81e7cf4ebac3f3d60b66b3fd5236c324e65037d1b28d22c94d5b457f0b98f42"},
-    {file = "types_bleach-6.3.0.20251115.tar.gz", hash = "sha256:96911b20f169a18524d03b61fa7e98a08c411292f7cdb5dc191057f55dad9ae3"},
-]
-
-[package.dependencies]
-types-html5lib = "*"
-
-[[package]]
 name = "types-cffi"
 version = "1.17.0.20250915"
 description = "Typing stubs for cffi"
@@ -3334,21 +3362,6 @@ files = [
 
 [package.dependencies]
 types-setuptools = "*"
-
-[[package]]
-name = "types-html5lib"
-version = "1.1.11.20251117"
-description = "Typing stubs for html5lib"
-optional = false
-python-versions = ">=3.9"
-groups = ["dev"]
-files = [
-    {file = "types_html5lib-1.1.11.20251117-py3-none-any.whl", hash = "sha256:2a3fc935de788a4d2659f4535002a421e05bea5e172b649d33232e99d4272d08"},
-    {file = "types_html5lib-1.1.11.20251117.tar.gz", hash = "sha256:1a6a3ac5394aa12bf547fae5d5eff91dceec46b6d07c4367d9b39a37f42f201a"},
-]
-
-[package.dependencies]
-types-webencodings = "*"
 
 [[package]]
 name = "types-jsonschema"
@@ -3469,18 +3482,6 @@ files = [
 ]
 
 [[package]]
-name = "types-webencodings"
-version = "0.5.0.20251108"
-description = "Typing stubs for webencodings"
-optional = false
-python-versions = ">=3.9"
-groups = ["dev"]
-files = [
-    {file = "types_webencodings-0.5.0.20251108-py3-none-any.whl", hash = "sha256:e21f81ff750795faffddaffd70a3d8bfff77d006f22c27e393eb7812586249d8"},
-    {file = "types_webencodings-0.5.0.20251108.tar.gz", hash = "sha256:2378e2ceccced3d41bb5e21387586e7b5305e11519fc6b0659c629f23b2e5de4"},
-]
-
-[[package]]
 name = "typing-extensions"
 version = "4.16.0"
 description = "Backported and Experimental Type Hints for Python 3.9+"
@@ -3536,18 +3537,6 @@ brotli = ["brotli (>=1.2.0) ; platform_python_implementation == \"CPython\"", "b
 h2 = ["h2 (>=4,<5)"]
 socks = ["pysocks (>=1.5.6,!=1.5.7,<2.0)"]
 zstd = ["backports-zstd (>=1.0.0) ; python_version < \"3.14\""]
-
-[[package]]
-name = "webencodings"
-version = "0.5.1"
-description = "Character encoding aliases for legacy web content"
-optional = false
-python-versions = "*"
-groups = ["main"]
-files = [
-    {file = "webencodings-0.5.1-py2.py3-none-any.whl", hash = "sha256:a0af1213f3c2226497a97e2b3aa01a7e4bee4f403f95be16fc9acd2947514a78"},
-    {file = "webencodings-0.5.1.tar.gz", hash = "sha256:b36a1c245f2d304965eb4e0a82848379241dc04b865afcc4aab16748587e1923"},
-]
 
 [[package]]
 name = "xmlschema"
@@ -3690,4 +3679,4 @@ url-preview = ["beautifulsoup4"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11.0,<4.0.0"
-content-hash = "785d469b17d80528647bbd3ca9b8bdf477f9946dc1cb7289dec5d07d7e3f5f2f"
+content-hash = "1fc35ea3cbc39afd636a9605b1fa40d729c21bae20f21849406a89a88e025800"
