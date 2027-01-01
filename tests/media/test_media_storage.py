@@ -170,6 +170,100 @@ class MediaStorageTests(unittest.HomeserverTestCase):
         self.assertEqual(len(media_filepaths), 1)
         self.assertFalse(os.path.exists(media_filepaths[0]))
 
+    def _write_existing_local_media(self, media_id: str, body: bytes) -> str:
+        """Write a complete file to the local media store, as if stored earlier,
+        and return its path."""
+        path = self.filepaths.local_media_filepath(media_id)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(body)
+        return path
+
+    def _read(self, path: str) -> bytes:
+        with open(path, "rb") as f:
+            return f.read()
+
+    def test_store_into_file_only_exposes_complete_file(self) -> None:
+        """While a file is being written, readers of its path see the previous
+        complete version rather than a partially written one. Once written, the
+        file is moved into place and copied to the storage providers."""
+        media_id = "some_media_id"
+        media_filepath = self._write_existing_local_media(media_id, b"old")
+
+        ctx = self.media_storage.store_into_file(FileInfo(None, media_id))
+        f, yielded_filepath = self.get_success(ctx.__aenter__())
+        self.assertEqual(yielded_filepath, media_filepath)
+
+        f.write(b"new contents")
+        f.flush()
+        self.assertEqual(self._read(media_filepath), b"old")
+
+        self.get_success(ctx.__aexit__(None, None, None))
+
+        self.assertEqual(self._read(media_filepath), b"new contents")
+        # No temporary file is left behind.
+        self.assertEqual(
+            os.listdir(os.path.dirname(media_filepath)),
+            [os.path.basename(media_filepath)],
+        )
+        # The storage provider got the complete file.
+        rel_path = self.filepaths.local_media_filepath_rel(media_id)
+        self.assertEqual(
+            self._read(os.path.join(self.secondary_base_path, rel_path)),
+            b"new contents",
+        )
+
+    def test_store_into_file_concurrent_writers(self) -> None:
+        """Concurrent writers of the same file (e.g. two requests generating the
+        same thumbnail) don't write into each other's file: the file ends up as
+        one complete version."""
+        media_id = "some_media_id"
+        file_info = FileInfo(None, media_id)
+
+        ctx1 = self.media_storage.store_into_file(file_info)
+        ctx2 = self.media_storage.store_into_file(file_info)
+        f1, media_filepath = self.get_success(ctx1.__aenter__())
+        f2, _ = self.get_success(ctx2.__aenter__())
+
+        f1.write(b"the first, longer, version")
+        f2.write(b"second")
+
+        self.get_success(ctx1.__aexit__(None, None, None))
+        self.assertEqual(self._read(media_filepath), b"the first, longer, version")
+
+        self.get_success(ctx2.__aexit__(None, None, None))
+        self.assertEqual(self._read(media_filepath), b"second")
+
+        self.assertEqual(
+            os.listdir(os.path.dirname(media_filepath)),
+            [os.path.basename(media_filepath)],
+        )
+
+    def test_store_into_file_keeps_existing_file_on_write_failure(self) -> None:
+        """A failed write only removes its own temporary file, not a complete
+        copy that is already stored."""
+        media_id = "some_media_id"
+        media_filepath = self._write_existing_local_media(media_id, b"old")
+
+        class WriteFailedError(Exception):
+            pass
+
+        async def store_and_fail() -> None:
+            async with self.media_storage.store_into_file(FileInfo(None, media_id)) as (
+                f,
+                _,
+            ):
+                f.write(b"partial")
+                raise WriteFailedError()
+
+        self.get_failure(store_and_fail(), WriteFailedError)
+
+        self.assertEqual(self._read(media_filepath), b"old")
+        self.assertEqual(
+            os.listdir(os.path.dirname(media_filepath)),
+            [os.path.basename(media_filepath)],
+        )
+
 
 @attr.s(auto_attribs=True, slots=True, frozen=True)
 class TestImage:

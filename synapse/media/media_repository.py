@@ -1514,18 +1514,13 @@ class MediaRepository:
             ),
         )
 
+        t_len = t_byte_source.getbuffer().nbytes
+
         async with self.media_storage.store_into_file(file_info) as (f, fname):
             try:
                 await self.media_storage.write_to_file(t_byte_source, f)
             finally:
                 t_byte_source.close()
-
-            # We flush and close the file to ensure that the bytes have
-            # been written before getting the size.
-            f.flush()
-            f.close()
-
-            t_len = os.path.getsize(fname)
 
             # Write to database
             if server_name:
