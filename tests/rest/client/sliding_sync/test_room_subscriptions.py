@@ -20,6 +20,7 @@ from twisted.internet.testing import MemoryReactor
 
 import synapse.rest.admin
 from synapse.api.constants import EventTypes, HistoryVisibility
+from synapse.api.errors import Codes
 from synapse.rest.client import login, room, sync
 from synapse.server import HomeServer
 from synapse.types import JsonDict
@@ -421,3 +422,31 @@ class SlidingSyncRoomSubscriptionsTestCase(SlidingSyncBase):
         # FIXME: In the future, we should be able to see the room because it's
         # `world_readable` but currently we don't support this.
         self.assertIsNone(response_body["rooms"].get(room_id1), response_body["rooms"])
+
+    def test_room_subscriptions_limit(self) -> None:
+        """
+        Test that requests with more than 100 room subscriptions are rejected.
+        """
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+
+        def make_sync_body(num_subscriptions: int) -> JsonDict:
+            return {
+                "room_subscriptions": {
+                    f"!room{i}:test": {
+                        "required_state": [],
+                        "timeline_limit": 1,
+                    }
+                    for i in range(num_subscriptions)
+                },
+            }
+
+        # 100 room subscriptions are allowed
+        self.do_sync(make_sync_body(100), tok=user1_tok)
+
+        # but 101 are not
+        channel = self.make_sync_request(make_sync_body(101), tok=user1_tok)
+        self.assertEqual(channel.code, HTTPStatus.BAD_REQUEST, channel.json_body)
+        self.assertEqual(
+            channel.json_body["errcode"], Codes.INVALID_PARAM, channel.json_body
+        )

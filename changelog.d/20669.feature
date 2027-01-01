@@ -1,0 +1,1 @@
+Add support for v4 Sync, the stable form of [MSC4186 Simplified Sliding Sync](https://github.com/matrix-org/matrix-spec-proposals/pull/4186).

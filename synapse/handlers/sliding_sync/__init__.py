@@ -1537,6 +1537,7 @@ class SlidingSyncHandler:
             heroes=heroes,
             is_dm=is_dm,
             initial=initial,
+            membership=room_membership_for_user_at_to_token.membership,
             required_state=list(required_room_state.values()),
             timeline_events=timeline_events,
             bundled_aggregations=bundled_aggregations,

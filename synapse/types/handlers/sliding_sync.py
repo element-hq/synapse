@@ -133,6 +133,7 @@ class SlidingSyncResult:
                 their local state. When there is an update, servers MUST omit this flag
                 entirely and NOT send "initial":false as this is wasteful on bandwidth. The
                 absence of this flag means 'false'.
+            membership: The user's current membership in the room.
             expanded_timeline: Flag which is set if we're returning more historic
                 events due to the timeline limit having increased. See "XXX: Odd behavior"
                 comment in `synapse.handlers.sliding_sync`.
@@ -184,6 +185,7 @@ class SlidingSyncResult:
         heroes: list[StrippedHero] | None
         is_dm: bool
         initial: bool
+        membership: str
         expanded_timeline: bool
         # Should be empty for invite/knock rooms with `stripped_state`
         required_state: list[EventBase]
